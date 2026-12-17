@@ -1,0 +1,10 @@
+# smppkit
+
+> Simple, testable SMPP 3.4 client for Rust, with a built-in mock SMSC. Use it to send SMS through an SMSC or SMS aggregator over SMPP, receive delivery receipts, and test all of it locally without a real SMSC.
+
+Status: early development (0.0.x). The I/O-free codec is being built first; the tokio client and mock SMSC follow.
+
+## Docs
+
+- [README](https://github.com/smppkit/smppkit/blob/main/README.md): overview and quick start
+- [Roadmap](https://github.com/smppkit/smppkit/blob/main/README.md#roadmap): what v0.1 covers

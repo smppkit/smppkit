@@ -1,0 +1,13 @@
+//! # smppkit
+//!
+//! Simple, testable SMPP 3.4 client for Rust, with a built-in mock SMSC.
+//!
+//! Layout:
+//! - [`codec`]: I/O-free encoding and decoding of SMPP 3.4 PDUs.
+//! - `client` (feature `client`, planned): async ESME client on tokio.
+//! - `testkit` (feature `testkit`, planned): mock SMSC for tests.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod codec;
