@@ -1,0 +1,16 @@
+[package]
+name = "smppkit-cli"
+description = "Command-line SMPP tester: mock SMSC and message sender"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "smppkit"
+path = "src/main.rs"
+
+[dependencies]
+smppkit = { path = "../smppkit" }
