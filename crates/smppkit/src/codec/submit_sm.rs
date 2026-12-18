@@ -7,6 +7,14 @@ use super::{CommandId, CommandStatus, DecodeError, HEADER_LEN, Header, buf::Read
 /// `submit_sm` PDU body — an ESME submits a short message to the SMSC.
 ///
 /// Reference: SMPP 3.4 spec §4.2.1, Table 4-11.
+///
+/// # Session constraints (§2.1)
+///
+/// This PDU may only be sent by an ESME that is bound as a **transmitter**
+/// (`bind_transmitter`) or **transceiver** (`bind_transceiver`). A receiver
+/// (`bind_receiver`) must never send `submit_sm`; the SMSC will respond with
+/// `generic_nack` and `ESME_RINVBNDSTS`. Enforcement is the responsibility of
+/// the session layer (the `client` feature), not this codec.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmitSm {
     /// SMSC-specific service type (§5.2.11). Empty string means default.
@@ -132,6 +140,11 @@ impl SubmitSm {
 /// `submit_sm_resp` PDU body — SMSC response to a `submit_sm`.
 ///
 /// Reference: SMPP 3.4 spec §4.2.2, Table 4-13.
+///
+/// # Session constraints (§2.1)
+///
+/// Sent exclusively by the SMSC in reply to a `submit_sm`. An ESME must never
+/// originate this PDU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmitSmResp {
     /// SMSC-assigned message identifier. Empty on error responses (§5.2.4).
