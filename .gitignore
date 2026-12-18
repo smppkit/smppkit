@@ -1,1 +1,7 @@
 /target
+
+# Claude Code local settings (permissions, local paths)
+.claude/settings.local.json
+
+# Secrets (test SMSC credentials)
+.env
