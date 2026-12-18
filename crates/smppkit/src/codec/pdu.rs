@@ -61,7 +61,9 @@ impl Pdu {
     /// - Any body-decode error from the per-PDU decoder.
     pub fn decode(buf: &[u8]) -> Result<(Self, u32, CommandStatus), DecodeError> {
         let header = Header::decode(buf)?;
-        let len = header.command_length as usize;
+        // Header::decode already validated command_length ≤ MAX_PDU_LEN (64 KiB).
+        let len = usize::try_from(header.command_length)
+            .expect("validated: command_length ≤ MAX_PDU_LEN");
         if buf.len() < len {
             return Err(DecodeError::Incomplete { needed: len });
         }
