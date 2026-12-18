@@ -89,7 +89,7 @@ fn decodes_submit_sm_body() {
 fn submit_sm_round_trip() {
     let pdu = SubmitSm::decode_body(&SUBMIT_SM[16..]).unwrap();
     let mut out = Vec::new();
-    pdu.encode(1, &mut out);
+    pdu.encode(1, &mut out).unwrap();
     assert_eq!(out.as_slice(), SUBMIT_SM.as_slice());
 }
 
@@ -133,7 +133,7 @@ fn decodes_submit_sm_resp_body() {
 fn submit_sm_resp_round_trip() {
     let pdu = SubmitSmResp::decode_body(&SUBMIT_SM_RESP[16..]).unwrap();
     let mut out = Vec::new();
-    pdu.encode(1, CommandStatus::ESME_ROK, &mut out);
+    pdu.encode(1, CommandStatus::ESME_ROK, &mut out).unwrap();
     assert_eq!(out.as_slice(), SUBMIT_SM_RESP.as_slice());
 }
 

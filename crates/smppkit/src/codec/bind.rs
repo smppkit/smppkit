@@ -19,7 +19,9 @@
 //! This codec layer is stateless and does not enforce these rules. Enforcement
 //! is the responsibility of the session layer (the `client` feature).
 
-use super::{CommandId, CommandStatus, DecodeError, HEADER_LEN, Header, buf::Reader};
+use super::{
+    CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, Tlv, buf::Reader,
+};
 
 // ── request ──────────────────────────────────────────────────────────────────
 
@@ -40,6 +42,8 @@ pub struct BindBody {
     pub addr_npi: u8,
     /// ESME address range (§5.2.7). Max 40 chars.
     pub address_range: String,
+    /// Optional TLV parameters (§5.3).
+    pub tlvs: Vec<Tlv>,
 }
 
 impl BindBody {
@@ -56,25 +60,49 @@ impl BindBody {
             addr_ton: r.read_u8()?,
             addr_npi: r.read_u8()?,
             address_range: r.read_cstr()?,
+            tlvs: r.read_tlvs()?,
         })
     }
 
     /// Serialises as a `bind_transmitter` PDU (§4.1.1).
-    pub fn encode_transmitter(&self, sequence_number: u32, out: &mut Vec<u8>) {
-        self.encode_with(CommandId::BindTransmitter, sequence_number, out);
+    ///
+    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
+    pub fn encode_transmitter(
+        &self,
+        sequence_number: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        self.encode_with(CommandId::BindTransmitter, sequence_number, out)
     }
 
     /// Serialises as a `bind_receiver` PDU (§4.1.2).
-    pub fn encode_receiver(&self, sequence_number: u32, out: &mut Vec<u8>) {
-        self.encode_with(CommandId::BindReceiver, sequence_number, out);
+    ///
+    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
+    pub fn encode_receiver(
+        &self,
+        sequence_number: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        self.encode_with(CommandId::BindReceiver, sequence_number, out)
     }
 
     /// Serialises as a `bind_transceiver` PDU (§4.1.5).
-    pub fn encode_transceiver(&self, sequence_number: u32, out: &mut Vec<u8>) {
-        self.encode_with(CommandId::BindTransceiver, sequence_number, out);
+    ///
+    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
+    pub fn encode_transceiver(
+        &self,
+        sequence_number: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        self.encode_with(CommandId::BindTransceiver, sequence_number, out)
     }
 
-    fn encode_with(&self, command_id: CommandId, sequence_number: u32, out: &mut Vec<u8>) {
+    fn encode_with(
+        &self,
+        command_id: CommandId,
+        sequence_number: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
         let mut body = Vec::new();
         body.extend_from_slice(self.system_id.as_bytes());
         body.push(0);
@@ -87,15 +115,19 @@ impl BindBody {
         body.push(self.addr_npi);
         body.extend_from_slice(self.address_range.as_bytes());
         body.push(0);
+        for tlv in &self.tlvs {
+            tlv.encode(&mut body)?;
+        }
 
         Header {
-            command_length: (HEADER_LEN + body.len()) as u32,
+            command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
             command_id,
             command_status: CommandStatus::ESME_ROK,
             sequence_number,
         }
         .encode(out);
         out.extend_from_slice(&body);
+        Ok(())
     }
 }
 
@@ -106,6 +138,8 @@ impl BindBody {
 pub struct BindResp {
     /// SMSC identifier echoed back to the ESME (§5.2.1). Max 15 chars.
     pub system_id: String,
+    /// Optional TLV parameters (§5.3).
+    pub tlvs: Vec<Tlv>,
 }
 
 impl BindResp {
@@ -116,37 +150,44 @@ impl BindResp {
         let mut r = Reader::new(body);
         Ok(Self {
             system_id: r.read_cstr()?,
+            tlvs: r.read_tlvs()?,
         })
     }
 
     /// Serialises as a `bind_transmitter_resp` PDU (§4.1.1.1).
+    ///
+    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
     pub fn encode_transmitter_resp(
         &self,
         sequence_number: u32,
         status: CommandStatus,
         out: &mut Vec<u8>,
-    ) {
-        self.encode_with(CommandId::BindTransmitterResp, sequence_number, status, out);
+    ) -> Result<(), EncodeError> {
+        self.encode_with(CommandId::BindTransmitterResp, sequence_number, status, out)
     }
 
     /// Serialises as a `bind_receiver_resp` PDU (§4.1.2.1).
+    ///
+    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
     pub fn encode_receiver_resp(
         &self,
         sequence_number: u32,
         status: CommandStatus,
         out: &mut Vec<u8>,
-    ) {
-        self.encode_with(CommandId::BindReceiverResp, sequence_number, status, out);
+    ) -> Result<(), EncodeError> {
+        self.encode_with(CommandId::BindReceiverResp, sequence_number, status, out)
     }
 
     /// Serialises as a `bind_transceiver_resp` PDU (§4.1.5.1).
+    ///
+    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
     pub fn encode_transceiver_resp(
         &self,
         sequence_number: u32,
         status: CommandStatus,
         out: &mut Vec<u8>,
-    ) {
-        self.encode_with(CommandId::BindTransceiverResp, sequence_number, status, out);
+    ) -> Result<(), EncodeError> {
+        self.encode_with(CommandId::BindTransceiverResp, sequence_number, status, out)
     }
 
     fn encode_with(
@@ -155,18 +196,22 @@ impl BindResp {
         sequence_number: u32,
         status: CommandStatus,
         out: &mut Vec<u8>,
-    ) {
+    ) -> Result<(), EncodeError> {
         let mut body = Vec::new();
         body.extend_from_slice(self.system_id.as_bytes());
         body.push(0);
+        for tlv in &self.tlvs {
+            tlv.encode(&mut body)?;
+        }
 
         Header {
-            command_length: (HEADER_LEN + body.len()) as u32,
+            command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
             command_id,
             command_status: status,
             sequence_number,
         }
         .encode(out);
         out.extend_from_slice(&body);
+        Ok(())
     }
 }

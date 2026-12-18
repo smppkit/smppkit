@@ -1,4 +1,4 @@
-use super::DecodeError;
+use super::{DecodeError, Tlv};
 
 /// Cursor-based reader over a byte slice. Used by PDU body decoders.
 pub(super) struct Reader<'a> {
@@ -48,5 +48,15 @@ impl<'a> Reader<'a> {
                 needed: self.pos + len,
             }),
         }
+    }
+
+    /// Reads all remaining bytes as a sequence of TLV records (§5.3).
+    ///
+    /// Any truncation or malformed record returns [`DecodeError::Tlv`].
+    pub(super) fn read_tlvs(&mut self) -> Result<Vec<Tlv>, DecodeError> {
+        let rest = self.buf.get(self.pos..).unwrap_or(&[]);
+        let tlvs = Tlv::decode_all(rest)?;
+        self.pos = self.buf.len();
+        Ok(tlvs)
     }
 }

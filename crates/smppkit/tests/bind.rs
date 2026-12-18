@@ -112,7 +112,7 @@ fn decodes_bind_body() {
 fn bind_transmitter_round_trip() {
     let b = BindBody::decode_body(&BIND_TRANSMITTER[16..]).unwrap();
     let mut out = Vec::new();
-    b.encode_transmitter(1, &mut out);
+    b.encode_transmitter(1, &mut out).unwrap();
     assert_eq!(out.as_slice(), BIND_TRANSMITTER.as_slice());
 }
 
@@ -120,7 +120,7 @@ fn bind_transmitter_round_trip() {
 fn bind_receiver_round_trip() {
     let b = BindBody::decode_body(&BIND_RECEIVER[16..]).unwrap();
     let mut out = Vec::new();
-    b.encode_receiver(1, &mut out);
+    b.encode_receiver(1, &mut out).unwrap();
     assert_eq!(out.as_slice(), BIND_RECEIVER.as_slice());
 }
 
@@ -128,7 +128,7 @@ fn bind_receiver_round_trip() {
 fn bind_transceiver_round_trip() {
     let b = BindBody::decode_body(&BIND_TRANSCEIVER[16..]).unwrap();
     let mut out = Vec::new();
-    b.encode_transceiver(1, &mut out);
+    b.encode_transceiver(1, &mut out).unwrap();
     assert_eq!(out.as_slice(), BIND_TRANSCEIVER.as_slice());
 }
 
@@ -152,7 +152,8 @@ fn decodes_bind_resp_body() {
 fn bind_transmitter_resp_round_trip() {
     let r = BindResp::decode_body(&BIND_TRANSMITTER_RESP[16..]).unwrap();
     let mut out = Vec::new();
-    r.encode_transmitter_resp(1, CommandStatus::ESME_ROK, &mut out);
+    r.encode_transmitter_resp(1, CommandStatus::ESME_ROK, &mut out)
+        .unwrap();
     assert_eq!(out.as_slice(), BIND_TRANSMITTER_RESP.as_slice());
 }
 
@@ -160,7 +161,8 @@ fn bind_transmitter_resp_round_trip() {
 fn bind_receiver_resp_round_trip() {
     let r = BindResp::decode_body(&BIND_RECEIVER_RESP[16..]).unwrap();
     let mut out = Vec::new();
-    r.encode_receiver_resp(1, CommandStatus::ESME_ROK, &mut out);
+    r.encode_receiver_resp(1, CommandStatus::ESME_ROK, &mut out)
+        .unwrap();
     assert_eq!(out.as_slice(), BIND_RECEIVER_RESP.as_slice());
 }
 
@@ -168,7 +170,8 @@ fn bind_receiver_resp_round_trip() {
 fn bind_transceiver_resp_round_trip() {
     let r = BindResp::decode_body(&BIND_TRANSCEIVER_RESP[16..]).unwrap();
     let mut out = Vec::new();
-    r.encode_transceiver_resp(1, CommandStatus::ESME_ROK, &mut out);
+    r.encode_transceiver_resp(1, CommandStatus::ESME_ROK, &mut out)
+        .unwrap();
     assert_eq!(out.as_slice(), BIND_TRANSCEIVER_RESP.as_slice());
 }
 

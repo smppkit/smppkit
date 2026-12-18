@@ -14,6 +14,8 @@ pub enum DecodeError {
     MissingNul,
     /// A C-Octet String field contained bytes that are not valid UTF-8.
     InvalidUtf8,
+    /// A TLV optional parameter record was truncated or malformed.
+    Tlv,
 }
 
 impl fmt::Display for DecodeError {
@@ -23,8 +25,33 @@ impl fmt::Display for DecodeError {
             Self::InvalidLength(len) => write!(f, "invalid command_length {len}"),
             Self::MissingNul => write!(f, "C-Octet String missing NUL terminator"),
             Self::InvalidUtf8 => write!(f, "C-Octet String contains invalid UTF-8"),
+            Self::Tlv => write!(f, "TLV optional parameter record is truncated or malformed"),
         }
     }
 }
 
 impl std::error::Error for DecodeError {}
+
+// ── EncodeError ───────────────────────────────────────────────────────────────
+
+/// Error returned when PDU fields fail validation during encoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodeError {
+    /// A TLV optional parameter value exceeded the 65535-byte wire maximum (§5.3).
+    TlvValueTooLong {
+        /// Actual value length in bytes.
+        actual: usize,
+    },
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TlvValueTooLong { actual } => {
+                write!(f, "TLV value is too long: max 65535 bytes, got {actual}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}

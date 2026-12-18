@@ -1,6 +1,8 @@
 //! `submit_sm` (§4.2.1) and `submit_sm_resp` (§4.2.2) PDUs.
 
-use super::{CommandId, CommandStatus, DecodeError, HEADER_LEN, Header, buf::Reader};
+use super::{
+    CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, Tlv, buf::Reader,
+};
 
 // ── submit_sm ─────────────────────────────────────────────────────────────────
 
@@ -51,6 +53,8 @@ pub struct SubmitSm {
     pub sm_default_msg_id: u8,
     /// Content of the short message (§5.2.21). Max 254 bytes.
     pub short_message: Vec<u8>,
+    /// Optional TLV parameters (§5.3).
+    pub tlvs: Vec<Tlv>,
 }
 
 impl SubmitSm {
@@ -74,8 +78,9 @@ impl SubmitSm {
         let replace_if_present_flag = r.read_u8()?;
         let data_coding = r.read_u8()?;
         let sm_default_msg_id = r.read_u8()?;
-        let sm_length = r.read_u8()? as usize;
+        let sm_length = usize::from(r.read_u8()?);
         let short_message = r.read_bytes(sm_length)?.to_vec();
+        let tlvs = r.read_tlvs()?;
         Ok(Self {
             service_type,
             source_addr_ton,
@@ -94,11 +99,14 @@ impl SubmitSm {
             data_coding,
             sm_default_msg_id,
             short_message,
+            tlvs,
         })
     }
 
     /// Serialises the full PDU (header + body) into `out`.
-    pub fn encode(&self, sequence_number: u32, out: &mut Vec<u8>) {
+    ///
+    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
+    pub fn encode(&self, sequence_number: u32, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         let mut body = Vec::new();
         body.extend_from_slice(self.service_type.as_bytes());
         body.push(0);
@@ -123,15 +131,19 @@ impl SubmitSm {
         body.push(self.sm_default_msg_id);
         body.push(self.short_message.len() as u8);
         body.extend_from_slice(&self.short_message);
+        for tlv in &self.tlvs {
+            tlv.encode(&mut body)?;
+        }
 
         Header {
-            command_length: (HEADER_LEN + body.len()) as u32,
+            command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
             command_id: CommandId::SubmitSm,
             command_status: CommandStatus::ESME_ROK,
             sequence_number,
         }
         .encode(out);
         out.extend_from_slice(&body);
+        Ok(())
     }
 }
 
@@ -149,6 +161,8 @@ impl SubmitSm {
 pub struct SubmitSmResp {
     /// SMSC-assigned message identifier. Empty on error responses (§5.2.4).
     pub message_id: String,
+    /// Optional TLV parameters (§5.3).
+    pub tlvs: Vec<Tlv>,
 }
 
 impl SubmitSmResp {
@@ -157,25 +171,37 @@ impl SubmitSmResp {
     pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(body);
         let message_id = r.read_cstr()?;
-        Ok(Self { message_id })
+        let tlvs = r.read_tlvs()?;
+        Ok(Self { message_id, tlvs })
     }
 
     /// Serialises the full PDU (header + body) into `out`.
     ///
     /// `status` is `CommandStatus::ESME_ROK` on success, or an error code set
     /// by the SMSC.
-    pub fn encode(&self, sequence_number: u32, status: CommandStatus, out: &mut Vec<u8>) {
+    ///
+    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
+    pub fn encode(
+        &self,
+        sequence_number: u32,
+        status: CommandStatus,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
         let mut body = Vec::new();
         body.extend_from_slice(self.message_id.as_bytes());
         body.push(0);
+        for tlv in &self.tlvs {
+            tlv.encode(&mut body)?;
+        }
 
         Header {
-            command_length: (HEADER_LEN + body.len()) as u32,
+            command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
             command_id: CommandId::SubmitSmResp,
             command_status: status,
             sequence_number,
         }
         .encode(out);
         out.extend_from_slice(&body);
+        Ok(())
     }
 }
