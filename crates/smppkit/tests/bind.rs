@@ -4,7 +4,9 @@
 //! decode correctness; variant-specific round-trips verify the right
 //! command_id is emitted for each.
 
-use smppkit::codec::{BindBody, BindResp, CommandId, CommandStatus, DecodeError, Header};
+use smppkit::codec::{
+    BindBody, BindResp, CommandId, CommandStatus, DecodeError, EncodeError, Header,
+};
 
 // bind_transmitter: system_id="ESME1", password="secret", system_type="",
 //                   interface_version=0x34, addr_ton=0, addr_npi=0,
@@ -106,6 +108,7 @@ fn decodes_bind_body() {
     assert_eq!(b.addr_ton, 0);
     assert_eq!(b.addr_npi, 0);
     assert_eq!(b.address_range, "");
+    assert_eq!(b.tlvs, vec![]);
 }
 
 #[test]
@@ -134,10 +137,10 @@ fn bind_transceiver_round_trip() {
 
 #[test]
 fn bind_body_missing_nul() {
-    assert_eq!(
+    assert!(matches!(
         BindBody::decode_body(b"no-nul"),
-        Err(DecodeError::MissingNul),
-    );
+        Err(DecodeError::MissingNul { field: _ }),
+    ));
 }
 
 // ── bind response ─────────────────────────────────────────────────────────────
@@ -146,6 +149,7 @@ fn bind_body_missing_nul() {
 fn decodes_bind_resp_body() {
     let r = BindResp::decode_body(&BIND_TRANSMITTER_RESP[16..]).unwrap();
     assert_eq!(r.system_id, "SMSC1");
+    assert_eq!(r.tlvs, vec![]);
 }
 
 #[test]
@@ -177,8 +181,60 @@ fn bind_transceiver_resp_round_trip() {
 
 #[test]
 fn bind_resp_missing_nul() {
-    assert_eq!(
+    assert!(matches!(
         BindResp::decode_body(b"no-nul"),
-        Err(DecodeError::MissingNul),
-    );
+        Err(DecodeError::MissingNul { field: _ }),
+    ));
+}
+
+#[test]
+fn encode_rejects_system_id_too_long() {
+    let b = BindBody {
+        system_id: "a".repeat(16), // 16 chars > max 15
+        password: String::new(),
+        system_type: String::new(),
+        interface_version: 0x34,
+        addr_ton: 0,
+        addr_npi: 0,
+        address_range: String::new(),
+        tlvs: vec![],
+    };
+    let mut out = Vec::new();
+    assert!(matches!(
+        b.encode_transmitter(1, &mut out),
+        Err(EncodeError::FieldTooLong {
+            field: "system_id",
+            ..
+        }),
+    ));
+}
+
+#[test]
+fn encode_accepts_system_id_max_len() {
+    let b = BindBody {
+        system_id: "a".repeat(15), // exactly 15 chars — at the limit
+        password: String::new(),
+        system_type: String::new(),
+        interface_version: 0x34,
+        addr_ton: 0,
+        addr_npi: 0,
+        address_range: String::new(),
+        tlvs: vec![],
+    };
+    let mut out = Vec::new();
+    assert!(b.encode_transmitter(1, &mut out).is_ok());
+}
+
+#[test]
+fn truncate_bind_at_every_offset() {
+    // For every proper prefix of the bind_transmitter body, decode_body must
+    // return an error — never panic.
+    let body = &BIND_TRANSMITTER[16..];
+    for len in 0..body.len() {
+        let result = BindBody::decode_body(&body[..len]);
+        assert!(
+            result.is_err(),
+            "expected error for prefix length {len}, got Ok"
+        );
+    }
 }

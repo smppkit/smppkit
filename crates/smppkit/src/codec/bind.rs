@@ -20,7 +20,8 @@
 //! is the responsibility of the session layer (the `client` feature).
 
 use super::{
-    CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, Tlv, buf::Reader,
+    CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, Tlv,
+    buf::{Reader, validate_cstr},
 };
 
 // ── request ──────────────────────────────────────────────────────────────────
@@ -52,21 +53,29 @@ impl BindBody {
     /// `bind_transceiver`. Never panics on untrusted input.
     pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(body);
+        let system_id = r.read_cstr("system_id")?;
+        let password = r.read_cstr("password")?;
+        let system_type = r.read_cstr("system_type")?;
+        let interface_version = r.read_u8("interface_version")?;
+        let addr_ton = r.read_u8("addr_ton")?;
+        let addr_npi = r.read_u8("addr_npi")?;
+        let address_range = r.read_cstr("address_range")?;
+        let tlvs = r.read_tlvs()?;
         Ok(Self {
-            system_id: r.read_cstr()?,
-            password: r.read_cstr()?,
-            system_type: r.read_cstr()?,
-            interface_version: r.read_u8()?,
-            addr_ton: r.read_u8()?,
-            addr_npi: r.read_u8()?,
-            address_range: r.read_cstr()?,
-            tlvs: r.read_tlvs()?,
+            system_id,
+            password,
+            system_type,
+            interface_version,
+            addr_ton,
+            addr_npi,
+            address_range,
+            tlvs,
         })
     }
 
     /// Serialises as a `bind_transmitter` PDU (§4.1.1).
     ///
-    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
+    /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode_transmitter(
         &self,
         sequence_number: u32,
@@ -77,7 +86,7 @@ impl BindBody {
 
     /// Serialises as a `bind_receiver` PDU (§4.1.2).
     ///
-    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
+    /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode_receiver(
         &self,
         sequence_number: u32,
@@ -88,7 +97,7 @@ impl BindBody {
 
     /// Serialises as a `bind_transceiver` PDU (§4.1.5).
     ///
-    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
+    /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode_transceiver(
         &self,
         sequence_number: u32,
@@ -103,6 +112,11 @@ impl BindBody {
         sequence_number: u32,
         out: &mut Vec<u8>,
     ) -> Result<(), EncodeError> {
+        validate_cstr("system_id", &self.system_id, 15)?;
+        validate_cstr("password", &self.password, 8)?;
+        validate_cstr("system_type", &self.system_type, 12)?;
+        validate_cstr("address_range", &self.address_range, 40)?;
+
         let mut body = Vec::new();
         body.extend_from_slice(self.system_id.as_bytes());
         body.push(0);
@@ -146,17 +160,25 @@ impl BindResp {
     /// Decodes the PDU body (bytes after the 16-byte header) into a
     /// [`BindResp`]. Valid for all three bind response variants. Never panics
     /// on untrusted input.
+    ///
+    /// An empty body (some SMSCs send this on error) is accepted and returns
+    /// `system_id == ""`.
     pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
+        if body.is_empty() {
+            return Ok(Self {
+                system_id: String::new(),
+                tlvs: vec![],
+            });
+        }
         let mut r = Reader::new(body);
-        Ok(Self {
-            system_id: r.read_cstr()?,
-            tlvs: r.read_tlvs()?,
-        })
+        let system_id = r.read_cstr("system_id")?;
+        let tlvs = r.read_tlvs()?;
+        Ok(Self { system_id, tlvs })
     }
 
     /// Serialises as a `bind_transmitter_resp` PDU (§4.1.1.1).
     ///
-    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
+    /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode_transmitter_resp(
         &self,
         sequence_number: u32,
@@ -168,7 +190,7 @@ impl BindResp {
 
     /// Serialises as a `bind_receiver_resp` PDU (§4.1.2.1).
     ///
-    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
+    /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode_receiver_resp(
         &self,
         sequence_number: u32,
@@ -180,7 +202,7 @@ impl BindResp {
 
     /// Serialises as a `bind_transceiver_resp` PDU (§4.1.5.1).
     ///
-    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
+    /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode_transceiver_resp(
         &self,
         sequence_number: u32,
@@ -197,6 +219,8 @@ impl BindResp {
         status: CommandStatus,
         out: &mut Vec<u8>,
     ) -> Result<(), EncodeError> {
+        validate_cstr("system_id", &self.system_id, 15)?;
+
         let mut body = Vec::new();
         body.extend_from_slice(self.system_id.as_bytes());
         body.push(0);

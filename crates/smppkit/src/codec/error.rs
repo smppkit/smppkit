@@ -3,7 +3,8 @@ use std::fmt;
 /// Error returned when bytes cannot be decoded as an SMPP PDU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeError {
-    /// Not enough bytes yet. `needed` is the total length required.
+    /// Not enough bytes yet for framing (header or PDU length). `needed` is the
+    /// total length required.
     Incomplete {
         /// Total number of bytes required.
         needed: usize,
@@ -11,9 +12,20 @@ pub enum DecodeError {
     /// `command_length` is smaller than a header or larger than [`super::MAX_PDU_LEN`].
     InvalidLength(u32),
     /// A C-Octet String field had no NUL terminator within the remaining buffer.
-    MissingNul,
+    MissingNul {
+        /// Name of the field that was missing a NUL terminator.
+        field: &'static str,
+    },
     /// A C-Octet String field contained bytes that are not valid UTF-8.
-    InvalidUtf8,
+    InvalidUtf8 {
+        /// Name of the field that contained invalid UTF-8.
+        field: &'static str,
+    },
+    /// A fixed-size field read ran past the end of the PDU body.
+    Truncated {
+        /// Name of the field that caused the truncation.
+        field: &'static str,
+    },
     /// A TLV optional parameter record was truncated or malformed.
     Tlv,
 }
@@ -23,8 +35,15 @@ impl fmt::Display for DecodeError {
         match self {
             Self::Incomplete { needed } => write!(f, "incomplete PDU, {needed} bytes needed"),
             Self::InvalidLength(len) => write!(f, "invalid command_length {len}"),
-            Self::MissingNul => write!(f, "C-Octet String missing NUL terminator"),
-            Self::InvalidUtf8 => write!(f, "C-Octet String contains invalid UTF-8"),
+            Self::MissingNul { field } => {
+                write!(f, "C-Octet String field `{field}` missing NUL terminator")
+            }
+            Self::InvalidUtf8 { field } => {
+                write!(f, "C-Octet String field `{field}` contains invalid UTF-8")
+            }
+            Self::Truncated { field } => {
+                write!(f, "PDU body truncated at field `{field}`")
+            }
             Self::Tlv => write!(f, "TLV optional parameter record is truncated or malformed"),
         }
     }
@@ -37,12 +56,26 @@ impl std::error::Error for DecodeError {}
 /// Error returned when PDU fields fail validation during encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncodeError {
+    /// A C-Octet String field exceeded its spec maximum length.
+    FieldTooLong {
+        /// Field name.
+        field: &'static str,
+        /// Maximum allowed characters (excluding NUL).
+        max: usize,
+        /// Actual length.
+        actual: usize,
+    },
+    /// A C-Octet String field contained a NUL byte.
+    NulInField {
+        /// Field name.
+        field: &'static str,
+    },
     /// A TLV optional parameter value exceeded the 65535-byte wire maximum (§5.3).
     TlvValueTooLong {
         /// Actual value length in bytes.
         actual: usize,
     },
-    /// `short_message` exceeded the 254-byte maximum (§4.2.1).
+    /// `short_message` exceeded the 254-byte maximum (§4.4.1).
     MessageTooLong {
         /// Actual length.
         actual: usize,
@@ -52,6 +85,13 @@ pub enum EncodeError {
 impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::FieldTooLong { field, max, actual } => write!(
+                f,
+                "field `{field}` is too long: max {max} chars, got {actual}"
+            ),
+            Self::NulInField { field } => {
+                write!(f, "field `{field}` contains a NUL byte")
+            }
             Self::TlvValueTooLong { actual } => {
                 write!(f, "TLV value is too long: max 65535 bytes, got {actual}")
             }
