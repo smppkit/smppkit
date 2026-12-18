@@ -1,0 +1,168 @@
+//! `submit_sm` (§4.2.1) and `submit_sm_resp` (§4.2.2) PDUs.
+
+use super::{CommandId, CommandStatus, DecodeError, HEADER_LEN, Header, buf::Reader};
+
+// ── submit_sm ─────────────────────────────────────────────────────────────────
+
+/// `submit_sm` PDU body — an ESME submits a short message to the SMSC.
+///
+/// Reference: SMPP 3.4 spec §4.2.1, Table 4-11.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmitSm {
+    /// SMSC-specific service type (§5.2.11). Empty string means default.
+    pub service_type: String,
+    /// TON for the source address (§5.2.5).
+    pub source_addr_ton: u8,
+    /// NPI for the source address (§5.2.6).
+    pub source_addr_npi: u8,
+    /// Source address (§5.2.12). Max 20 chars.
+    pub source_addr: String,
+    /// TON for the destination address (§5.2.5).
+    pub dest_addr_ton: u8,
+    /// NPI for the destination address (§5.2.6).
+    pub dest_addr_npi: u8,
+    /// Destination address (§5.2.9). Max 20 chars.
+    pub destination_addr: String,
+    /// Encoding/delivery characteristics of the message (§5.2.12).
+    pub esm_class: u8,
+    /// Protocol identifier — GSM/TDMA/CDMA specific (§5.2.13).
+    pub protocol_id: u8,
+    /// Message priority (§5.2.14).
+    pub priority_flag: u8,
+    /// Scheduled delivery time (§5.2.15). Empty string means immediate.
+    pub schedule_delivery_time: String,
+    /// Validity period (§5.2.16). Empty string means SMSC default.
+    pub validity_period: String,
+    /// Delivery receipt and acknowledgement request flags (§5.2.17).
+    pub registered_delivery: u8,
+    /// Replace-if-present flag (§5.2.18).
+    pub replace_if_present_flag: u8,
+    /// Data coding scheme (§5.2.19).
+    pub data_coding: u8,
+    /// Pre-defined message number. `0` means not used (§5.2.20).
+    pub sm_default_msg_id: u8,
+    /// Content of the short message (§5.2.21). Max 254 bytes.
+    pub short_message: Vec<u8>,
+}
+
+impl SubmitSm {
+    /// Decodes the PDU body (the bytes after the 16-byte header) into a
+    /// [`SubmitSm`]. Never panics on untrusted input.
+    pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(body);
+        let service_type = r.read_cstr()?;
+        let source_addr_ton = r.read_u8()?;
+        let source_addr_npi = r.read_u8()?;
+        let source_addr = r.read_cstr()?;
+        let dest_addr_ton = r.read_u8()?;
+        let dest_addr_npi = r.read_u8()?;
+        let destination_addr = r.read_cstr()?;
+        let esm_class = r.read_u8()?;
+        let protocol_id = r.read_u8()?;
+        let priority_flag = r.read_u8()?;
+        let schedule_delivery_time = r.read_cstr()?;
+        let validity_period = r.read_cstr()?;
+        let registered_delivery = r.read_u8()?;
+        let replace_if_present_flag = r.read_u8()?;
+        let data_coding = r.read_u8()?;
+        let sm_default_msg_id = r.read_u8()?;
+        let sm_length = r.read_u8()? as usize;
+        let short_message = r.read_bytes(sm_length)?.to_vec();
+        Ok(Self {
+            service_type,
+            source_addr_ton,
+            source_addr_npi,
+            source_addr,
+            dest_addr_ton,
+            dest_addr_npi,
+            destination_addr,
+            esm_class,
+            protocol_id,
+            priority_flag,
+            schedule_delivery_time,
+            validity_period,
+            registered_delivery,
+            replace_if_present_flag,
+            data_coding,
+            sm_default_msg_id,
+            short_message,
+        })
+    }
+
+    /// Serialises the full PDU (header + body) into `out`.
+    pub fn encode(&self, sequence_number: u32, out: &mut Vec<u8>) {
+        let mut body = Vec::new();
+        body.extend_from_slice(self.service_type.as_bytes());
+        body.push(0);
+        body.push(self.source_addr_ton);
+        body.push(self.source_addr_npi);
+        body.extend_from_slice(self.source_addr.as_bytes());
+        body.push(0);
+        body.push(self.dest_addr_ton);
+        body.push(self.dest_addr_npi);
+        body.extend_from_slice(self.destination_addr.as_bytes());
+        body.push(0);
+        body.push(self.esm_class);
+        body.push(self.protocol_id);
+        body.push(self.priority_flag);
+        body.extend_from_slice(self.schedule_delivery_time.as_bytes());
+        body.push(0);
+        body.extend_from_slice(self.validity_period.as_bytes());
+        body.push(0);
+        body.push(self.registered_delivery);
+        body.push(self.replace_if_present_flag);
+        body.push(self.data_coding);
+        body.push(self.sm_default_msg_id);
+        body.push(self.short_message.len() as u8);
+        body.extend_from_slice(&self.short_message);
+
+        Header {
+            command_length: (HEADER_LEN + body.len()) as u32,
+            command_id: CommandId::SubmitSm,
+            command_status: CommandStatus::ESME_ROK,
+            sequence_number,
+        }
+        .encode(out);
+        out.extend_from_slice(&body);
+    }
+}
+
+// ── submit_sm_resp ─────────────────────────────────────────────────────────────
+
+/// `submit_sm_resp` PDU body — SMSC response to a `submit_sm`.
+///
+/// Reference: SMPP 3.4 spec §4.2.2, Table 4-13.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmitSmResp {
+    /// SMSC-assigned message identifier. Empty on error responses (§5.2.4).
+    pub message_id: String,
+}
+
+impl SubmitSmResp {
+    /// Decodes the PDU body (the bytes after the 16-byte header) into a
+    /// [`SubmitSmResp`]. Never panics on untrusted input.
+    pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(body);
+        let message_id = r.read_cstr()?;
+        Ok(Self { message_id })
+    }
+
+    /// Serialises the full PDU (header + body) into `out`.
+    ///
+    /// `status` is `CommandStatus::ESME_ROK` on success, or an error code set
+    /// by the SMSC.
+    pub fn encode(&self, sequence_number: u32, status: CommandStatus, out: &mut Vec<u8>) {
+        let mut body = Vec::new();
+        body.extend_from_slice(self.message_id.as_bytes());
+        body.push(0);
+
+        Header {
+            command_length: (HEADER_LEN + body.len()) as u32,
+            command_id: CommandId::SubmitSmResp,
+            command_status: status,
+            sequence_number,
+        }
+        .encode(out);
+        out.extend_from_slice(&body);
+    }
+}
