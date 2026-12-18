@@ -1,6 +1,8 @@
 //! `Pdu::decode` and `Pdu::encode` round-trip tests.
 
-use smppkit::codec::{CommandId, CommandStatus, DecodeError, Pdu};
+use smppkit::codec::{
+    CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, MAX_PDU_LEN, Pdu,
+};
 
 // ── fixtures ─────────────────────────────────────────────────────────────────
 
@@ -191,4 +193,41 @@ fn truncate_every_offset_no_panic() {
     for len in 0..SUBMIT_SM.len() {
         let _ = Pdu::decode(&SUBMIT_SM[..len]);
     }
+}
+
+// ── Unknown body size limits ──────────────────────────────────────────────────
+
+fn unknown_pdu(body_len: usize) -> Pdu {
+    Pdu::Unknown {
+        header: Header {
+            command_length: 0,
+            command_id: CommandId::Other(0xFF),
+            command_status: CommandStatus::ESME_ROK,
+            sequence_number: 1,
+        },
+        body: vec![0u8; body_len],
+    }
+}
+
+#[test]
+fn unknown_body_at_max_encodes_ok() {
+    let max_body = (MAX_PDU_LEN as usize) - HEADER_LEN;
+    let mut out = Vec::new();
+    assert!(
+        unknown_pdu(max_body)
+            .encode(1, CommandStatus::ESME_ROK, &mut out)
+            .is_ok()
+    );
+}
+
+#[test]
+fn unknown_body_over_max_errors() {
+    let over_body = (MAX_PDU_LEN as usize) - HEADER_LEN + 1;
+    let mut out = Vec::new();
+    assert_eq!(
+        unknown_pdu(over_body).encode(1, CommandStatus::ESME_ROK, &mut out),
+        Err(EncodeError::PduTooLong {
+            actual: MAX_PDU_LEN as usize + 1
+        }),
+    );
 }

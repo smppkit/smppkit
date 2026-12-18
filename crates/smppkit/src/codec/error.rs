@@ -80,6 +80,11 @@ pub enum EncodeError {
         /// Actual length.
         actual: usize,
     },
+    /// The encoded PDU would exceed the 65535-byte wire maximum (§3.2).
+    PduTooLong {
+        /// Actual encoded length in bytes.
+        actual: usize,
+    },
 }
 
 impl fmt::Display for EncodeError {
@@ -97,6 +102,9 @@ impl fmt::Display for EncodeError {
             }
             Self::MessageTooLong { actual } => {
                 write!(f, "short_message is too long: max 254 bytes, got {actual}")
+            }
+            Self::PduTooLong { actual } => {
+                write!(f, "PDU is too long: max 65535 bytes, got {actual}")
             }
         }
     }

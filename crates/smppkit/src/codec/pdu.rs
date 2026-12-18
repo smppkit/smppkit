@@ -2,7 +2,7 @@
 
 use super::{
     BindBody, BindResp, CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header,
-    SubmitSm, SubmitSmResp,
+    MAX_PDU_LEN, SubmitSm, SubmitSmResp,
 };
 
 /// A fully-decoded SMPP 3.4 PDU — header dispatched to the right body type.
@@ -119,9 +119,13 @@ impl Pdu {
             Self::SubmitSm(p) => p.encode(sequence_number, out),
             Self::SubmitSmResp(p) => p.encode(sequence_number, command_status, out),
             Self::Unknown { header, body } => {
+                let total = HEADER_LEN + body.len();
+                let command_length = u32::try_from(total)
+                    .ok()
+                    .filter(|&n| n <= MAX_PDU_LEN)
+                    .ok_or(EncodeError::PduTooLong { actual: total })?;
                 Header {
-                    command_length: u32::try_from(HEADER_LEN + body.len())
-                        .expect("PDU length fits u32"),
+                    command_length,
                     command_id: header.command_id,
                     command_status,
                     sequence_number,
