@@ -70,6 +70,11 @@ pub enum EncodeError {
         /// Field name.
         field: &'static str,
     },
+    /// A TLV optional parameter value exceeded the 65535-byte wire maximum (§5.3).
+    TlvValueTooLong {
+        /// Actual value length in bytes.
+        actual: usize,
+    },
     /// `short_message` exceeded the 254-byte maximum (§4.4.1).
     MessageTooLong {
         /// Actual length.
@@ -86,6 +91,9 @@ impl fmt::Display for EncodeError {
             ),
             Self::NulInField { field } => {
                 write!(f, "field `{field}` contains a NUL byte")
+            }
+            Self::TlvValueTooLong { actual } => {
+                write!(f, "TLV value is too long: max 65535 bytes, got {actual}")
             }
             Self::MessageTooLong { actual } => {
                 write!(f, "short_message is too long: max 254 bytes, got {actual}")
