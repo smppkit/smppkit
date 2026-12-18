@@ -19,7 +19,10 @@
 //! This codec layer is stateless and does not enforce these rules. Enforcement
 //! is the responsibility of the session layer (the `client` feature).
 
-use super::{CommandId, CommandStatus, DecodeError, HEADER_LEN, Header, buf::Reader};
+use super::{
+    CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, Tlv,
+    buf::{Reader, validate_cstr},
+};
 
 // ── request ──────────────────────────────────────────────────────────────────
 
@@ -40,6 +43,8 @@ pub struct BindBody {
     pub addr_npi: u8,
     /// ESME address range (§5.2.7). Max 40 chars.
     pub address_range: String,
+    /// Optional TLV parameters (§5.3).
+    pub tlvs: Vec<Tlv>,
 }
 
 impl BindBody {
@@ -48,33 +53,70 @@ impl BindBody {
     /// `bind_transceiver`. Never panics on untrusted input.
     pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(body);
+        let system_id = r.read_cstr("system_id")?;
+        let password = r.read_cstr("password")?;
+        let system_type = r.read_cstr("system_type")?;
+        let interface_version = r.read_u8("interface_version")?;
+        let addr_ton = r.read_u8("addr_ton")?;
+        let addr_npi = r.read_u8("addr_npi")?;
+        let address_range = r.read_cstr("address_range")?;
+        let tlvs = r.read_tlvs()?;
         Ok(Self {
-            system_id: r.read_cstr()?,
-            password: r.read_cstr()?,
-            system_type: r.read_cstr()?,
-            interface_version: r.read_u8()?,
-            addr_ton: r.read_u8()?,
-            addr_npi: r.read_u8()?,
-            address_range: r.read_cstr()?,
+            system_id,
+            password,
+            system_type,
+            interface_version,
+            addr_ton,
+            addr_npi,
+            address_range,
+            tlvs,
         })
     }
 
     /// Serialises as a `bind_transmitter` PDU (§4.1.1).
-    pub fn encode_transmitter(&self, sequence_number: u32, out: &mut Vec<u8>) {
-        self.encode_with(CommandId::BindTransmitter, sequence_number, out);
+    ///
+    /// Returns [`EncodeError`] if any field fails validation.
+    pub fn encode_transmitter(
+        &self,
+        sequence_number: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        self.encode_with(CommandId::BindTransmitter, sequence_number, out)
     }
 
     /// Serialises as a `bind_receiver` PDU (§4.1.2).
-    pub fn encode_receiver(&self, sequence_number: u32, out: &mut Vec<u8>) {
-        self.encode_with(CommandId::BindReceiver, sequence_number, out);
+    ///
+    /// Returns [`EncodeError`] if any field fails validation.
+    pub fn encode_receiver(
+        &self,
+        sequence_number: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        self.encode_with(CommandId::BindReceiver, sequence_number, out)
     }
 
     /// Serialises as a `bind_transceiver` PDU (§4.1.5).
-    pub fn encode_transceiver(&self, sequence_number: u32, out: &mut Vec<u8>) {
-        self.encode_with(CommandId::BindTransceiver, sequence_number, out);
+    ///
+    /// Returns [`EncodeError`] if any field fails validation.
+    pub fn encode_transceiver(
+        &self,
+        sequence_number: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        self.encode_with(CommandId::BindTransceiver, sequence_number, out)
     }
 
-    fn encode_with(&self, command_id: CommandId, sequence_number: u32, out: &mut Vec<u8>) {
+    fn encode_with(
+        &self,
+        command_id: CommandId,
+        sequence_number: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        validate_cstr("system_id", &self.system_id, 15)?;
+        validate_cstr("password", &self.password, 8)?;
+        validate_cstr("system_type", &self.system_type, 12)?;
+        validate_cstr("address_range", &self.address_range, 40)?;
+
         let mut body = Vec::new();
         body.extend_from_slice(self.system_id.as_bytes());
         body.push(0);
@@ -87,15 +129,19 @@ impl BindBody {
         body.push(self.addr_npi);
         body.extend_from_slice(self.address_range.as_bytes());
         body.push(0);
+        for tlv in &self.tlvs {
+            tlv.encode(&mut body);
+        }
 
         Header {
-            command_length: (HEADER_LEN + body.len()) as u32,
+            command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
             command_id,
             command_status: CommandStatus::ESME_ROK,
             sequence_number,
         }
         .encode(out);
         out.extend_from_slice(&body);
+        Ok(())
     }
 }
 
@@ -106,47 +152,64 @@ impl BindBody {
 pub struct BindResp {
     /// SMSC identifier echoed back to the ESME (§5.2.1). Max 15 chars.
     pub system_id: String,
+    /// Optional TLV parameters (§5.3).
+    pub tlvs: Vec<Tlv>,
 }
 
 impl BindResp {
     /// Decodes the PDU body (bytes after the 16-byte header) into a
     /// [`BindResp`]. Valid for all three bind response variants. Never panics
     /// on untrusted input.
+    ///
+    /// An empty body (some SMSCs send this on error) is accepted and returns
+    /// `system_id == ""`.
     pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
+        if body.is_empty() {
+            return Ok(Self {
+                system_id: String::new(),
+                tlvs: vec![],
+            });
+        }
         let mut r = Reader::new(body);
-        Ok(Self {
-            system_id: r.read_cstr()?,
-        })
+        let system_id = r.read_cstr("system_id")?;
+        let tlvs = r.read_tlvs()?;
+        Ok(Self { system_id, tlvs })
     }
 
     /// Serialises as a `bind_transmitter_resp` PDU (§4.1.1.1).
+    ///
+    /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode_transmitter_resp(
         &self,
         sequence_number: u32,
         status: CommandStatus,
         out: &mut Vec<u8>,
-    ) {
-        self.encode_with(CommandId::BindTransmitterResp, sequence_number, status, out);
+    ) -> Result<(), EncodeError> {
+        self.encode_with(CommandId::BindTransmitterResp, sequence_number, status, out)
     }
 
     /// Serialises as a `bind_receiver_resp` PDU (§4.1.2.1).
+    ///
+    /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode_receiver_resp(
         &self,
         sequence_number: u32,
         status: CommandStatus,
         out: &mut Vec<u8>,
-    ) {
-        self.encode_with(CommandId::BindReceiverResp, sequence_number, status, out);
+    ) -> Result<(), EncodeError> {
+        self.encode_with(CommandId::BindReceiverResp, sequence_number, status, out)
     }
 
     /// Serialises as a `bind_transceiver_resp` PDU (§4.1.5.1).
+    ///
+    /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode_transceiver_resp(
         &self,
         sequence_number: u32,
         status: CommandStatus,
         out: &mut Vec<u8>,
-    ) {
-        self.encode_with(CommandId::BindTransceiverResp, sequence_number, status, out);
+    ) -> Result<(), EncodeError> {
+        self.encode_with(CommandId::BindTransceiverResp, sequence_number, status, out)
     }
 
     fn encode_with(
@@ -155,18 +218,24 @@ impl BindResp {
         sequence_number: u32,
         status: CommandStatus,
         out: &mut Vec<u8>,
-    ) {
+    ) -> Result<(), EncodeError> {
+        validate_cstr("system_id", &self.system_id, 15)?;
+
         let mut body = Vec::new();
         body.extend_from_slice(self.system_id.as_bytes());
         body.push(0);
+        for tlv in &self.tlvs {
+            tlv.encode(&mut body);
+        }
 
         Header {
-            command_length: (HEADER_LEN + body.len()) as u32,
+            command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
             command_id,
             command_status: status,
             sequence_number,
         }
         .encode(out);
         out.extend_from_slice(&body);
+        Ok(())
     }
 }
