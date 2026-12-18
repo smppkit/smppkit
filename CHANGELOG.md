@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Tooling: `/review-pr` skill for reviewing changes against `CLAUDE.md`.
-- Codec: `Pdu` enum with `decode` / `encode` dispatchers for all currently-supported PDU types.
+- Codec: `Pdu` enum with `decode` / `encode` dispatchers for all currently-supported PDU types (#7).
 - Workspace skeleton, CI.
 - Codec: PDU header, `CommandId`, `CommandStatus`.
 - Codec: bind PDUs (#20); `EncodeError`, `Truncated`, bodyless error responses (#21).

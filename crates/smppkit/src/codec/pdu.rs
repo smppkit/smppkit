@@ -35,7 +35,7 @@ pub enum Pdu {
     /// A PDU with an unrecognised or not-yet-implemented `command_id`.
     ///
     /// The session layer should reply with `generic_nack` and
-    /// `ESME_RINVCMDID` (§4.9).
+    /// `ESME_RINVCMDID` (§4.3).
     Unknown {
         /// The raw header of the unrecognised PDU.
         header: Header,
