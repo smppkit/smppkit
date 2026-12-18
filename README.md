@@ -13,7 +13,7 @@ Simple, testable SMPP 3.4 client for Rust, with a built-in mock SMSC.
 
 ## Roadmap
 
-v0.1:
+Tracked in the [v0.1 milestone](https://github.com/smppkit/smppkit/milestone/1). v0.1:
 
 - [ ] Codec for core PDUs: bind_transceiver, submit_sm, deliver_sm, enquire_link, unbind, generic_nack (and responses)
 - [ ] Mock SMSC (`testkit` feature): accepts binds, acks submit_sm, sends delivery receipts
