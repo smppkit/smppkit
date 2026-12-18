@@ -1,12 +1,15 @@
-//! `submit_sm` (§4.2.1) and `submit_sm_resp` (§4.2.2) PDUs.
+//! `submit_sm` (§4.4.1) and `submit_sm_resp` (§4.4.2) PDUs.
 
-use super::{CommandId, CommandStatus, DecodeError, HEADER_LEN, Header, buf::Reader};
+use super::{
+    CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, Tlv,
+    buf::{Reader, validate_cstr},
+};
 
 // ── submit_sm ─────────────────────────────────────────────────────────────────
 
 /// `submit_sm` PDU body — an ESME submits a short message to the SMSC.
 ///
-/// Reference: SMPP 3.4 spec §4.2.1, Table 4-11.
+/// Reference: SMPP 3.4 spec §4.4.1.
 ///
 /// # Session constraints (§2.1)
 ///
@@ -51,6 +54,8 @@ pub struct SubmitSm {
     pub sm_default_msg_id: u8,
     /// Content of the short message (§5.2.21). Max 254 bytes.
     pub short_message: Vec<u8>,
+    /// Optional TLV parameters (§5.3).
+    pub tlvs: Vec<Tlv>,
 }
 
 impl SubmitSm {
@@ -58,24 +63,25 @@ impl SubmitSm {
     /// [`SubmitSm`]. Never panics on untrusted input.
     pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(body);
-        let service_type = r.read_cstr()?;
-        let source_addr_ton = r.read_u8()?;
-        let source_addr_npi = r.read_u8()?;
-        let source_addr = r.read_cstr()?;
-        let dest_addr_ton = r.read_u8()?;
-        let dest_addr_npi = r.read_u8()?;
-        let destination_addr = r.read_cstr()?;
-        let esm_class = r.read_u8()?;
-        let protocol_id = r.read_u8()?;
-        let priority_flag = r.read_u8()?;
-        let schedule_delivery_time = r.read_cstr()?;
-        let validity_period = r.read_cstr()?;
-        let registered_delivery = r.read_u8()?;
-        let replace_if_present_flag = r.read_u8()?;
-        let data_coding = r.read_u8()?;
-        let sm_default_msg_id = r.read_u8()?;
-        let sm_length = r.read_u8()? as usize;
-        let short_message = r.read_bytes(sm_length)?.to_vec();
+        let service_type = r.read_cstr("service_type")?;
+        let source_addr_ton = r.read_u8("source_addr_ton")?;
+        let source_addr_npi = r.read_u8("source_addr_npi")?;
+        let source_addr = r.read_cstr("source_addr")?;
+        let dest_addr_ton = r.read_u8("dest_addr_ton")?;
+        let dest_addr_npi = r.read_u8("dest_addr_npi")?;
+        let destination_addr = r.read_cstr("destination_addr")?;
+        let esm_class = r.read_u8("esm_class")?;
+        let protocol_id = r.read_u8("protocol_id")?;
+        let priority_flag = r.read_u8("priority_flag")?;
+        let schedule_delivery_time = r.read_cstr("schedule_delivery_time")?;
+        let validity_period = r.read_cstr("validity_period")?;
+        let registered_delivery = r.read_u8("registered_delivery")?;
+        let replace_if_present_flag = r.read_u8("replace_if_present_flag")?;
+        let data_coding = r.read_u8("data_coding")?;
+        let sm_default_msg_id = r.read_u8("sm_default_msg_id")?;
+        let sm_length = usize::from(r.read_u8("sm_length")?);
+        let short_message = r.read_bytes(sm_length, "short_message")?.to_vec();
+        let tlvs = r.read_tlvs()?;
         Ok(Self {
             service_type,
             source_addr_ton,
@@ -94,11 +100,25 @@ impl SubmitSm {
             data_coding,
             sm_default_msg_id,
             short_message,
+            tlvs,
         })
     }
 
     /// Serialises the full PDU (header + body) into `out`.
-    pub fn encode(&self, sequence_number: u32, out: &mut Vec<u8>) {
+    ///
+    /// Returns [`EncodeError`] if any field fails validation.
+    pub fn encode(&self, sequence_number: u32, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        validate_cstr("service_type", &self.service_type, 5)?;
+        validate_cstr("source_addr", &self.source_addr, 20)?;
+        validate_cstr("destination_addr", &self.destination_addr, 20)?;
+        validate_cstr("schedule_delivery_time", &self.schedule_delivery_time, 16)?;
+        validate_cstr("validity_period", &self.validity_period, 16)?;
+        if self.short_message.len() > 254 {
+            return Err(EncodeError::MessageTooLong {
+                actual: self.short_message.len(),
+            });
+        }
+
         let mut body = Vec::new();
         body.extend_from_slice(self.service_type.as_bytes());
         body.push(0);
@@ -121,17 +141,21 @@ impl SubmitSm {
         body.push(self.replace_if_present_flag);
         body.push(self.data_coding);
         body.push(self.sm_default_msg_id);
-        body.push(self.short_message.len() as u8);
+        body.push(u8::try_from(self.short_message.len()).expect("validated above"));
         body.extend_from_slice(&self.short_message);
+        for tlv in &self.tlvs {
+            tlv.encode(&mut body);
+        }
 
         Header {
-            command_length: (HEADER_LEN + body.len()) as u32,
+            command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
             command_id: CommandId::SubmitSm,
             command_status: CommandStatus::ESME_ROK,
             sequence_number,
         }
         .encode(out);
         out.extend_from_slice(&body);
+        Ok(())
     }
 }
 
@@ -139,7 +163,7 @@ impl SubmitSm {
 
 /// `submit_sm_resp` PDU body — SMSC response to a `submit_sm`.
 ///
-/// Reference: SMPP 3.4 spec §4.2.2, Table 4-13.
+/// Reference: SMPP 3.4 spec §4.4.2.
 ///
 /// # Session constraints (§2.1)
 ///
@@ -149,33 +173,58 @@ impl SubmitSm {
 pub struct SubmitSmResp {
     /// SMSC-assigned message identifier. Empty on error responses (§5.2.4).
     pub message_id: String,
+    /// Optional TLV parameters (§5.3).
+    pub tlvs: Vec<Tlv>,
 }
 
 impl SubmitSmResp {
     /// Decodes the PDU body (the bytes after the 16-byte header) into a
     /// [`SubmitSmResp`]. Never panics on untrusted input.
+    ///
+    /// An empty body (some SMSCs send this on error) is accepted and returns
+    /// `message_id == ""`.
     pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
+        if body.is_empty() {
+            return Ok(Self {
+                message_id: String::new(),
+                tlvs: vec![],
+            });
+        }
         let mut r = Reader::new(body);
-        let message_id = r.read_cstr()?;
-        Ok(Self { message_id })
+        let message_id = r.read_cstr("message_id")?;
+        let tlvs = r.read_tlvs()?;
+        Ok(Self { message_id, tlvs })
     }
 
     /// Serialises the full PDU (header + body) into `out`.
     ///
     /// `status` is `CommandStatus::ESME_ROK` on success, or an error code set
     /// by the SMSC.
-    pub fn encode(&self, sequence_number: u32, status: CommandStatus, out: &mut Vec<u8>) {
+    ///
+    /// Returns [`EncodeError`] if any field fails validation.
+    pub fn encode(
+        &self,
+        sequence_number: u32,
+        status: CommandStatus,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        validate_cstr("message_id", &self.message_id, 64)?;
+
         let mut body = Vec::new();
         body.extend_from_slice(self.message_id.as_bytes());
         body.push(0);
+        for tlv in &self.tlvs {
+            tlv.encode(&mut body);
+        }
 
         Header {
-            command_length: (HEADER_LEN + body.len()) as u32,
+            command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
             command_id: CommandId::SubmitSmResp,
             command_status: status,
             sequence_number,
         }
         .encode(out);
         out.extend_from_slice(&body);
+        Ok(())
     }
 }

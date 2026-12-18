@@ -1,6 +1,8 @@
 //! submit_sm and submit_sm_resp tests on raw wire bytes.
 
-use smppkit::codec::{CommandId, CommandStatus, DecodeError, Header, SubmitSm, SubmitSmResp};
+use smppkit::codec::{
+    CommandId, CommandStatus, DecodeError, EncodeError, Header, SubmitSm, SubmitSmResp,
+};
 
 // submit_sm: service_type="", src=TON1/NPI1/"12345", dst=TON1/NPI1/"67890",
 //            esm/prot/pri=0, sched="", valid="", regdel/repl/dc/defid=0,
@@ -83,23 +85,24 @@ fn decodes_submit_sm_body() {
     assert_eq!(pdu.data_coding, 0);
     assert_eq!(pdu.sm_default_msg_id, 0);
     assert_eq!(pdu.short_message, b"Hello");
+    assert_eq!(pdu.tlvs, vec![]);
 }
 
 #[test]
 fn submit_sm_round_trip() {
     let pdu = SubmitSm::decode_body(&SUBMIT_SM[16..]).unwrap();
     let mut out = Vec::new();
-    pdu.encode(1, &mut out);
+    pdu.encode(1, &mut out).unwrap();
     assert_eq!(out.as_slice(), SUBMIT_SM.as_slice());
 }
 
 #[test]
 fn submit_sm_missing_nul() {
     // body with no NUL at all — service_type field never ends
-    assert_eq!(
+    assert!(matches!(
         SubmitSm::decode_body(b"no-nul-terminator"),
-        Err(DecodeError::MissingNul),
-    );
+        Err(DecodeError::MissingNul { field: _ }),
+    ));
 }
 
 #[test]
@@ -107,7 +110,7 @@ fn submit_sm_truncated_body() {
     // only the first byte of the body is present
     assert!(matches!(
         SubmitSm::decode_body(&[]),
-        Err(DecodeError::MissingNul),
+        Err(DecodeError::MissingNul { field: _ }),
     ));
 }
 
@@ -127,20 +130,97 @@ fn decodes_submit_sm_resp_body() {
     let body = &SUBMIT_SM_RESP[16..];
     let pdu = SubmitSmResp::decode_body(body).unwrap();
     assert_eq!(pdu.message_id, "1234567890");
+    assert_eq!(pdu.tlvs, vec![]);
 }
 
 #[test]
 fn submit_sm_resp_round_trip() {
     let pdu = SubmitSmResp::decode_body(&SUBMIT_SM_RESP[16..]).unwrap();
     let mut out = Vec::new();
-    pdu.encode(1, CommandStatus::ESME_ROK, &mut out);
+    pdu.encode(1, CommandStatus::ESME_ROK, &mut out).unwrap();
     assert_eq!(out.as_slice(), SUBMIT_SM_RESP.as_slice());
 }
 
 #[test]
 fn submit_sm_resp_missing_nul() {
-    assert_eq!(
+    assert!(matches!(
         SubmitSmResp::decode_body(b"no-nul"),
-        Err(DecodeError::MissingNul),
-    );
+        Err(DecodeError::MissingNul { field: _ }),
+    ));
+}
+
+#[test]
+fn submit_sm_resp_empty_body() {
+    let pdu = SubmitSmResp::decode_body(&[]).unwrap();
+    assert_eq!(pdu.message_id, "");
+    assert_eq!(pdu.tlvs, vec![]);
+}
+
+#[test]
+fn encode_rejects_message_too_long() {
+    let pdu = SubmitSm {
+        service_type: String::new(),
+        source_addr_ton: 0,
+        source_addr_npi: 0,
+        source_addr: String::new(),
+        dest_addr_ton: 0,
+        dest_addr_npi: 0,
+        destination_addr: String::new(),
+        esm_class: 0,
+        protocol_id: 0,
+        priority_flag: 0,
+        schedule_delivery_time: String::new(),
+        validity_period: String::new(),
+        registered_delivery: 0,
+        replace_if_present_flag: 0,
+        data_coding: 0,
+        sm_default_msg_id: 0,
+        short_message: vec![0u8; 255],
+        tlvs: vec![],
+    };
+    let mut out = Vec::new();
+    assert!(matches!(
+        pdu.encode(1, &mut out),
+        Err(EncodeError::MessageTooLong { actual: 255 }),
+    ));
+}
+
+#[test]
+fn encode_accepts_message_max_len() {
+    let pdu = SubmitSm {
+        service_type: String::new(),
+        source_addr_ton: 0,
+        source_addr_npi: 0,
+        source_addr: String::new(),
+        dest_addr_ton: 0,
+        dest_addr_npi: 0,
+        destination_addr: String::new(),
+        esm_class: 0,
+        protocol_id: 0,
+        priority_flag: 0,
+        schedule_delivery_time: String::new(),
+        validity_period: String::new(),
+        registered_delivery: 0,
+        replace_if_present_flag: 0,
+        data_coding: 0,
+        sm_default_msg_id: 0,
+        short_message: vec![0u8; 254],
+        tlvs: vec![],
+    };
+    let mut out = Vec::new();
+    assert!(pdu.encode(1, &mut out).is_ok());
+}
+
+#[test]
+fn truncate_submit_sm_at_every_offset() {
+    // For every proper prefix of the submit_sm body, decode_body must return
+    // an error — never panic.
+    let body = &SUBMIT_SM[16..];
+    for len in 0..body.len() {
+        let result = SubmitSm::decode_body(&body[..len]);
+        assert!(
+            result.is_err(),
+            "expected error for prefix length {len}, got Ok"
+        );
+    }
 }
