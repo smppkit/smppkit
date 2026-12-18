@@ -41,3 +41,4 @@ smppkit is a simple, testable SMPP 3.4 client for Rust, with a built-in mock SMS
 - The PR description says `Closes #<issue>` and what was tested.
 - Add a line to `CHANGELOG.md` under `Unreleased`.
 - All changes go through a pull request. Never push to `main`.
+- Before merging, run the `/review-pr` skill (`.claude/skills/review-pr/`) and fix what it marks as blocking.
