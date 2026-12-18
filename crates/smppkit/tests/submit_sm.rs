@@ -1,6 +1,8 @@
 //! submit_sm and submit_sm_resp tests on raw wire bytes.
 
-use smppkit::codec::{CommandId, CommandStatus, DecodeError, Header, SubmitSm, SubmitSmResp};
+use smppkit::codec::{
+    CommandId, CommandStatus, DecodeError, EncodeError, Header, SubmitSm, SubmitSmResp, Tlv,
+};
 
 // submit_sm: service_type="", src=TON1/NPI1/"12345", dst=TON1/NPI1/"67890",
 //            esm/prot/pri=0, sched="", valid="", regdel/repl/dc/defid=0,
@@ -143,4 +145,78 @@ fn submit_sm_resp_missing_nul() {
         SubmitSmResp::decode_body(b"no-nul"),
         Err(DecodeError::MissingNul),
     );
+}
+
+// ── TLV integration ───────────────────────────────────────────────────────────
+
+// submit_sm_resp with one TLV: tag=0x001D (additional_status_info_text),
+// length=2, value=[0x4F, 0x4B] ("OK")
+// body: "msgid\0" + TLV(4 header + 2 value) = 6 + 6 = 12 bytes
+// total: 16 + 12 = 28 = 0x1C
+#[rustfmt::skip]
+const SUBMIT_SM_RESP_WITH_TLV: [u8; 28] = [
+    // ── header ──────────────────────────────────────────────────────────────
+    0x00, 0x00, 0x00, 0x1C, // command_length  = 28
+    0x80, 0x00, 0x00, 0x04, // command_id      = submit_sm_resp
+    0x00, 0x00, 0x00, 0x00, // command_status  = ESME_ROK
+    0x00, 0x00, 0x00, 0x01, // sequence_number = 1
+    // ── body ────────────────────────────────────────────────────────────────
+    0x6D, 0x73, 0x67, 0x69, 0x64, 0x00, // message_id = "msgid\0"
+    // ── TLV: additional_status_info_text ────────────────────────────────────
+    0x00, 0x1D, // tag    = 0x001D
+    0x00, 0x02, // length = 2
+    0x4F, 0x4B, // value  = "OK"
+];
+
+#[test]
+fn decodes_submit_sm_resp_with_tlv() {
+    let pdu = SubmitSmResp::decode_body(&SUBMIT_SM_RESP_WITH_TLV[16..]).unwrap();
+    assert_eq!(pdu.message_id, "msgid");
+    assert_eq!(
+        pdu.tlvs,
+        vec![Tlv {
+            tag: 0x001D,
+            value: vec![0x4F, 0x4B]
+        }]
+    );
+}
+
+#[test]
+fn submit_sm_resp_tlv_round_trip() {
+    let pdu = SubmitSmResp::decode_body(&SUBMIT_SM_RESP_WITH_TLV[16..]).unwrap();
+    let mut out = Vec::new();
+    pdu.encode(1, CommandStatus::ESME_ROK, &mut out).unwrap();
+    assert_eq!(out.as_slice(), SUBMIT_SM_RESP_WITH_TLV.as_slice());
+}
+
+#[test]
+fn submit_sm_resp_truncated_tlv_errors() {
+    let body = &SUBMIT_SM_RESP_WITH_TLV[16..];
+    // Truncate inside the TLV section (after "msgid\0" = 6 bytes in body)
+    for len in 7..body.len() {
+        assert_eq!(
+            SubmitSmResp::decode_body(&body[..len]),
+            Err(DecodeError::Tlv),
+            "expected Tlv error at body length {len}"
+        );
+    }
+}
+
+#[test]
+fn submit_sm_message_too_long_errors() {
+    let mut pdu = SubmitSm::decode_body(&SUBMIT_SM[16..]).unwrap();
+    pdu.short_message = vec![0u8; 255];
+    let mut out = Vec::new();
+    assert_eq!(
+        pdu.encode(1, &mut out),
+        Err(EncodeError::MessageTooLong { actual: 255 })
+    );
+}
+
+#[test]
+fn submit_sm_message_at_max_length_ok() {
+    let mut pdu = SubmitSm::decode_body(&SUBMIT_SM[16..]).unwrap();
+    pdu.short_message = vec![0u8; 254];
+    let mut out = Vec::new();
+    pdu.encode(1, &mut out).unwrap();
 }

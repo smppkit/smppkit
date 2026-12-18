@@ -105,8 +105,14 @@ impl SubmitSm {
 
     /// Serialises the full PDU (header + body) into `out`.
     ///
-    /// Returns [`EncodeError`] if any TLV value exceeds 65535 bytes.
+    /// Returns [`EncodeError`] if `short_message` exceeds 254 bytes or any TLV
+    /// value exceeds 65535 bytes.
     pub fn encode(&self, sequence_number: u32, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        if self.short_message.len() > 254 {
+            return Err(EncodeError::MessageTooLong {
+                actual: self.short_message.len(),
+            });
+        }
         let mut body = Vec::new();
         body.extend_from_slice(self.service_type.as_bytes());
         body.push(0);
@@ -129,7 +135,7 @@ impl SubmitSm {
         body.push(self.replace_if_present_flag);
         body.push(self.data_coding);
         body.push(self.sm_default_msg_id);
-        body.push(self.short_message.len() as u8);
+        body.push(u8::try_from(self.short_message.len()).expect("validated above"));
         body.extend_from_slice(&self.short_message);
         for tlv in &self.tlvs {
             tlv.encode(&mut body)?;

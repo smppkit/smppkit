@@ -42,6 +42,11 @@ pub enum EncodeError {
         /// Actual value length in bytes.
         actual: usize,
     },
+    /// `short_message` exceeded the 254-byte maximum (§4.2.1).
+    MessageTooLong {
+        /// Actual length.
+        actual: usize,
+    },
 }
 
 impl fmt::Display for EncodeError {
@@ -49,6 +54,9 @@ impl fmt::Display for EncodeError {
         match self {
             Self::TlvValueTooLong { actual } => {
                 write!(f, "TLV value is too long: max 65535 bytes, got {actual}")
+            }
+            Self::MessageTooLong { actual } => {
+                write!(f, "short_message is too long: max 254 bytes, got {actual}")
             }
         }
     }
