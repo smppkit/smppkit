@@ -12,11 +12,6 @@ impl<'a> Reader<'a> {
         Self { buf, pos: 0 }
     }
 
-    /// Returns the number of unread bytes remaining.
-    pub(super) fn remaining(&self) -> usize {
-        self.buf.len() - self.pos
-    }
-
     /// Reads a single byte from the named field.
     ///
     /// Body truncation returns [`DecodeError::Truncated`], not `Incomplete`.
@@ -61,37 +56,14 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Reads all remaining bytes as a sequence of TLV records.
+    /// Reads all remaining bytes as a sequence of TLV records (§3.2.4, §5.3).
     ///
-    /// Each record is `tag` (2 bytes BE) + `length` (2 bytes BE) + `value`
-    /// (`length` bytes). Any truncation or malformed record returns
+    /// Any truncation or malformed record returns
     /// [`DecodeError::Tlv`](super::DecodeError::Tlv).
     pub(super) fn read_tlvs(&mut self) -> Result<Vec<Tlv>, DecodeError> {
-        let mut tlvs = Vec::new();
-        while self.remaining() > 0 {
-            if self.remaining() < 4 {
-                return Err(DecodeError::Tlv);
-            }
-            let tag_bytes = self
-                .buf
-                .get(self.pos..self.pos + 2)
-                .ok_or(DecodeError::Tlv)?;
-            let tag = u16::from_be_bytes([tag_bytes[0], tag_bytes[1]]);
-            self.pos += 2;
-            let len_bytes = self
-                .buf
-                .get(self.pos..self.pos + 2)
-                .ok_or(DecodeError::Tlv)?;
-            let vlen = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
-            self.pos += 2;
-            let value = self
-                .buf
-                .get(self.pos..self.pos + vlen)
-                .ok_or(DecodeError::Tlv)?
-                .to_vec();
-            self.pos += vlen;
-            tlvs.push(Tlv { tag, value });
-        }
+        let rest = self.buf.get(self.pos..).unwrap_or(&[]);
+        let tlvs = Tlv::decode_all(rest)?;
+        self.pos = self.buf.len();
         Ok(tlvs)
     }
 }

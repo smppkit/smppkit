@@ -130,7 +130,7 @@ impl BindBody {
         body.extend_from_slice(self.address_range.as_bytes());
         body.push(0);
         for tlv in &self.tlvs {
-            tlv.encode(&mut body);
+            tlv.encode(&mut body)?;
         }
 
         Header {
@@ -225,7 +225,7 @@ impl BindResp {
         body.extend_from_slice(self.system_id.as_bytes());
         body.push(0);
         for tlv in &self.tlvs {
-            tlv.encode(&mut body);
+            tlv.encode(&mut body)?;
         }
 
         Header {

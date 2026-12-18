@@ -144,7 +144,7 @@ impl SubmitSm {
         body.push(u8::try_from(self.short_message.len()).expect("validated above"));
         body.extend_from_slice(&self.short_message);
         for tlv in &self.tlvs {
-            tlv.encode(&mut body);
+            tlv.encode(&mut body)?;
         }
 
         Header {
@@ -214,7 +214,7 @@ impl SubmitSmResp {
         body.extend_from_slice(self.message_id.as_bytes());
         body.push(0);
         for tlv in &self.tlvs {
-            tlv.encode(&mut body);
+            tlv.encode(&mut body)?;
         }
 
         Header {
