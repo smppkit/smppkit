@@ -2,7 +2,7 @@
 
 use super::{
     BindBody, BindResp, CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header,
-    MAX_PDU_LEN, SubmitSm, SubmitSmResp,
+    HeaderOnlyBody, MAX_PDU_LEN, SubmitSm, SubmitSmResp,
 };
 
 /// A fully-decoded SMPP 3.4 PDU — header dispatched to the right body type.
@@ -32,6 +32,16 @@ pub enum Pdu {
     SubmitSm(SubmitSm),
     /// `submit_sm_resp` response (§4.4.2).
     SubmitSmResp(SubmitSmResp),
+    /// `unbind` request (§4.2.1).
+    Unbind(HeaderOnlyBody),
+    /// `unbind_resp` response (§4.2.2).
+    UnbindResp(HeaderOnlyBody),
+    /// `generic_nack` response (§4.3).
+    GenericNack(HeaderOnlyBody),
+    /// `enquire_link` request (§4.11.1).
+    EnquireLink(HeaderOnlyBody),
+    /// `enquire_link_resp` response (§4.11.2).
+    EnquireLinkResp(HeaderOnlyBody),
     /// A PDU with an unrecognised or not-yet-implemented `command_id`.
     ///
     /// The session layer should reply with `generic_nack` and
@@ -81,6 +91,11 @@ impl Pdu {
             }
             CommandId::SubmitSm => Self::SubmitSm(SubmitSm::decode_body(body)?),
             CommandId::SubmitSmResp => Self::SubmitSmResp(SubmitSmResp::decode_body(body)?),
+            CommandId::Unbind => Self::Unbind(HeaderOnlyBody::decode_body(body)?),
+            CommandId::UnbindResp => Self::UnbindResp(HeaderOnlyBody::decode_body(body)?),
+            CommandId::GenericNack => Self::GenericNack(HeaderOnlyBody::decode_body(body)?),
+            CommandId::EnquireLink => Self::EnquireLink(HeaderOnlyBody::decode_body(body)?),
+            CommandId::EnquireLinkResp => Self::EnquireLinkResp(HeaderOnlyBody::decode_body(body)?),
             _ => Self::Unknown {
                 header,
                 body: body.to_vec(),
@@ -118,6 +133,13 @@ impl Pdu {
             }
             Self::SubmitSm(p) => p.encode(sequence_number, out),
             Self::SubmitSmResp(p) => p.encode(sequence_number, command_status, out),
+            Self::Unbind(p) => p.encode_unbind(sequence_number, out),
+            Self::UnbindResp(p) => p.encode_unbind_resp(sequence_number, command_status, out),
+            Self::GenericNack(p) => p.encode_generic_nack(sequence_number, command_status, out),
+            Self::EnquireLink(p) => p.encode_enquire_link(sequence_number, out),
+            Self::EnquireLinkResp(p) => {
+                p.encode_enquire_link_resp(sequence_number, command_status, out)
+            }
             Self::Unknown { header, body } => {
                 let total = HEADER_LEN + body.len();
                 let command_length = u32::try_from(total)

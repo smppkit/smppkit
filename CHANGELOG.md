@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Codec: `unbind`, `unbind_resp`, `generic_nack`, `enquire_link`, `enquire_link_resp` header-only PDUs (#10).
+
 - Tooling: `/review-pr` skill for reviewing changes against `CLAUDE.md`.
 - Codec: `Pdu` enum with `decode` / `encode` dispatchers for all currently-supported PDU types (#7).
 - Workspace skeleton, CI.
