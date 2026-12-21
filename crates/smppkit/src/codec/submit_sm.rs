@@ -1,23 +1,26 @@
-//! `submit_sm` (§4.4.1) and `submit_sm_resp` (§4.4.2) PDUs.
+//! `submit_sm` (§4.4.1), `submit_sm_resp` (§4.4.2),
+//! `deliver_sm` (§4.6.1), and `deliver_sm_resp` (§4.6.2).
+//!
+//! `deliver_sm` has the same wire body as `submit_sm`; both use [`SubmitSm`].
 
 use super::{
     CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, Tlv,
     buf::{Reader, validate_cstr},
 };
 
-// ── submit_sm ─────────────────────────────────────────────────────────────────
+// ── submit_sm / deliver_sm ────────────────────────────────────────────────────
 
-/// `submit_sm` PDU body — an ESME submits a short message to the SMSC.
+/// PDU body shared by `submit_sm` (§4.4.1) and `deliver_sm` (§4.6.1).
 ///
-/// Reference: SMPP 3.4 spec §4.4.1.
+/// Both PDUs carry an identical wire layout; the `command_id` in the header
+/// distinguishes them. Use [`SubmitSm::encode`] for `submit_sm` and
+/// [`SubmitSm::encode_deliver_sm`] for `deliver_sm`.
 ///
 /// # Session constraints (§2.1)
 ///
-/// This PDU may only be sent by an ESME that is bound as a **transmitter**
-/// (`bind_transmitter`) or **transceiver** (`bind_transceiver`). A receiver
-/// (`bind_receiver`) must never send `submit_sm`; the SMSC will respond with
-/// `generic_nack` and `ESME_RINVBNDSTS`. Enforcement is the responsibility of
-/// the session layer (the `client` feature), not this codec.
+/// `submit_sm` may only be sent by a **transmitter** or **transceiver** ESME.
+/// `deliver_sm` is sent by the SMSC toward a **receiver** or **transceiver** ESME.
+/// Enforcement is the responsibility of the session layer, not this codec.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmitSm {
     /// SMSC-specific service type (§5.2.11). Empty string means default.
@@ -59,8 +62,9 @@ pub struct SubmitSm {
 }
 
 impl SubmitSm {
-    /// Decodes the PDU body (the bytes after the 16-byte header) into a
-    /// [`SubmitSm`]. Never panics on untrusted input.
+    /// Decodes the PDU body (the bytes after the 16-byte header).
+    ///
+    /// Valid for both `submit_sm` and `deliver_sm`. Never panics on untrusted input.
     pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(body);
         let service_type = r.read_cstr("service_type")?;
@@ -104,10 +108,30 @@ impl SubmitSm {
         })
     }
 
-    /// Serialises the full PDU (header + body) into `out`.
+    /// Serialises a `submit_sm` PDU (§4.4.1) into `out`.
     ///
     /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode(&self, sequence_number: u32, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        self.encode_with(CommandId::SubmitSm, sequence_number, out)
+    }
+
+    /// Serialises a `deliver_sm` PDU (§4.6.1) into `out`.
+    ///
+    /// Returns [`EncodeError`] if any field fails validation.
+    pub fn encode_deliver_sm(
+        &self,
+        sequence_number: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        self.encode_with(CommandId::DeliverSm, sequence_number, out)
+    }
+
+    fn encode_with(
+        &self,
+        command_id: CommandId,
+        sequence_number: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
         validate_cstr("service_type", &self.service_type, 5)?;
         validate_cstr("source_addr", &self.source_addr, 20)?;
         validate_cstr("destination_addr", &self.destination_addr, 20)?;
@@ -149,7 +173,7 @@ impl SubmitSm {
 
         Header {
             command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
-            command_id: CommandId::SubmitSm,
+            command_id,
             command_status: CommandStatus::ESME_ROK,
             sequence_number,
         }
@@ -220,6 +244,61 @@ impl SubmitSmResp {
         Header {
             command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
             command_id: CommandId::SubmitSmResp,
+            command_status: status,
+            sequence_number,
+        }
+        .encode(out);
+        out.extend_from_slice(&body);
+        Ok(())
+    }
+}
+
+// ── deliver_sm_resp ───────────────────────────────────────────────────────────
+
+/// `deliver_sm_resp` PDU body — ESME response to a `deliver_sm` (§4.6.2).
+///
+/// Per SMPP 3.4 §4.6.2, `message_id` is always empty (a single NUL byte on
+/// the wire). The PDU carries no TLV parameters in SMPP 3.4.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliverSmResp {
+    /// Always empty per §4.6.2. Validated to max 64 chars on encode (§5.2.4).
+    pub message_id: String,
+}
+
+impl DeliverSmResp {
+    /// Decodes the PDU body (the bytes after the 16-byte header).
+    ///
+    /// An empty body is accepted and returns `message_id == ""`. Never panics
+    /// on untrusted input.
+    pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
+        if body.is_empty() {
+            return Ok(Self {
+                message_id: String::new(),
+            });
+        }
+        let mut r = Reader::new(body);
+        let message_id = r.read_cstr("message_id")?;
+        Ok(Self { message_id })
+    }
+
+    /// Serialises the full PDU (header + body) into `out`.
+    ///
+    /// Returns [`EncodeError`] if `message_id` is too long or contains a NUL.
+    pub fn encode(
+        &self,
+        sequence_number: u32,
+        status: CommandStatus,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        validate_cstr("message_id", &self.message_id, 64)?;
+
+        let mut body = Vec::new();
+        body.extend_from_slice(self.message_id.as_bytes());
+        body.push(0);
+
+        Header {
+            command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
+            command_id: CommandId::DeliverSmResp,
             command_status: status,
             sequence_number,
         }

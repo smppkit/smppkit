@@ -19,5 +19,5 @@ pub use header::{HEADER_LEN, Header, MAX_PDU_LEN};
 pub use header_only::HeaderOnlyBody;
 pub use ids::{CommandId, CommandStatus};
 pub use pdu::Pdu;
-pub use submit_sm::{SubmitSm, SubmitSmResp};
+pub use submit_sm::{DeliverSmResp, SubmitSm, SubmitSmResp};
 pub use tlv::Tlv;
