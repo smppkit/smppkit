@@ -1,11 +1,13 @@
 //! Wire-level tests for header-only PDUs: `unbind` (§4.2), `generic_nack` (§4.3),
 //! `enquire_link` (§4.11).
+//!
+//! Per SMPP 3.4, these PDUs consist of the 16-byte header only — no body, no TLVs.
 
-use smppkit::codec::{CommandStatus, HeaderOnlyBody, Pdu};
+use smppkit::codec::{CommandStatus, HEADER_LEN, HeaderOnlyBody, Pdu};
 
 // ── wire fixtures ─────────────────────────────────────────────────────────────
 
-// unbind (§4.2.1) — no body
+// unbind (§4.2.1) — header only
 #[rustfmt::skip]
 const UNBIND: [u8; 16] = [
     0x00, 0x00, 0x00, 0x10, // command_length  = 16
@@ -14,7 +16,7 @@ const UNBIND: [u8; 16] = [
     0x00, 0x00, 0x00, 0x01, // sequence_number = 1
 ];
 
-// unbind_resp (§4.2.2) — no body
+// unbind_resp (§4.2.2) — header only
 #[rustfmt::skip]
 const UNBIND_RESP: [u8; 16] = [
     0x00, 0x00, 0x00, 0x10, // command_length  = 16
@@ -23,7 +25,7 @@ const UNBIND_RESP: [u8; 16] = [
     0x00, 0x00, 0x00, 0x01, // sequence_number = 1
 ];
 
-// generic_nack (§4.3) — no body, non-zero command_status
+// generic_nack (§4.3) — header only, non-zero command_status
 #[rustfmt::skip]
 const GENERIC_NACK: [u8; 16] = [
     0x00, 0x00, 0x00, 0x10, // command_length  = 16
@@ -32,7 +34,7 @@ const GENERIC_NACK: [u8; 16] = [
     0x00, 0x00, 0x00, 0x01, // sequence_number = 1
 ];
 
-// enquire_link (§4.11.1) — no body
+// enquire_link (§4.11.1) — header only
 #[rustfmt::skip]
 const ENQUIRE_LINK: [u8; 16] = [
     0x00, 0x00, 0x00, 0x10, // command_length  = 16
@@ -41,7 +43,7 @@ const ENQUIRE_LINK: [u8; 16] = [
     0x00, 0x00, 0x00, 0x01, // sequence_number = 1
 ];
 
-// enquire_link_resp (§4.11.2) — no body
+// enquire_link_resp (§4.11.2) — header only
 #[rustfmt::skip]
 const ENQUIRE_LINK_RESP: [u8; 16] = [
     0x00, 0x00, 0x00, 0x10, // command_length  = 16
@@ -49,6 +51,54 @@ const ENQUIRE_LINK_RESP: [u8; 16] = [
     0x00, 0x00, 0x00, 0x00, // command_status  = ESME_ROK
     0x00, 0x00, 0x00, 0x01, // sequence_number = 1
 ];
+
+// ── encode produces exactly 16 bytes ─────────────────────────────────────────
+
+#[test]
+fn unbind_encodes_to_16_bytes() {
+    let mut out = Vec::new();
+    HeaderOnlyBody.encode_unbind(1, &mut out).unwrap();
+    assert_eq!(out.len(), HEADER_LEN);
+    assert_eq!(out, UNBIND);
+}
+
+#[test]
+fn unbind_resp_encodes_to_16_bytes() {
+    let mut out = Vec::new();
+    HeaderOnlyBody
+        .encode_unbind_resp(1, CommandStatus::ESME_ROK, &mut out)
+        .unwrap();
+    assert_eq!(out.len(), HEADER_LEN);
+    assert_eq!(out, UNBIND_RESP);
+}
+
+#[test]
+fn generic_nack_encodes_to_16_bytes() {
+    let mut out = Vec::new();
+    HeaderOnlyBody
+        .encode_generic_nack(1, CommandStatus::ESME_RINVCMDID, &mut out)
+        .unwrap();
+    assert_eq!(out.len(), HEADER_LEN);
+    assert_eq!(out, GENERIC_NACK);
+}
+
+#[test]
+fn enquire_link_encodes_to_16_bytes() {
+    let mut out = Vec::new();
+    HeaderOnlyBody.encode_enquire_link(1, &mut out).unwrap();
+    assert_eq!(out.len(), HEADER_LEN);
+    assert_eq!(out, ENQUIRE_LINK);
+}
+
+#[test]
+fn enquire_link_resp_encodes_to_16_bytes() {
+    let mut out = Vec::new();
+    HeaderOnlyBody
+        .encode_enquire_link_resp(1, CommandStatus::ESME_ROK, &mut out)
+        .unwrap();
+    assert_eq!(out.len(), HEADER_LEN);
+    assert_eq!(out, ENQUIRE_LINK_RESP);
+}
 
 // ── decode tests ──────────────────────────────────────────────────────────────
 
@@ -90,51 +140,6 @@ fn enquire_link_resp_decode() {
     assert!(matches!(pdu, Pdu::EnquireLinkResp(_)));
     assert_eq!(seq, 1);
     assert_eq!(status, CommandStatus::ESME_ROK);
-}
-
-// ── encode tests ──────────────────────────────────────────────────────────────
-
-#[test]
-fn unbind_encode() {
-    let body = HeaderOnlyBody::default();
-    let mut out = Vec::new();
-    body.encode_unbind(1, &mut out).unwrap();
-    assert_eq!(out, UNBIND);
-}
-
-#[test]
-fn unbind_resp_encode() {
-    let body = HeaderOnlyBody::default();
-    let mut out = Vec::new();
-    body.encode_unbind_resp(1, CommandStatus::ESME_ROK, &mut out)
-        .unwrap();
-    assert_eq!(out, UNBIND_RESP);
-}
-
-#[test]
-fn generic_nack_encode() {
-    let body = HeaderOnlyBody::default();
-    let mut out = Vec::new();
-    body.encode_generic_nack(1, CommandStatus::ESME_RINVCMDID, &mut out)
-        .unwrap();
-    assert_eq!(out, GENERIC_NACK);
-}
-
-#[test]
-fn enquire_link_encode() {
-    let body = HeaderOnlyBody::default();
-    let mut out = Vec::new();
-    body.encode_enquire_link(1, &mut out).unwrap();
-    assert_eq!(out, ENQUIRE_LINK);
-}
-
-#[test]
-fn enquire_link_resp_encode() {
-    let body = HeaderOnlyBody::default();
-    let mut out = Vec::new();
-    body.encode_enquire_link_resp(1, CommandStatus::ESME_ROK, &mut out)
-        .unwrap();
-    assert_eq!(out, ENQUIRE_LINK_RESP);
 }
 
 // ── round-trip tests ──────────────────────────────────────────────────────────
@@ -179,6 +184,23 @@ fn enquire_link_resp_round_trip() {
     assert_eq!(out, ENQUIRE_LINK_RESP);
 }
 
+// ── extra bytes in body are silently ignored ──────────────────────────────────
+
+#[test]
+fn extra_body_bytes_ignored_on_decode() {
+    // Build an enquire_link with 4 spurious bytes appended (non-conforming peer).
+    let mut wire = ENQUIRE_LINK.to_vec();
+    // Adjust command_length to include the extra bytes.
+    let new_len = (wire.len() as u32) + 4;
+    wire[0..4].copy_from_slice(&new_len.to_be_bytes());
+    wire.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+    let (pdu, seq, status) = Pdu::decode(&wire).unwrap();
+    assert!(matches!(pdu, Pdu::EnquireLink(_)));
+    assert_eq!(seq, 1);
+    assert_eq!(status, CommandStatus::ESME_ROK);
+}
+
 // ── truncation safety ─────────────────────────────────────────────────────────
 
 #[test]
@@ -196,55 +218,18 @@ fn truncate_every_offset_no_panic() {
     }
 }
 
-// ── round-trip with TLV ───────────────────────────────────────────────────────
-
-// enquire_link_resp with one TLV: tag=0x0001, length=1, value=[0x42]
-// body: 5 bytes  total: 16+5 = 21 = 0x15
-#[rustfmt::skip]
-const ENQUIRE_LINK_RESP_WITH_TLV: [u8; 21] = [
-    0x00, 0x00, 0x00, 0x15, // command_length  = 21
-    0x80, 0x00, 0x00, 0x15, // command_id      = enquire_link_resp
-    0x00, 0x00, 0x00, 0x00, // command_status  = ESME_ROK
-    0x00, 0x00, 0x00, 0x01, // sequence_number = 1
-    0x00, 0x01,             // TLV tag         = 0x0001
-    0x00, 0x01,             // TLV length      = 1
-    0x42,                   // TLV value       = [0x42]
-];
-
-#[test]
-fn enquire_link_resp_round_trip_with_tlv() {
-    let (pdu, _, _) = Pdu::decode(&ENQUIRE_LINK_RESP_WITH_TLV).unwrap();
-    let Pdu::EnquireLinkResp(ref body) = pdu else {
-        panic!("expected EnquireLinkResp");
-    };
-    assert_eq!(body.tlvs.len(), 1);
-    assert_eq!(body.tlvs[0].tag, 0x0001);
-    assert_eq!(body.tlvs[0].value, vec![0x42]);
-    let mut out = Vec::new();
-    pdu.encode(1, CommandStatus::ESME_ROK, &mut out).unwrap();
-    assert_eq!(out, ENQUIRE_LINK_RESP_WITH_TLV);
-}
-
-// ── body-decode unit tests ────────────────────────────────────────────────────
+// ── HeaderOnlyBody::decode_body unit tests ────────────────────────────────────
 
 #[test]
 fn decode_body_empty() {
-    let body = HeaderOnlyBody::decode_body(&[]).unwrap();
-    assert_eq!(body, HeaderOnlyBody::default());
+    assert_eq!(HeaderOnlyBody::decode_body(&[]).unwrap(), HeaderOnlyBody);
 }
 
 #[test]
-fn decode_body_with_tlv() {
-    // tag=0x0001, length=1, value=[0xFF]
-    let wire = [0x00, 0x01, 0x00, 0x01, 0xFF];
-    let body = HeaderOnlyBody::decode_body(&wire).unwrap();
-    assert_eq!(body.tlvs.len(), 1);
-    assert_eq!(body.tlvs[0].tag, 0x0001);
-    assert_eq!(body.tlvs[0].value, vec![0xFF]);
-}
-
-#[test]
-fn decode_body_truncated_tlv_errors() {
-    // 3 bytes — not enough for a full TLV header (needs 4)
-    assert!(HeaderOnlyBody::decode_body(&[0x00, 0x01, 0x00]).is_err());
+fn decode_body_ignores_extra_bytes() {
+    // Any non-empty body is silently discarded.
+    assert_eq!(
+        HeaderOnlyBody::decode_body(&[0x00, 0x01, 0x00, 0x01, 0xFF]).unwrap(),
+        HeaderOnlyBody
+    );
 }
