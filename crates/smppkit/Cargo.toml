@@ -15,6 +15,11 @@ default = ["client"]
 # Async ESME client (tokio). Without it, only the I/O-free codec is built.
 client = []
 # Mock SMSC for tests.
-testkit = []
+testkit = ["dep:tokio"]
 
 [dependencies]
+tokio = { version = "1", optional = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "macros"] }
+
+[[test]]
+name = "mock_smsc"
+required-features = ["testkit"]

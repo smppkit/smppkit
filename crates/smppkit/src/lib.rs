@@ -11,3 +11,6 @@
 #![warn(missing_docs)]
 
 pub mod codec;
+
+#[cfg(feature = "testkit")]
+pub mod testkit;
