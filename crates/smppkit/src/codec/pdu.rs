@@ -1,8 +1,8 @@
 //! Top-level [`Pdu`] enum: one decoded SMPP frame ready for the session layer.
 
 use super::{
-    BindBody, BindResp, CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header,
-    HeaderOnlyBody, MAX_PDU_LEN, SubmitSm, SubmitSmResp,
+    BindBody, BindResp, CommandId, CommandStatus, DecodeError, DeliverSmResp, EncodeError,
+    HEADER_LEN, Header, HeaderOnlyBody, MAX_PDU_LEN, SubmitSm, SubmitSmResp,
 };
 
 /// A fully-decoded SMPP 3.4 PDU — header dispatched to the right body type.
@@ -32,6 +32,10 @@ pub enum Pdu {
     SubmitSm(SubmitSm),
     /// `submit_sm_resp` response (§4.4.2).
     SubmitSmResp(SubmitSmResp),
+    /// `deliver_sm` request (§4.6.1).
+    DeliverSm(SubmitSm),
+    /// `deliver_sm_resp` response (§4.6.2).
+    DeliverSmResp(DeliverSmResp),
     /// `unbind` request (§4.2.1).
     Unbind(HeaderOnlyBody),
     /// `unbind_resp` response (§4.2.2).
@@ -91,6 +95,8 @@ impl Pdu {
             }
             CommandId::SubmitSm => Self::SubmitSm(SubmitSm::decode_body(body)?),
             CommandId::SubmitSmResp => Self::SubmitSmResp(SubmitSmResp::decode_body(body)?),
+            CommandId::DeliverSm => Self::DeliverSm(SubmitSm::decode_body(body)?),
+            CommandId::DeliverSmResp => Self::DeliverSmResp(DeliverSmResp::decode_body(body)?),
             CommandId::Unbind => Self::Unbind(HeaderOnlyBody::decode_body(body)?),
             CommandId::UnbindResp => Self::UnbindResp(HeaderOnlyBody::decode_body(body)?),
             CommandId::GenericNack => Self::GenericNack(HeaderOnlyBody::decode_body(body)?),
@@ -133,6 +139,8 @@ impl Pdu {
             }
             Self::SubmitSm(p) => p.encode(sequence_number, out),
             Self::SubmitSmResp(p) => p.encode(sequence_number, command_status, out),
+            Self::DeliverSm(p) => p.encode_deliver_sm(sequence_number, out),
+            Self::DeliverSmResp(p) => p.encode(sequence_number, command_status, out),
             Self::Unbind(p) => p.encode_unbind(sequence_number, out),
             Self::UnbindResp(p) => p.encode_unbind_resp(sequence_number, command_status, out),
             Self::GenericNack(p) => p.encode_generic_nack(sequence_number, command_status, out),
