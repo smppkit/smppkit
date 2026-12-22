@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Docs: scope TLV consumption rule to PDUs that accept optional parameters; reference `.claude/smpp-pdu-reference.md` from `CLAUDE.md` and the `review-pr` skill (#30).
 - Testkit: `MockSmsc` mock SMSC for integration tests; supports TX/RX/TRX bind sessions, records `submit_sm`, delivers receipts via `deliver_receipt` (#13).
 - Codec: `unbind`, `unbind_resp`, `generic_nack`, `enquire_link`, `enquire_link_resp` header-only PDUs (#10).
 
