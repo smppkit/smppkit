@@ -335,6 +335,120 @@ async fn unbind_closes_session() {
     assert_eq!(status, CommandStatus::ESME_ROK);
 }
 
+// ── multi-session ─────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn rx_and_tx_on_separate_connections_receipt_arrives_on_rx() {
+    let smsc = MockSmsc::start().await;
+
+    // Connection A: RX (receives deliver_sm).
+    let mut rx_conn = connect(smsc.port()).await;
+    send_pdu(
+        &mut rx_conn,
+        Pdu::BindReceiver(bind_body()),
+        1,
+        CommandStatus::ESME_ROK,
+    )
+    .await;
+    recv_pdu(&mut rx_conn).await;
+
+    // Connection B: TX (sends submit_sm).
+    let mut tx_conn = connect(smsc.port()).await;
+    send_pdu(
+        &mut tx_conn,
+        Pdu::BindTransmitter(bind_body()),
+        1,
+        CommandStatus::ESME_ROK,
+    )
+    .await;
+    recv_pdu(&mut tx_conn).await;
+
+    send_pdu(
+        &mut tx_conn,
+        Pdu::SubmitSm(submit_body("12345", "67890", b"Hello")),
+        2,
+        CommandStatus::ESME_ROK,
+    )
+    .await;
+    let (resp_pdu, _, _) = recv_pdu(&mut tx_conn).await;
+    let Pdu::SubmitSmResp(resp) = resp_pdu else {
+        panic!("expected submit_sm_resp")
+    };
+
+    // deliver_receipt must route to the RX connection.
+    smsc.deliver_receipt(&resp.message_id).await.unwrap();
+
+    let (pdu, _seq, status) = recv_pdu(&mut rx_conn).await;
+    assert_eq!(status, CommandStatus::ESME_ROK);
+    let Pdu::DeliverSm(deliver) = pdu else {
+        panic!("expected deliver_sm on RX connection")
+    };
+    assert_eq!(deliver.esm_class, 0x04);
+    assert_eq!(deliver.source_addr, "67890");
+    assert_eq!(deliver.destination_addr, "12345");
+}
+
+#[tokio::test]
+async fn trx_survives_other_connection_close() {
+    let smsc = MockSmsc::start().await;
+
+    // Connection A: TRX — the one we care about.
+    let mut trx_conn = connect(smsc.port()).await;
+    send_pdu(
+        &mut trx_conn,
+        Pdu::BindTransceiver(bind_body()),
+        1,
+        CommandStatus::ESME_ROK,
+    )
+    .await;
+    recv_pdu(&mut trx_conn).await;
+
+    send_pdu(
+        &mut trx_conn,
+        Pdu::SubmitSm(submit_body("src", "dst", b"ping")),
+        2,
+        CommandStatus::ESME_ROK,
+    )
+    .await;
+    let (resp_pdu, _, _) = recv_pdu(&mut trx_conn).await;
+    let Pdu::SubmitSmResp(resp) = resp_pdu else {
+        panic!("expected submit_sm_resp")
+    };
+    let message_id = resp.message_id.clone();
+
+    // Connection B: TX — binds then unbinds cleanly so the session is
+    // removed before we call deliver_receipt.
+    {
+        let mut other = connect(smsc.port()).await;
+        send_pdu(
+            &mut other,
+            Pdu::BindTransmitter(bind_body()),
+            1,
+            CommandStatus::ESME_ROK,
+        )
+        .await;
+        recv_pdu(&mut other).await;
+        send_pdu(
+            &mut other,
+            Pdu::Unbind(HeaderOnlyBody),
+            2,
+            CommandStatus::ESME_ROK,
+        )
+        .await;
+        recv_pdu(&mut other).await; // unbind_resp confirms session removed
+    }
+
+    // The TRX session must still be reachable.
+    smsc.deliver_receipt(&message_id).await.unwrap();
+
+    let (pdu, _seq, status) = recv_pdu(&mut trx_conn).await;
+    assert_eq!(status, CommandStatus::ESME_ROK);
+    let Pdu::DeliverSm(deliver) = pdu else {
+        panic!("expected deliver_sm on TRX connection after other connection closed")
+    };
+    assert_eq!(deliver.esm_class, 0x04);
+}
+
 // ── deliver_receipt ───────────────────────────────────────────────────────────
 
 #[tokio::test]

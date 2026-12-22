@@ -4,6 +4,7 @@
 //! use [`MockSmsc::submitted`] / [`MockSmsc::deliver_receipt`] to drive and
 //! inspect the session.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -66,7 +67,10 @@ struct MockState {
     submitted: Vec<SubmittedMessage>,
     next_message_id: u32,
     next_sequence: u32,
-    session: Option<Session>,
+    /// Active sessions keyed by connection ID. Multiple connections may be
+    /// bound simultaneously (e.g. a TX and an RX pair).
+    sessions: HashMap<u64, Session>,
+    next_conn_id: u64,
 }
 
 // ── MockSmsc ──────────────────────────────────────────────────────────────────
@@ -101,13 +105,20 @@ impl MockSmsc {
             submitted: Vec::new(),
             next_message_id: 1,
             next_sequence: 1,
-            session: None,
+            sessions: HashMap::new(),
+            next_conn_id: 0,
         }));
         let bg_state = Arc::clone(&state);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let s = Arc::clone(&bg_state);
-                tokio::spawn(handle_connection(stream, s));
+                let conn_id = {
+                    let mut st = s.lock().unwrap();
+                    let id = st.next_conn_id;
+                    st.next_conn_id += 1;
+                    id
+                };
+                tokio::spawn(handle_connection(stream, s, conn_id));
             }
         });
         Self { port, state }
@@ -137,16 +148,20 @@ impl MockSmsc {
     /// `destination_addr` and the destination address is the original
     /// `source_addr`, matching standard SMSC delivery-receipt semantics.
     ///
-    /// The session must be bound as a receiver or transceiver (§2.1).
+    /// When multiple sessions are active, the first RX or TRX session is
+    /// chosen (§2.1). Returns [`MockError::NoActiveSession`] when no such
+    /// session exists.
     pub async fn deliver_receipt(&self, message_id: &str) -> Result<(), MockError> {
         let (bytes, tx) = {
             let mut state = self.state.lock().unwrap();
 
-            let session = state.session.as_ref().ok_or(MockError::NoActiveSession)?;
-            if !session.bind.can_deliver() {
-                return Err(MockError::NoActiveSession);
-            }
-            let tx = session.tx.clone();
+            let tx = state
+                .sessions
+                .values()
+                .find(|s| s.bind.can_deliver())
+                .ok_or(MockError::NoActiveSession)?
+                .tx
+                .clone();
 
             let msg = state
                 .submitted
@@ -194,7 +209,11 @@ impl MockSmsc {
 
 // ── connection handler ────────────────────────────────────────────────────────
 
-async fn handle_connection(stream: tokio::net::TcpStream, state: Arc<Mutex<MockState>>) {
+async fn handle_connection(
+    stream: tokio::net::TcpStream,
+    state: Arc<Mutex<MockState>>,
+    conn_id: u64,
+) {
     let (rd, wr) = stream.into_split();
     let mut rd = BufReader::new(rd);
     let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
@@ -227,7 +246,7 @@ async fn handle_connection(stream: tokio::net::TcpStream, state: Arc<Mutex<MockS
         };
 
         // ── dispatch ──────────────────────────────────────────────────────
-        let response = dispatch(pdu, seq, &mut bind_kind, &state, &tx);
+        let response = dispatch(pdu, seq, &mut bind_kind, &state, &tx, conn_id);
 
         match response {
             DispatchResult::Send(bytes) => {
@@ -243,8 +262,8 @@ async fn handle_connection(stream: tokio::net::TcpStream, state: Arc<Mutex<MockS
         }
     }
 
-    // Clean up session.
-    state.lock().unwrap().session = None;
+    // Remove only this connection's session.
+    state.lock().unwrap().sessions.remove(&conn_id);
 }
 
 async fn write_loop(mut wr: tokio::net::tcp::OwnedWriteHalf, mut rx: mpsc::Receiver<Vec<u8>>) {
@@ -269,6 +288,7 @@ fn dispatch(
     bind_kind: &mut Option<BindKind>,
     state: &Arc<Mutex<MockState>>,
     tx: &mpsc::Sender<Vec<u8>>,
+    conn_id: u64,
 ) -> DispatchResult {
     match pdu {
         // ── bind ──────────────────────────────────────────────────────────
@@ -285,10 +305,13 @@ fn dispatch(
 
             {
                 let mut s = state.lock().unwrap();
-                s.session = Some(Session {
-                    bind: kind,
-                    tx: tx.clone(),
-                });
+                s.sessions.insert(
+                    conn_id,
+                    Session {
+                        bind: kind,
+                        tx: tx.clone(),
+                    },
+                );
             }
 
             DispatchResult::Send(encode(resp_pdu, seq, CommandStatus::ESME_ROK))
@@ -339,6 +362,7 @@ fn dispatch(
                 return DispatchResult::Send(nack(seq, CommandStatus::ESME_RINVBNDSTS));
             }
             *bind_kind = None;
+            state.lock().unwrap().sessions.remove(&conn_id);
             DispatchResult::SendAndClose(encode(
                 Pdu::UnbindResp(HeaderOnlyBody),
                 seq,
