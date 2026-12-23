@@ -7,7 +7,7 @@ use tokio::time::{Duration, timeout};
 
 use smppkit::codec::{BindBody, CommandStatus, DeliverSmResp, HeaderOnlyBody, Pdu, SubmitSm};
 
-use crate::mock::read_frame;
+use crate::framing::read_frame;
 
 pub async fn run(
     host: &str,

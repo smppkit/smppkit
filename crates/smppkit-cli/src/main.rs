@@ -4,6 +4,7 @@
 //! - `smppkit send --host H --system-id ID --password PW --to TO --text MSG`:
 //!   bind, submit, and wait for the delivery receipt.
 
+mod framing;
 mod mock;
 mod send;
 

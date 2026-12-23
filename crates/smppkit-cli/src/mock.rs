@@ -8,11 +8,15 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 use smppkit::codec::{BindResp, CommandStatus, HeaderOnlyBody, Pdu, SubmitSm, SubmitSmResp};
+
+use crate::framing::read_frame;
+
+type ReceiptResult = Result<(Vec<u8>, mpsc::Sender<Vec<u8>>), Box<dyn std::error::Error>>;
 
 // ── shared state ──────────────────────────────────────────────────────────────
 
@@ -127,10 +131,7 @@ async fn handle_stdin(line: &str, state: &Arc<Mutex<MockState>>) {
     }
 }
 
-fn build_receipt(
-    message_id: &str,
-    state: &Arc<Mutex<MockState>>,
-) -> Result<(Vec<u8>, mpsc::Sender<Vec<u8>>), &'static str> {
+fn build_receipt(message_id: &str, state: &Arc<Mutex<MockState>>) -> ReceiptResult {
     let mut st = state.lock().unwrap();
 
     let tx = st
@@ -176,9 +177,7 @@ fn build_receipt(
         tlvs: vec![],
     };
     let mut bytes = Vec::new();
-    deliver
-        .encode_deliver_sm(seq, &mut bytes)
-        .expect("encode deliver_sm");
+    deliver.encode_deliver_sm(seq, &mut bytes)?;
     Ok((bytes, tx))
 }
 
@@ -408,20 +407,4 @@ fn encode(pdu: Pdu, seq: u32, status: CommandStatus) -> Vec<u8> {
     let mut out = Vec::new();
     pdu.encode(seq, status, &mut out).expect("encode");
     out
-}
-
-pub(crate) async fn read_frame<R: AsyncReadExt + Unpin>(rd: &mut R) -> std::io::Result<Vec<u8>> {
-    let mut hdr = [0u8; 16];
-    rd.read_exact(&mut hdr).await?;
-    let cmd_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-    let total = usize::try_from(cmd_len)
-        .ok()
-        .filter(|&n| (16..=65_536).contains(&n))
-        .ok_or_else(|| std::io::Error::other("bad cmd_len"))?;
-    let mut buf = hdr.to_vec();
-    buf.resize(total, 0);
-    if total > 16 {
-        rd.read_exact(&mut buf[16..]).await?;
-    }
-    Ok(buf)
 }
