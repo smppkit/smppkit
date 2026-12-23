@@ -21,7 +21,7 @@ use super::{
 /// `submit_sm` may only be sent by a **transmitter** or **transceiver** ESME.
 /// `deliver_sm` is sent by the SMSC toward a **receiver** or **transceiver** ESME.
 /// Enforcement is the responsibility of the session layer, not this codec.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SubmitSm {
     /// SMSC-specific service type (§5.2.11). Empty string means default.
     pub service_type: String,
