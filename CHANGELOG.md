@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Client: `Client::connect` / `Client::new` → `bind_transceiver/transmitter/receiver` → `Session`; `Session::submit` with request window (10) and per-request timeout (30 s); `Session::delivers` → `DeliverReceiver`; `Session::unbind`; automatic `enquire_link` keepalive; generic over `AsyncRead + AsyncWrite` (#14).
+
 - Testkit: `MockSmsc` supports multiple concurrent sessions (one per connection); closing a connection removes only its own session; `deliver_receipt` picks the first active RX or TRX session (#29).
 - CLI: `smppkit mock [--port P]` runs a logging mock SMSC; `smppkit send --host … --to … --text …` binds, submits, and waits for the delivery receipt (#17).
 - Docs: scope TLV consumption rule to PDUs that accept optional parameters; reference `.claude/smpp-pdu-reference.md` from `CLAUDE.md` and the `review-pr` skill (#30).
