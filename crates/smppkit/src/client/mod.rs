@@ -70,7 +70,7 @@ pub enum ClientError {
     BindFailed(CommandStatus),
     /// The SMSC rejected `submit_sm` with a non-OK `command_status`.
     Rejected(CommandStatus),
-    /// No response received within [`REQUEST_TIMEOUT`].
+    /// No response received within the request timeout (30 s).
     Timeout,
     /// The connection was closed before a response arrived.
     Closed,
@@ -194,7 +194,7 @@ pub struct Session {
 impl Session {
     /// Submit a message and wait for `submit_sm_resp`.
     ///
-    /// At most [`DEFAULT_WINDOW`] (10) requests run concurrently; this call
+    /// At most 10 requests run concurrently; this call
     /// blocks until a slot is available. Returns an error if the SMSC rejects
     /// the message or the per-request timeout fires.
     pub async fn submit(&self, sm: SubmitSm) -> Result<SubmitSmResp, ClientError> {

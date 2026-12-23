@@ -11,6 +11,8 @@ publish = false
 [[bin]]
 name = "smppkit"
 path = "src/main.rs"
+# Same name as the library: documenting both would collide in target/doc.
+doc = false
 
 [dependencies]
 smppkit = { path = "../smppkit" }
