@@ -4,6 +4,31 @@
 //! use [`MockSmsc::submitted`] / [`MockSmsc::deliver_receipt`] to drive and
 //! inspect the session. [`MockSmsc::events`] reports everything that happens on
 //! the wire, for logging or finer assertions.
+//!
+#![cfg_attr(feature = "client", doc = "```")]
+#![cfg_attr(not(feature = "client"), doc = "```ignore")]
+//! use smppkit::client::Client;
+//! use smppkit::codec::SubmitSm;
+//! use smppkit::testkit::MockSmsc;
+//!
+//! # #[tokio::main] async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let smsc = MockSmsc::start().await;
+//!
+//! // Your application would do this part.
+//! let session = Client::connect(smsc.addr())
+//!     .await?
+//!     .bind_transceiver("esme", "secret")
+//!     .await?;
+//! let sent = session.submit(SubmitSm::new("12345", "33600000000", b"hi")).await?;
+//!
+//! assert_eq!(smsc.submitted()[0].destination_addr, "33600000000");
+//!
+//! smsc.deliver_receipt(&sent.message_id).await?;
+//! let receipt = session.delivers().recv().await.unwrap().delivery_receipt();
+//! assert_eq!(receipt.unwrap().message_id, sent.message_id);
+//! # Ok(())
+//! # }
+//! ```
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;

@@ -2,6 +2,23 @@
 //!
 //! Golden rule: decoding untrusted bytes never panics. Every failure is a
 //! [`DecodeError`].
+//!
+//! [`Pdu`] encodes and decodes any PDU:
+//!
+//! ```
+//! use smppkit::codec::{CommandStatus, DecodeError, Pdu, SubmitSm};
+//!
+//! let pdu = Pdu::SubmitSm(SubmitSm::new("12345", "33600000000", b"hello"));
+//! let mut bytes = Vec::new();
+//! pdu.encode(1, CommandStatus::ESME_ROK, &mut bytes).unwrap();
+//!
+//! let (decoded, sequence_number, _status) = Pdu::decode(&bytes).unwrap();
+//! assert_eq!((decoded, sequence_number), (pdu, 1));
+//!
+//! // Not enough bytes yet: read more, then try again.
+//! let result = Pdu::decode(&bytes[..20]);
+//! assert_eq!(result, Err(DecodeError::Incomplete { needed: bytes.len() }));
+//! ```
 
 mod bind;
 mod buf;
