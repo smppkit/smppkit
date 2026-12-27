@@ -1,0 +1,9 @@
+{
+  "rules": [
+    { "on": "bind", "nth": 1, "answer": "ESME_RBINDFAIL" },
+    { "on": "submit_sm", "nth": 2, "answer": "ESME_RTHROTTLED" },
+    { "on": "submit_sm", "nth": 3, "delay_ms": 200 },
+    { "on": "submit_sm", "nth": 4, "answer": "none" },
+    { "on": "submit_sm", "nth": 5, "answer": "disconnect" }
+  ]
+}
