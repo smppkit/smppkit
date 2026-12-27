@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `Client::assume_smsc_version` allows TLVs with an SMSC that supports them but does not announce its version (#68).
+- `MockSmsc` refuses a request with its own response type, for example `submit_sm_resp` on a receiver session. Before, it sent `generic_nack` (#67).
 
 ## 0.1.0 - 2026-12-27
 
