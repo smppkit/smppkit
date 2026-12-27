@@ -5,6 +5,7 @@
 //! Layout:
 //! - [`codec`]: I/O-free encoding and decoding of SMPP 3.4 PDUs.
 //! - [`receipt`]: delivery receipt parsing.
+//! - [`text`]: GSM 03.38 and UCS-2 text, long message splitting.
 //! - [`client`] (feature `client`): async ESME client on tokio.
 //! - `testkit` (feature `testkit`): mock SMSC for tests.
 
@@ -13,6 +14,7 @@
 
 pub mod codec;
 pub mod receipt;
+pub mod text;
 
 #[cfg(feature = "client")]
 pub mod client;

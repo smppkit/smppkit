@@ -1,15 +1,20 @@
-//! `smppkit send` — bind, submit one message, wait for delivery receipt.
+//! `smppkit send` — bind, submit one message, wait for its delivery receipts.
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::time::{Duration, timeout};
+use tokio::time::{Duration, Instant, timeout_at};
 
 use smppkit::codec::{BindBody, CommandStatus, DeliverSmResp, HeaderOnlyBody, Pdu, SubmitSm};
 
 use smppkit::receipt::DeliveryReceipt;
 
 use crate::framing::read_frame;
+
+/// How long to wait for a response, then for the receipts.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn run(
     host: &str,
@@ -52,112 +57,127 @@ pub async fn run(
         _ => return Err(format!("bind failed: {status:?}").into()),
     }
 
-    // ── submit ───────────────────────────────────────────────────────────────
-    let mut short_message = text.as_bytes().to_vec();
-    if short_message.len() > 254 {
-        eprintln!("warning: message truncated to 254 bytes");
-        short_message.truncate(254);
-    }
-
-    send_pdu(
-        &mut wr,
-        Pdu::SubmitSm(SubmitSm {
-            service_type: String::new(),
-            source_addr_ton: 1,
-            source_addr_npi: 1,
-            source_addr: from.to_owned(),
-            dest_addr_ton: 1,
-            dest_addr_npi: 1,
-            destination_addr: to.to_owned(),
-            esm_class: 0,
-            protocol_id: 0,
-            priority_flag: 0,
-            schedule_delivery_time: String::new(),
-            validity_period: String::new(),
-            registered_delivery: 1, // request delivery receipt
-            replace_if_present_flag: 0,
-            data_coding: 0,
-            sm_default_msg_id: 0,
-            short_message,
-            tlvs: vec![],
-        }),
-        next_seq(&mut seq),
-        CommandStatus::ESME_ROK,
-    )
-    .await?;
-
-    let (resp, _, status) = recv_pdu(&mut rd).await?;
-    let message_id = match resp {
-        Pdu::SubmitSmResp(r) if status == CommandStatus::ESME_ROK => {
-            println!("submitted  message_id={:?}", r.message_id);
-            r.message_id
-        }
-        _ => return Err(format!("submit failed: {status:?}").into()),
+    // ── submit, then wait for one receipt per part ───────────────────────────
+    let message = SubmitSm {
+        source_addr_ton: 1,
+        source_addr_npi: 1,
+        source_addr: from.to_owned(),
+        dest_addr_ton: 1,
+        dest_addr_npi: 1,
+        destination_addr: to.to_owned(),
+        registered_delivery: 1, // request delivery receipt
+        ..Default::default()
     };
+    let parts = message.split_text(text, message_reference())?;
+    let total = parts.len();
+    if total > 1 {
+        println!("long message: {total} parts");
+    }
+    let mut parts = parts.into_iter();
+    let mut submitted = 0;
+    let mut receipts = 0;
 
-    // ── wait for delivery receipt (30 s timeout) ─────────────────────────────
-    println!("waiting for delivery receipt for message_id={message_id:?}...");
+    if let Some(part) = parts.next() {
+        send_pdu(
+            &mut wr,
+            Pdu::SubmitSm(part),
+            next_seq(&mut seq),
+            CommandStatus::ESME_ROK,
+        )
+        .await?;
+    }
+    let mut deadline = Instant::now() + RESPONSE_TIMEOUT;
 
-    timeout(Duration::from_secs(30), async {
-        loop {
-            let (pdu, pdu_seq, _) = recv_pdu(&mut rd).await?;
-            match pdu {
-                Pdu::DeliverSm(sm) => {
-                    send_pdu(
-                        &mut wr,
-                        Pdu::DeliverSmResp(DeliverSmResp {
-                            message_id: String::new(),
-                        }),
-                        pdu_seq,
-                        CommandStatus::ESME_ROK,
-                    )
-                    .await?;
-
-                    // Not compared with message_id: some SMSCs write it in
-                    // another base in receipts.
-                    if let Some(receipt) = sm.delivery_receipt() {
-                        println!("receipt: {}", describe_receipt(&receipt));
-                        // Unbind cleanly before exiting.
-                        let _ = send_pdu(
+    while submitted < total || receipts < total {
+        let (pdu, pdu_seq, status) =
+            timeout_at(deadline, recv_pdu(&mut rd))
+                .await
+                .map_err(|_| {
+                    format!("timeout: {submitted}/{total} submitted, {receipts}/{total} receipts")
+                })??;
+        match pdu {
+            Pdu::SubmitSmResp(r) => {
+                if status != CommandStatus::ESME_ROK {
+                    return Err(format!("submit failed: {status:?}").into());
+                }
+                submitted += 1;
+                println!("submitted  message_id={:?}", r.message_id);
+                match parts.next() {
+                    Some(part) => {
+                        send_pdu(
                             &mut wr,
-                            Pdu::Unbind(HeaderOnlyBody),
+                            Pdu::SubmitSm(part),
                             next_seq(&mut seq),
                             CommandStatus::ESME_ROK,
                         )
-                        .await;
-                        return Ok(());
+                        .await?;
                     }
+                    None => println!("waiting for {total} delivery receipt(s)..."),
+                }
+                deadline = Instant::now() + RESPONSE_TIMEOUT;
+            }
+
+            Pdu::DeliverSm(sm) => {
+                send_pdu(
+                    &mut wr,
+                    Pdu::DeliverSmResp(DeliverSmResp {
+                        message_id: String::new(),
+                    }),
+                    pdu_seq,
+                    CommandStatus::ESME_ROK,
+                )
+                .await?;
+                // Not compared with message_id: some SMSCs write it in another
+                // base in receipts.
+                if let Some(receipt) = sm.delivery_receipt() {
+                    receipts += 1;
+                    println!("receipt: {}", describe_receipt(&receipt));
+                } else {
                     println!(
                         "deliver_sm (not a receipt): {:?}",
                         String::from_utf8_lossy(&sm.short_message)
                     );
                 }
-
-                Pdu::EnquireLink(_) => {
-                    send_pdu(
-                        &mut wr,
-                        Pdu::EnquireLinkResp(HeaderOnlyBody),
-                        pdu_seq,
-                        CommandStatus::ESME_ROK,
-                    )
-                    .await?;
-                }
-
-                Pdu::GenericNack(_) => {
-                    return Err("SMSC sent generic_nack".into());
-                }
-
-                _ => {}
             }
+
+            Pdu::EnquireLink(_) => {
+                send_pdu(
+                    &mut wr,
+                    Pdu::EnquireLinkResp(HeaderOnlyBody),
+                    pdu_seq,
+                    CommandStatus::ESME_ROK,
+                )
+                .await?;
+            }
+
+            Pdu::GenericNack(_) => {
+                return Err(format!("SMSC sent generic_nack: {status:?}").into());
+            }
+
+            _ => {}
         }
-        #[allow(unreachable_code)]
-        Ok::<(), Box<dyn std::error::Error>>(())
-    })
-    .await
-    .map_err(|_| "timeout: no delivery receipt after 30 s")?
+    }
+
+    // Unbind cleanly before exiting.
+    let _ = send_pdu(
+        &mut wr,
+        Pdu::Unbind(HeaderOnlyBody),
+        next_seq(&mut seq),
+        CommandStatus::ESME_ROK,
+    )
+    .await;
+    Ok(())
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
+
+/// Reference shared by the parts of a long message. Taken from the clock, so
+/// that two runs in a row are unlikely to use the same one.
+fn message_reference() -> u8 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos().to_be_bytes()[1])
+}
 
 fn describe_receipt(receipt: &DeliveryReceipt) -> String {
     let mut line = format!("message_id={:?}", receipt.message_id);

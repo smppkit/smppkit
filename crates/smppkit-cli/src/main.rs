@@ -49,7 +49,7 @@ enum Cmd {
         /// Destination address.
         #[arg(long)]
         to: String,
-        /// Message text (UTF-8, max 254 bytes).
+        /// Message text. Sent as GSM 7-bit or UCS-2, in several parts if long.
         #[arg(long)]
         text: String,
     },

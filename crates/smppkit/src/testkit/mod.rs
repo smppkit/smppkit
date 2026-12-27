@@ -31,6 +31,11 @@ pub struct SubmittedMessage {
     pub source_addr: String,
     /// Destination address from the `submit_sm`.
     pub destination_addr: String,
+    /// `esm_class` from the `submit_sm`. With `0x40`, `short_message` starts
+    /// with a user data header.
+    pub esm_class: u8,
+    /// `data_coding` from the `submit_sm`: encoding of `short_message`.
+    pub data_coding: u8,
     /// Short message content from the `submit_sm`.
     pub short_message: Vec<u8>,
     /// When the mock received it, as `YYMMDDhhmm` in UTC.
@@ -497,6 +502,8 @@ fn dispatch(
                 message_id: message_id.clone(),
                 source_addr: sm.source_addr,
                 destination_addr: sm.destination_addr,
+                esm_class: sm.esm_class,
+                data_coding: sm.data_coding,
                 short_message: sm.short_message,
                 submit_date: receipt_date(SystemTime::now()),
             });
