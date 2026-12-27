@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.0 - 2026-12-27
+
+First release.
+
 - Client: `system_type`, `address_range`, `window`, `enquire_link_interval`, `request_timeout` and `bind_timeout` can be set on `Client` before the bind; the defaults do not change (#37).
 - Client: a `deliver_sm` is acknowledged only when the application can read it, else the SMSC gets `ESME_RMSGQFUL` and retries. Requests fail with `Closed` at once when the connection is closed, `bind` has a timeout, a `generic_nack` gives `Rejected` with its status, a dropped `Session` closes its connection, and an SMSC that stops answering `enquire_link` closes the session. `Session::delivers` can be called several times (#36).
 - Client: responses to `deliver_sm`, `enquire_link`, `unbind` and unknown requests carry the `sequence_number` of the request, instead of a new one that the SMSC could not match. `MockSmsc` rejects a `deliver_sm_resp` it does not expect and reports `MockEvent::UnexpectedResponse` (#35).
