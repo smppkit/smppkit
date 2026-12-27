@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Text: `SubmitSm::split_text` and `text::split` encode to GSM 03.38 or UCS-2, picked automatically, and split long messages with a UDH; `Encoding::decode` reads both. The CLI uses them: `send` no longer sends accents as raw UTF-8 nor cuts at 254 bytes, and waits for one receipt per part (#16).
 - Delivery receipts: `SubmitSm::delivery_receipt` and `DeliveryReceipt::parse_text`, lenient with SMSC variants; the `receipted_message_id` and `message_state` TLVs win over the text. `MockSmsc` receipts carry dates and text (#15).
 - SMPP 3.3 compatibility mode: `SmppVersion`, `Client::version`, `Session::version`. On a 3.3 session, sending a TLV or binding as a transceiver is a clear error. `MockSmsc` sends `sc_interface_version`, treats ESMEs that bind below `0x34` as 3.3, and `MockSmsc::start_v33` acts as a 3.3 SMSC (#38).
 - Codec: `BindBody` and `SubmitSmResp` no longer expose `tlvs`, which SMPP 3.4 does not allow there; TLVs received on these PDUs are ignored. `DecodeError::Tlv` and `EncodeError::TlvValueTooLong` name the failing tag (#39).

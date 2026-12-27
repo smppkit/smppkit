@@ -9,8 +9,9 @@
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-use smppkit::codec::{CommandStatus, Pdu};
+use smppkit::codec::{CommandStatus, Pdu, SubmitSm};
 use smppkit::testkit::{MockEvent, MockSmsc};
+use smppkit::text::Encoding;
 
 pub async fn run(host: &str, port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let smsc = MockSmsc::start_on(format!("{host}:{port}")).await?;
@@ -98,14 +99,14 @@ fn describe_pdu(pdu: &Pdu) -> String {
             "submit_sm  from={:?} to={:?} msg={:?}",
             sm.source_addr,
             sm.destination_addr,
-            String::from_utf8_lossy(&sm.short_message)
+            message_text(sm)
         ),
         Pdu::SubmitSmResp(r) => format!("submit_sm_resp  message_id={:?}", r.message_id),
         Pdu::DeliverSm(sm) => format!(
             "deliver_sm  from={:?} to={:?} msg={:?}",
             sm.source_addr,
             sm.destination_addr,
-            String::from_utf8_lossy(&sm.short_message)
+            message_text(sm)
         ),
         Pdu::DeliverSmResp(_) => "deliver_sm_resp".to_owned(),
         Pdu::Unbind(_) => "unbind".to_owned(),
@@ -117,10 +118,39 @@ fn describe_pdu(pdu: &Pdu) -> String {
     }
 }
 
+/// Readable text of a message, without its user data header.
+fn message_text(sm: &SubmitSm) -> String {
+    let mut bytes = sm.short_message.as_slice();
+    if sm.esm_class & 0x40 != 0 {
+        let header_len = bytes.first().map_or(0, |&len| usize::from(len) + 1);
+        bytes = bytes.get(header_len..).unwrap_or_default();
+    }
+    match Encoding::from_data_coding(sm.data_coding) {
+        Some(encoding) => encoding.decode(bytes),
+        None => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use smppkit::codec::BindBody;
+
+    #[test]
+    fn message_text_is_readable() {
+        let text = "ê".repeat(80);
+        let parts = SubmitSm::default().split_text(&text, 1).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts.iter().map(message_text).collect::<String>(), text);
+
+        // A header longer than the message does not panic.
+        let broken = SubmitSm {
+            esm_class: 0x40,
+            short_message: vec![0xFF, 0x00],
+            ..Default::default()
+        };
+        assert_eq!(message_text(&broken), "");
+    }
 
     #[test]
     fn password_is_never_logged() {
