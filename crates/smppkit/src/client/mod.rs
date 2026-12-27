@@ -1,5 +1,9 @@
 //! Async ESME client (§2.2–§2.4), enabled by the `client` feature.
 //!
+//! [`Client`] connects and binds, which gives a [`Session`]. Send with
+//! [`Session::submit`], receive with [`Session::delivers`]. Settings such as the
+//! window or the timeouts are methods of [`Client`].
+//!
 //! # Quick start
 //!
 //! ```no_run

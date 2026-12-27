@@ -2,12 +2,31 @@
 //!
 //! Simple, testable SMPP 3.4 client for Rust, with a built-in mock SMSC.
 //!
-//! Layout:
-//! - [`codec`]: I/O-free encoding and decoding of SMPP 3.4 PDUs.
-//! - [`receipt`]: delivery receipt parsing.
-//! - [`text`]: GSM 03.38 and UCS-2 text, long message splitting.
-//! - [`client`] (feature `client`): async ESME client on tokio.
-//! - `testkit` (feature `testkit`): mock SMSC for tests.
+//! | You want to | Look at |
+//! |---|---|
+//! | Connect, send and receive | [`client`] |
+//! | Send accents, emoji or long texts | [`text`], [`SubmitSm::split_text`](codec::SubmitSm::split_text) |
+//! | Know if a message was delivered | [`receipt`], [`SubmitSm::delivery_receipt`](codec::SubmitSm::delivery_receipt) |
+//! | Test your application without an SMSC | `testkit` |
+//! | Encode or decode PDUs yourself | [`codec`] |
+//!
+//! # Features
+//!
+//! - `client` (default): the async client, on tokio.
+//! - `testkit`: the mock SMSC, on tokio. Enable it in `[dev-dependencies]`.
+//!
+//! Without either, there is no dependency at all.
+//!
+//! # Vocabulary
+//!
+//! SMPP is the protocol used to exchange SMS with operators and aggregators.
+//! Your application is the *ESME*, the server is the *SMSC*. The ESME *binds*
+//! (logs in) as a transmitter, a receiver or both, then exchanges *PDUs*
+//! (protocol messages): `submit_sm` to send an SMS, `deliver_sm` to receive one,
+//! or to receive a delivery receipt. Section numbers such as §4.4.1 refer to the
+//! SMPP 3.4 specification.
+//!
+//! # Example
 //!
 //! Send a message and wait for its receipt:
 //!
@@ -34,6 +53,7 @@
 //! # }
 //! ```
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

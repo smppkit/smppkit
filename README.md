@@ -1,14 +1,20 @@
 # smppkit
 
-Simple, testable SMPP 3.4 client for Rust, with a built-in mock SMSC.
+[![crates.io](https://img.shields.io/crates/v/smppkit.svg)](https://crates.io/crates/smppkit)
+[![docs.rs](https://img.shields.io/docsrs/smppkit)](https://docs.rs/smppkit)
+[![CI](https://github.com/smppkit/smppkit/actions/workflows/ci.yml/badge.svg)](https://github.com/smppkit/smppkit/actions/workflows/ci.yml)
+
+Simple, testable SMPP 3.4 client for Rust, with a built-in mock SMSC. Send SMS
+through an operator or an aggregator, receive delivery receipts, and test all of
+it without a real SMSC.
 
 ## Why smppkit
 
-- **SMPP 3.4**, the version SMSCs and SMS aggregators actually expose.
-- **Simple API**: bind, submit, receive delivery receipts with `async`/`await`.
-- **Text done right**: GSM 7-bit or UCS-2 picked automatically, long messages split.
-- **Testable**: a mock SMSC runs inside `cargo test`, no real operator needed.
-- **Robust**: the decoder is written to never panic on malformed input, and tested on truncated PDUs.
+- **Simple**: bind, submit and receive with `async`/`await`. Window, timeouts and `enquire_link` are handled for you.
+- **Text done right**: GSM 7-bit or UCS-2 picked automatically, long messages split, receipts parsed.
+- **Testable**: a mock SMSC runs inside `cargo test`.
+- **Tolerant**: works with SMPP 3.3 SMSCs, and with the many variants of receipts.
+- **Small**: tokio is the only dependency, and the codec alone needs none. No `unsafe`.
 
 ## Quick start
 
@@ -16,9 +22,6 @@ Simple, testable SMPP 3.4 client for Rust, with a built-in mock SMSC.
 [dependencies]
 smppkit = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-
-[dev-dependencies]
-smppkit = { version = "0.1", features = ["testkit"] }
 ```
 
 ```rust
@@ -33,12 +36,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     let delivers = session.delivers();
 
+    // One part per SMS, in the right encoding.
     let message = SubmitSm::new("12345", "33600000000", "").registered_delivery(1);
     for part in message.split_text("Ça marche, même en français", 1)? {
         let response = session.submit(part).await?;
         println!("submitted: {}", response.message_id);
     }
 
+    // Receipts and incoming messages arrive here.
     if let Some(sm) = delivers.recv().await {
         println!("{:?}", sm.delivery_receipt());
     }
@@ -50,38 +55,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 If your SMSC asks for a `system_type`, a window or other timeouts, set them before
 the bind: `.system_type("VMA").window(50)`.
 
-No SMSC at hand? Run the mock with `cargo run -p smppkit-cli -- mock`, or start
-one inside your tests:
+## Test without an SMSC
+
+In your tests, with the `testkit` feature:
+
+```toml
+[dev-dependencies]
+smppkit = { version = "0.1", features = ["testkit"] }
+```
 
 ```rust
 let smsc = MockSmsc::start().await;
 // ... point your application to smsc.addr() ...
 assert_eq!(smsc.submitted().len(), 1);
+smsc.deliver_receipt("1").await?;
 ```
 
-More in [`examples/`](crates/smppkit/examples): `send`, `receive` and
-`test_with_mock`.
+By hand, with the command-line tool, in two terminals:
 
-For the codec alone, without tokio: `default-features = false`.
+```sh
+cargo install --git https://github.com/smppkit/smppkit smppkit-cli
+smppkit mock
+smppkit send --host 127.0.0.1 --system-id esme --password secret --to 33600000000 --text "Hello"
+```
 
-## Roadmap
+Type `receipt 1` in the first one to send the delivery receipt.
 
-Tracked in the [v0.1 milestone](https://github.com/smppkit/smppkit/milestone/1). v0.1:
+## Documentation
 
-- [x] Codec for core PDUs: bind_transceiver, submit_sm, deliver_sm, enquire_link, unbind, generic_nack (and responses)
-- [x] Mock SMSC (`testkit` feature): accepts binds, acks submit_sm, sends delivery receipts
-- [x] ESME client on tokio: windowing, timeouts, automatic enquire_link, incoming deliver_sm
-- [x] Delivery receipt parsing
-- [x] GSM 03.38 and UCS-2 encoding, long message splitting (UDH)
-- [x] `smppkit` CLI: `smppkit mock`, `smppkit send`
+- [API documentation](https://docs.rs/smppkit)
+- [Examples](https://github.com/smppkit/smppkit/tree/main/crates/smppkit/examples): `send`, `receive`, `test_with_mock`
+- [Changelog](https://github.com/smppkit/smppkit/blob/main/CHANGELOG.md)
 
-SMPP 3.3 SMSCs work through a compatibility mode, detected at bind time: TLVs
-are refused with a clear error, and `bind_transceiver` is replaced by a
-transmitter and a receiver session.
+## Features
 
-Out of scope for v0.1: SMPP 5.0, a production SMSC, automatic reconnection.
+| Feature | Default | Content |
+|---|---|---|
+| `client` | yes | Async client, on tokio |
+| `testkit` | no | Mock SMSC for tests, on tokio |
 
-## Development
+The PDU codec, text encoding and receipt parsing are always there. For those
+alone, without tokio: `default-features = false`.
+
+## Status
+
+Young project: the API can still change between 0.x versions, and smppkit has only
+been tested against its own mock so far. Reports from real SMSCs are very welcome
+in the [issues](https://github.com/smppkit/smppkit/issues).
+
+Not supported yet: TLS, automatic reconnection, reassembly of long incoming
+messages, `data_sm`, `query_sm`, `cancel_sm`, `replace_sm`, `submit_multi`, and
+SMPP 5.0.
+
+Minimum Rust version: 1.85.
+
+## Contributing
 
 ```sh
 cargo fmt --all
@@ -91,4 +119,5 @@ cargo test --workspace --all-features
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+Licensed under either of [Apache License, Version 2.0](https://github.com/smppkit/smppkit/blob/main/LICENSE-APACHE)
+or [MIT license](https://github.com/smppkit/smppkit/blob/main/LICENSE-MIT) at your option.

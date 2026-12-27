@@ -2,7 +2,8 @@
 name = "smppkit"
 description = "Simple, testable SMPP 3.4 client for Rust, with a built-in mock SMSC"
 keywords = ["smpp", "sms", "telecom", "esme", "smsc"]
-categories = ["network-programming", "encoding"]
+categories = ["network-programming", "encoding", "development-tools::testing"]
+documentation = "https://docs.rs/smppkit"
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
@@ -15,9 +16,9 @@ all-features = true
 
 [features]
 default = ["client"]
-# Async ESME client (tokio). Without it, only the I/O-free codec is built.
+# Async ESME client, on tokio.
 client = ["dep:tokio"]
-# Mock SMSC for tests.
+# Mock SMSC for tests, on tokio.
 testkit = ["dep:tokio"]
 
 [dependencies]
