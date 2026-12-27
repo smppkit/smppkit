@@ -39,6 +39,10 @@ name = "mock_smsc"
 required-features = ["testkit"]
 
 [[test]]
+name = "mock_script"
+required-features = ["client", "testkit"]
+
+[[test]]
 name = "client"
 required-features = ["client", "testkit"]
 
