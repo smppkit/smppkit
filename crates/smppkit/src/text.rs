@@ -12,9 +12,9 @@
 //!
 //! let template = SubmitSm::new("12345", "33600000000", "");
 //! // Pick a new reference for each long message sent to the same phone.
-//! let parts = template.split_text("Ça marche, même en français", 1)?;
+//! let parts = template.split_text("It works, even with emoji 🎉", 1)?;
 //! assert_eq!(parts.len(), 1);
-//! assert_eq!(parts[0].data_coding, 8); // `ê` is not in the GSM alphabet
+//! assert_eq!(parts[0].data_coding, 8); // `🎉` is not in the GSM alphabet
 //! // for part in parts { session.submit(part).await?; }
 //! # Ok::<(), smppkit::text::TextError>(())
 //! ```

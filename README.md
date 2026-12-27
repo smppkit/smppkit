@@ -38,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // One part per SMS, in the right encoding.
     let message = SubmitSm::new("12345", "33600000000", "").registered_delivery(1);
-    for part in message.split_text("Ça marche, même en français", 1)? {
+    for part in message.split_text("It works, even with emoji 🎉", 1)? {
         let response = session.submit(part).await?;
         println!("submitted: {}", response.message_id);
     }
