@@ -5,7 +5,7 @@
 //! deliver_sm delivery, and session-rule enforcement.
 
 use smppkit::codec::{BindBody, CommandStatus, DecodeError, HeaderOnlyBody, Pdu, SubmitSm};
-use smppkit::testkit::{MockEvent, MockSmsc};
+use smppkit::testkit::{MockError, MockEvent, MockSmsc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -624,6 +624,34 @@ async fn start_on_uses_the_given_address() {
     assert_eq!(first.addr().port(), first.port());
     // The port is taken: an error, not a panic.
     assert!(MockSmsc::start_on(first.addr()).await.is_err());
+}
+
+/// The decoder accepts an address over 20 characters, the encoder does not: the
+/// receipt fails cleanly and the session goes on.
+#[tokio::test]
+async fn receipt_for_an_invalid_address_errors() {
+    let smsc = MockSmsc::start().await;
+    let ok = CommandStatus::ESME_ROK;
+    let mut s = connect(smsc.port()).await;
+    send_pdu(&mut s, Pdu::BindTransceiver(bind_body()), 1, ok).await;
+    recv_pdu(&mut s).await;
+
+    // Encode a valid submit_sm, then lengthen its source address by one.
+    let mut wire = Vec::new();
+    submit_body(&"1".repeat(20), "2", b"x")
+        .encode(2, &mut wire)
+        .unwrap();
+    wire.insert(19, b'1'); // header (16), service_type, ton, npi
+    wire[3] += 1; // command_length
+    s.write_all(&wire).await.unwrap();
+    recv_pdu(&mut s).await;
+
+    assert!(matches!(
+        smsc.deliver_receipt("1").await,
+        Err(MockError::InvalidReceipt(_))
+    ));
+    send_pdu(&mut s, Pdu::EnquireLink(HeaderOnlyBody), 3, ok).await;
+    assert!(matches!(recv_pdu(&mut s).await.0, Pdu::EnquireLinkResp(_)));
 }
 
 /// With several receivers bound, the oldest connection gets the receipt.

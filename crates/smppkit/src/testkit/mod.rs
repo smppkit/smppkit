@@ -16,8 +16,8 @@ use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::mpsc;
 
 use crate::codec::{
-    BindResp, CommandStatus, DecodeError, HEADER_LEN, HeaderOnlyBody, MAX_PDU_LEN, Pdu,
-    SmppVersion, SubmitSm, SubmitSmResp, Tlv,
+    BindResp, CommandStatus, DecodeError, EncodeError, HEADER_LEN, HeaderOnlyBody, MAX_PDU_LEN,
+    Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
 
 // ── public types ──────────────────────────────────────────────────────────────
@@ -51,6 +51,9 @@ pub enum MockError {
     UnknownMessageId,
     /// The outbound write channel is closed (connection dropped).
     SendFailed,
+    /// The receipt cannot be encoded, for example because the ESME submitted
+    /// an address longer than the spec allows.
+    InvalidReceipt(EncodeError),
 }
 
 impl fmt::Display for MockError {
@@ -59,6 +62,7 @@ impl fmt::Display for MockError {
             Self::NoActiveSession => write!(f, "no active RX or TRX session"),
             Self::UnknownMessageId => write!(f, "no submit_sm was given this message_id"),
             Self::SendFailed => write!(f, "session closed before the PDU could be sent"),
+            Self::InvalidReceipt(e) => write!(f, "cannot encode the receipt: {e}"),
         }
     }
 }
@@ -322,6 +326,9 @@ impl MockSmsc {
             deliver.esm_class = 0x04; // delivery receipt (§5.2.12)
             (deliver, seq, tx)
         };
+        deliver
+            .encode_deliver_sm(seq, &mut Vec::new())
+            .map_err(MockError::InvalidReceipt)?;
         tx.send(Outgoing {
             pdu: Pdu::DeliverSm(deliver),
             sequence_number: seq,
