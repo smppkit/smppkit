@@ -1,106 +1,37 @@
 //! `smppkit mock` — logging mock SMSC with interactive stdin commands.
 //!
+//! The SMSC itself is [`MockSmsc`] from the `testkit` feature; this module only
+//! prints its events and forwards the stdin commands.
+//!
 //! Stdin commands:
 //! - `receipt <message_id>` — send a `deliver_sm` receipt to the active RX/TRX session.
 //! - `help`                 — list commands.
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
-
-use smppkit::codec::{BindResp, CommandStatus, HeaderOnlyBody, Pdu, SubmitSm, SubmitSmResp};
-
-use crate::framing::read_frame;
-
-type ReceiptResult = Result<(Vec<u8>, mpsc::Sender<Vec<u8>>), Box<dyn std::error::Error>>;
-
-// ── shared state ──────────────────────────────────────────────────────────────
-
-struct Submitted {
-    message_id: String,
-    source_addr: String,
-    destination_addr: String,
-}
-
-#[derive(Clone, Copy)]
-enum BindKind {
-    Tx,
-    Rx,
-    Trx,
-}
-
-impl BindKind {
-    fn can_deliver(self) -> bool {
-        matches!(self, Self::Rx | Self::Trx)
-    }
-}
-
-struct Session {
-    bind: BindKind,
-    tx: mpsc::Sender<Vec<u8>>,
-}
-
-struct MockState {
-    submitted: Vec<Submitted>,
-    next_msg_id: u32,
-    next_seq: u32,
-    sessions: HashMap<u64, Session>,
-    next_conn_id: u64,
-}
-
-impl MockState {
-    fn new() -> Self {
-        Self {
-            submitted: Vec::new(),
-            next_msg_id: 1,
-            next_seq: 1,
-            sessions: HashMap::new(),
-            next_conn_id: 0,
-        }
-    }
-}
-
-// ── entry point ───────────────────────────────────────────────────────────────
+use smppkit::codec::{CommandStatus, Pdu};
+use smppkit::testkit::{MockEvent, MockSmsc};
 
 pub async fn run(host: &str, port: u16) -> Result<(), Box<dyn std::error::Error>> {
-    let listener = TcpListener::bind(format!("{host}:{port}")).await?;
-    let local = listener.local_addr()?;
-    println!("mock SMSC listening on {local}");
+    let smsc = MockSmsc::start_on(format!("{host}:{port}")).await?;
+    let mut events = smsc.events();
+    println!("mock SMSC listening on {}", smsc.addr());
     println!("stdin commands: receipt <message_id> | help");
 
-    let state = Arc::new(Mutex::new(MockState::new()));
-    let stdin = BufReader::new(tokio::io::stdin());
-    let mut lines = stdin.lines();
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
 
     loop {
         tokio::select! {
-            result = lines.next_line() => {
-                match result {
-                    Ok(Some(line)) => handle_stdin(&line, &state).await,
-                    _ => break Ok(()), // stdin closed
-                }
-            }
-            Ok((stream, peer)) = listener.accept() => {
-                let s = Arc::clone(&state);
-                let conn_id = {
-                    let mut st = s.lock().unwrap();
-                    let id = st.next_conn_id;
-                    st.next_conn_id += 1;
-                    id
-                };
-                tokio::spawn(handle_conn(stream, peer, s, conn_id));
-            }
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => handle_stdin(&line, &smsc).await,
+                _ => return Ok(()), // stdin closed
+            },
+            Some(event) = events.recv() => println!("{}", describe(&event)),
         }
     }
 }
 
-// ── stdin command handler ─────────────────────────────────────────────────────
-
-async fn handle_stdin(line: &str, state: &Arc<Mutex<MockState>>) {
+async fn handle_stdin(line: &str, smsc: &MockSmsc) {
     let mut parts = line.split_whitespace();
     match parts.next() {
         Some("receipt") => {
@@ -108,15 +39,8 @@ async fn handle_stdin(line: &str, state: &Arc<Mutex<MockState>>) {
                 eprintln!("usage: receipt <message_id>");
                 return;
             };
-            match build_receipt(id, state) {
-                Ok((bytes, tx)) => {
-                    if tx.send(bytes).await.is_err() {
-                        eprintln!("[mock] receipt: session closed, could not send");
-                    } else {
-                        println!("[mock] → deliver_sm  receipt for message_id={id:?}");
-                    }
-                }
-                Err(e) => eprintln!("[mock] receipt: {e}"),
+            if let Err(e) = smsc.deliver_receipt(id).await {
+                eprintln!("[mock] receipt: {e}");
             }
         }
         Some("help") | Some("?") => {
@@ -131,280 +55,92 @@ async fn handle_stdin(line: &str, state: &Arc<Mutex<MockState>>) {
     }
 }
 
-fn build_receipt(message_id: &str, state: &Arc<Mutex<MockState>>) -> ReceiptResult {
-    let mut st = state.lock().unwrap();
-
-    let tx = st
-        .sessions
-        .values()
-        .find(|s| s.bind.can_deliver())
-        .ok_or("no active RX or TRX session")?
-        .tx
-        .clone();
-
-    let (src, dst) = st
-        .submitted
-        .iter()
-        .find(|m| m.message_id == message_id)
-        .map(|m| (m.destination_addr.clone(), m.source_addr.clone()))
-        .ok_or("unknown message_id (was it submitted on this mock?)")?;
-
-    let seq = st.next_seq;
-    st.next_seq += 1;
-
-    let receipt = format!("id:{message_id} sub:001 dlvrd:001 stat:DELIVRD err:000");
-    let mut short_message = receipt.into_bytes();
-    short_message.truncate(254);
-
-    let deliver = SubmitSm {
-        service_type: String::new(),
-        source_addr_ton: 1,
-        source_addr_npi: 1,
-        source_addr: src,
-        dest_addr_ton: 1,
-        dest_addr_npi: 1,
-        destination_addr: dst,
-        esm_class: 0x04, // delivery receipt (§5.2.12)
-        protocol_id: 0,
-        priority_flag: 0,
-        schedule_delivery_time: String::new(),
-        validity_period: String::new(),
-        registered_delivery: 0,
-        replace_if_present_flag: 0,
-        data_coding: 0,
-        sm_default_msg_id: 0,
-        short_message,
-        tlvs: vec![],
-    };
-    let mut bytes = Vec::new();
-    deliver.encode_deliver_sm(seq, &mut bytes)?;
-    Ok((bytes, tx))
-}
-
-// ── connection handler ────────────────────────────────────────────────────────
-
-async fn handle_conn(
-    stream: tokio::net::TcpStream,
-    peer: SocketAddr,
-    state: Arc<Mutex<MockState>>,
-    conn_id: u64,
-) {
-    println!("[{peer}] connected");
-    let (rd, mut wr) = stream.into_split();
-    let mut rd = BufReader::new(rd);
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
-
-    // Writer task — drains the channel and writes to the ESME.
-    tokio::spawn(async move {
-        while let Some(bytes) = rx.recv().await {
-            if wr.write_all(&bytes).await.is_err() {
-                break;
+/// One log line per event (two for an accepted `submit_sm`). Never prints
+/// passwords.
+fn describe(event: &MockEvent) -> String {
+    match event {
+        MockEvent::Connected { peer } => format!("[{peer}] connected"),
+        MockEvent::Received { peer, pdu, .. } => format!("[{peer}] ← {}", describe_pdu(pdu)),
+        MockEvent::Sent {
+            peer, pdu, status, ..
+        } => {
+            let mut line = format!("[{peer}] → {}", describe_pdu(pdu));
+            if *status != CommandStatus::ESME_ROK {
+                line += &format!("  command_status=0x{:08x}", status.0);
             }
-        }
-    });
-
-    let mut bind: Option<BindKind> = None;
-
-    loop {
-        let frame = match read_frame(&mut rd).await {
-            Ok(f) => f,
-            Err(_) => break,
-        };
-        let (pdu, seq, _) = match Pdu::decode(&frame) {
-            Ok(r) => r,
-            Err(e) => {
-                println!("[{peer}] ← <decode error: {e:?}>");
-                break;
+            if let Pdu::SubmitSmResp(r) = pdu {
+                line += &format!(
+                    "\n  hint: type  receipt {}  to send a delivery receipt",
+                    r.message_id
+                );
             }
-        };
-
-        let (resp, close) = dispatch(&pdu, seq, &mut bind, &state, &tx, conn_id, peer);
-        if let Some(bytes) = resp {
-            if tx.send(bytes).await.is_err() {
-                break;
-            }
+            line
         }
-        if close {
-            break;
-        }
+        MockEvent::DecodeFailed { peer, error } => format!("[{peer}] ← <decode error: {error}>"),
+        MockEvent::Disconnected { peer } => format!("[{peer}] disconnected"),
+        other => format!("{other:?}"),
     }
-
-    state.lock().unwrap().sessions.remove(&conn_id);
-    println!("[{peer}] disconnected");
 }
 
-// ── PDU dispatch ──────────────────────────────────────────────────────────────
-
-fn dispatch(
-    pdu: &Pdu,
-    seq: u32,
-    bind: &mut Option<BindKind>,
-    state: &Arc<Mutex<MockState>>,
-    tx: &mpsc::Sender<Vec<u8>>,
-    conn_id: u64,
-    peer: SocketAddr,
-) -> (Option<Vec<u8>>, bool) {
+fn describe_pdu(pdu: &Pdu) -> String {
     match pdu {
-        Pdu::BindTransmitter(b) | Pdu::BindReceiver(b) | Pdu::BindTransceiver(b) => {
-            if bind.is_some() {
-                println!("[{peer}] ← bind  already bound  → generic_nack ESME_RALYBND");
-                return (
-                    Some(encode(
-                        Pdu::GenericNack(HeaderOnlyBody),
-                        seq,
-                        CommandStatus::ESME_RALYBND,
-                    )),
-                    false,
-                );
-            }
-            let (kind, name, resp) = match pdu {
-                Pdu::BindTransmitter(_) => (
-                    BindKind::Tx,
-                    "bind_transmitter",
-                    Pdu::BindTransmitterResp(bind_resp()),
-                ),
-                Pdu::BindReceiver(_) => (
-                    BindKind::Rx,
-                    "bind_receiver",
-                    Pdu::BindReceiverResp(bind_resp()),
-                ),
-                _ => (
-                    BindKind::Trx,
-                    "bind_transceiver",
-                    Pdu::BindTransceiverResp(bind_resp()),
-                ),
-            };
-            *bind = Some(kind);
-            state.lock().unwrap().sessions.insert(
-                conn_id,
-                Session {
-                    bind: kind,
-                    tx: tx.clone(),
-                },
-            );
-            println!("[{peer}] ← {name}  system_id={:?}", b.system_id);
-            println!("[{peer}] → {name}_resp  system_id=\"MockSMSC\"");
-            (Some(encode(resp, seq, CommandStatus::ESME_ROK)), false)
+        Pdu::BindTransmitter(b) => format!("bind_transmitter  system_id={:?}", b.system_id),
+        Pdu::BindReceiver(b) => format!("bind_receiver  system_id={:?}", b.system_id),
+        Pdu::BindTransceiver(b) => format!("bind_transceiver  system_id={:?}", b.system_id),
+        Pdu::BindTransmitterResp(r) => {
+            format!("bind_transmitter_resp  system_id={:?}", r.system_id)
         }
+        Pdu::BindReceiverResp(r) => format!("bind_receiver_resp  system_id={:?}", r.system_id),
+        Pdu::BindTransceiverResp(r) => {
+            format!("bind_transceiver_resp  system_id={:?}", r.system_id)
+        }
+        Pdu::SubmitSm(sm) => format!(
+            "submit_sm  from={:?} to={:?} msg={:?}",
+            sm.source_addr,
+            sm.destination_addr,
+            String::from_utf8_lossy(&sm.short_message)
+        ),
+        Pdu::SubmitSmResp(r) => format!("submit_sm_resp  message_id={:?}", r.message_id),
+        Pdu::DeliverSm(sm) => format!(
+            "deliver_sm  from={:?} to={:?} msg={:?}",
+            sm.source_addr,
+            sm.destination_addr,
+            String::from_utf8_lossy(&sm.short_message)
+        ),
+        Pdu::DeliverSmResp(_) => "deliver_sm_resp".to_owned(),
+        Pdu::Unbind(_) => "unbind".to_owned(),
+        Pdu::UnbindResp(_) => "unbind_resp".to_owned(),
+        Pdu::GenericNack(_) => "generic_nack".to_owned(),
+        Pdu::EnquireLink(_) => "enquire_link".to_owned(),
+        Pdu::EnquireLinkResp(_) => "enquire_link_resp".to_owned(),
+        Pdu::Unknown { header, .. } => format!("<unsupported PDU {:?}>", header.command_id),
+    }
+}
 
-        Pdu::SubmitSm(sm) => {
-            if !matches!(bind, Some(BindKind::Tx | BindKind::Trx)) {
-                println!("[{peer}] ← submit_sm  not TX/TRX  → generic_nack ESME_RINVBNDSTS");
-                return (
-                    Some(encode(
-                        Pdu::GenericNack(HeaderOnlyBody),
-                        seq,
-                        CommandStatus::ESME_RINVBNDSTS,
-                    )),
-                    false,
-                );
-            }
-            let (msg_id, text) = {
-                let mut st = state.lock().unwrap();
-                let id = st.next_msg_id.to_string();
-                st.next_msg_id += 1;
-                st.submitted.push(Submitted {
-                    message_id: id.clone(),
-                    source_addr: sm.source_addr.clone(),
-                    destination_addr: sm.destination_addr.clone(),
-                });
-                let text = String::from_utf8_lossy(&sm.short_message).into_owned();
-                (id, text)
-            };
-            println!(
-                "[{peer}] ← submit_sm  from={:?} to={:?} msg={text:?}",
-                sm.source_addr, sm.destination_addr
-            );
-            println!("[{peer}] → submit_sm_resp  message_id={msg_id:?}");
-            println!("  hint: type  receipt {msg_id}  to send a delivery receipt");
-            let resp = Pdu::SubmitSmResp(SubmitSmResp {
-                message_id: msg_id,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smppkit::codec::BindBody;
+
+    #[test]
+    fn password_is_never_logged() {
+        let event = MockEvent::Received {
+            peer: "127.0.0.1:1".parse().unwrap(),
+            pdu: Pdu::BindTransceiver(BindBody {
+                system_id: "esme".into(),
+                password: "s3cret".into(),
+                system_type: String::new(),
+                interface_version: 0x34,
+                addr_ton: 0,
+                addr_npi: 0,
+                address_range: String::new(),
                 tlvs: vec![],
-            });
-            (Some(encode(resp, seq, CommandStatus::ESME_ROK)), false)
-        }
-
-        Pdu::EnquireLink(_) => {
-            if bind.is_none() {
-                println!("[{peer}] ← enquire_link  not bound  → generic_nack ESME_RINVBNDSTS");
-                return (
-                    Some(encode(
-                        Pdu::GenericNack(HeaderOnlyBody),
-                        seq,
-                        CommandStatus::ESME_RINVBNDSTS,
-                    )),
-                    false,
-                );
-            }
-            println!("[{peer}] ← enquire_link");
-            println!("[{peer}] → enquire_link_resp");
-            (
-                Some(encode(
-                    Pdu::EnquireLinkResp(HeaderOnlyBody),
-                    seq,
-                    CommandStatus::ESME_ROK,
-                )),
-                false,
-            )
-        }
-
-        Pdu::Unbind(_) => {
-            if bind.is_none() {
-                println!("[{peer}] ← unbind  not bound  → generic_nack ESME_RINVBNDSTS");
-                return (
-                    Some(encode(
-                        Pdu::GenericNack(HeaderOnlyBody),
-                        seq,
-                        CommandStatus::ESME_RINVBNDSTS,
-                    )),
-                    false,
-                );
-            }
-            println!("[{peer}] ← unbind");
-            println!("[{peer}] → unbind_resp");
-            *bind = None;
-            state.lock().unwrap().sessions.remove(&conn_id);
-            (
-                Some(encode(
-                    Pdu::UnbindResp(HeaderOnlyBody),
-                    seq,
-                    CommandStatus::ESME_ROK,
-                )),
-                true,
-            )
-        }
-
-        Pdu::DeliverSmResp(_) => {
-            println!("[{peer}] ← deliver_sm_resp");
-            (None, false)
-        }
-
-        _ => {
-            let status = if bind.is_none() {
-                CommandStatus::ESME_RINVBNDSTS
-            } else {
-                CommandStatus::ESME_RINVCMDID
-            };
-            println!("[{peer}] ← <unknown PDU>  → generic_nack {status:?}");
-            (
-                Some(encode(Pdu::GenericNack(HeaderOnlyBody), seq, status)),
-                false,
-            )
-        }
+            }),
+            sequence_number: 1,
+            status: CommandStatus::ESME_ROK,
+        };
+        let line = describe(&event);
+        assert!(line.contains("esme"), "{line}");
+        assert!(!line.contains("s3cret"), "{line}");
     }
-}
-
-// ── helpers ───────────────────────────────────────────────────────────────────
-
-fn bind_resp() -> BindResp {
-    BindResp {
-        system_id: "MockSMSC".to_owned(),
-        tlvs: vec![],
-    }
-}
-
-fn encode(pdu: Pdu, seq: u32, status: CommandStatus) -> Vec<u8> {
-    let mut out = Vec::new();
-    pdu.encode(seq, status, &mut out).expect("encode");
-    out
 }
