@@ -128,14 +128,14 @@ async fn no_transceiver_in_33() {
 async fn receipt_over_separate_binds() {
     let smsc = MockSmsc::start_v33().await;
     let tx = transmitter(&smsc, SmppVersion::V3_3).await;
-    let mut rx = Client::connect(smsc.addr())
+    let rx = Client::connect(smsc.addr())
         .await
         .unwrap()
         .version(SmppVersion::V3_3)
         .bind_receiver("esme", "pw")
         .await
         .unwrap();
-    let mut delivers = rx.delivers();
+    let delivers = rx.delivers();
 
     let id = tx.submit(message(vec![])).await.unwrap().message_id;
     smsc.deliver_receipt(&id).await.unwrap();
@@ -208,14 +208,14 @@ async fn client_accepts_unexpected_tlv() {
         s // keep the connection open
     });
 
-    let mut session = Client::connect(addr)
+    let session = Client::connect(addr)
         .await
         .unwrap()
         .bind_receiver("esme", "pw")
         .await
         .unwrap();
     assert_eq!(session.version(), SmppVersion::V3_3);
-    let mut delivers = session.delivers();
+    let delivers = session.delivers();
     for _ in 0..2 {
         let sm = tokio::time::timeout(Duration::from_secs(5), delivers.recv())
             .await

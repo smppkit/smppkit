@@ -45,14 +45,14 @@ async fn bind_submit_unbind() {
 async fn deliver_sm_arrives_via_receiver() {
     let smsc = MockSmsc::start().await;
 
-    let mut session = Client::connect(smsc.addr())
+    let session = Client::connect(smsc.addr())
         .await
         .unwrap()
         .bind_transceiver("test", "pass")
         .await
         .unwrap();
 
-    let mut delivers = session.delivers();
+    let delivers = session.delivers();
 
     let resp = session
         .submit(default_sm("447700900001", "receipt test"))
