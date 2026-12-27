@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Client: responses to `deliver_sm`, `enquire_link`, `unbind` and unknown requests carry the `sequence_number` of the request, instead of a new one that the SMSC could not match. `MockSmsc` rejects a `deliver_sm_resp` it does not expect and reports `MockEvent::UnexpectedResponse` (#35).
 - Packaging: license files in the crate, examples `send`, `receive` and `test_with_mock`, quick start in the README, version `0.1.0` (#42).
 - Codec: `SubmitSm::new` and builder methods for the common fields (#8).
 - Text: `SubmitSm::split_text` and `text::split` encode to GSM 03.38 or UCS-2, picked automatically, and split long messages with a UDH; `Encoding::decode` reads both. The CLI uses them: `send` no longer sends accents as raw UTF-8 nor cuts at 254 bytes, and waits for one receipt per part (#16).
