@@ -2,15 +2,15 @@
 
 Target spec: **SMPP v3.4**.
 
-## Règle absolue
+## Absolute rule
 
-**Ne jamais ajouter de TLV à un PDU sans l'avoir vérifié dans la spec.**
-Vérifier le numéro de section exact avant toute implémentation et le citer
-dans le doc comment.
+**Never add a TLV to a PDU without checking it in the spec.**
+Check the exact section number before implementing anything, and cite it in the
+doc comment.
 
-## Tableau des PDU par catégorie de corps
+## PDUs by body category
 
-### Header seul (command_length = 16, aucun corps, aucun TLV)
+### Header only (command_length = 16, no body, no TLV)
 
 | PDU | command_id | Section |
 |---|---|---|
@@ -20,13 +20,13 @@ dans le doc comment.
 | `enquire_link` | 0x00000015 | §4.11.1 |
 | `enquire_link_resp` | 0x80000015 | §4.11.2 |
 
-Encode → toujours 16 octets. Decode → octets en trop silencieusement ignorés
-(tolérance vis-à-vis des implémentations non-conformes, convention du dépôt).
+Encode → always 16 bytes. Decode → extra bytes are silently ignored (tolerance
+for non-compliant implementations, a convention of this repository).
 
-### Corps sans TLV
+### Body without TLVs
 
-Encode → jamais de TLV. Decode → les TLV bien formés sont ignorés (§3.3, un
-SMSC v5.0 peut en envoyer) ; tout autre octet en trop est une erreur.
+Encode → never any TLV. Decode → well-formed TLVs are ignored (§3.3, a v5.0 SMSC
+may send some); any other extra byte is an error.
 
 | PDU | Section |
 |---|---|
@@ -40,27 +40,26 @@ SMSC v5.0 peut en envoyer) ; tout autre octet en trop est une erreur.
 | `query_sm` | §4.8.1 |
 | `query_sm_resp` | §4.8.2 |
 | `cancel_sm` | §4.9.1 |
-| `cancel_sm_resp` | §4.9.2 (header seul) |
+| `cancel_sm_resp` | §4.9.2 (header only) |
 | `replace_sm` | §4.10.1 |
-| `replace_sm_resp` | §4.10.2 (header seul) |
+| `replace_sm_resp` | §4.10.2 (header only) |
 
-### Corps avec TLV optionnels
+### Body with optional TLVs
 
-| PDU | TLV autorisés | Section |
+| PDU | Allowed TLVs | Section |
 |---|---|---|
 | `bind_transmitter_resp` | `sc_interface_version` | §4.1.1.1 |
 | `bind_receiver_resp` | `sc_interface_version` | §4.1.2.1 |
 | `bind_transceiver_resp` | `sc_interface_version` | §4.1.5.1 |
-| `submit_sm` | voir §5.3 | §4.4.1 |
-| `submit_multi` | voir §5.3 | §4.5.1 |
-| `deliver_sm` | voir §5.3 | §4.6.1 |
-| `data_sm` | voir §5.3 | §4.7.1 |
+| `submit_sm` | see §5.3 | §4.4.1 |
+| `submit_multi` | see §5.3 | §4.5.1 |
+| `deliver_sm` | see §5.3 | §4.6.1 |
+| `data_sm` | see §5.3 | §4.7.1 |
 | `data_sm_resp` | `delivery_failure_reason`, `network_error_code`, `additional_status_info_text`, `dpf_result` | §4.7.2 |
 | `alert_notification` | `ms_availability_status` | §4.12 |
 
-## Note sur SMPP v5.0
+## Note on SMPP v5.0
 
-SMPP v5.0 ajoute des TLV à `submit_sm_resp`, `submit_multi_resp`,
-`deliver_sm_resp`, `replace_sm` et les PDU `broadcast_*`. Les PDU
-"header seul" restent sans TLV en v5.0. Cette bibliothèque cible v3.4
-uniquement.
+SMPP v5.0 adds TLVs to `submit_sm_resp`, `submit_multi_resp`,
+`deliver_sm_resp`, `replace_sm` and the `broadcast_*` PDUs. "Header only" PDUs
+still have no TLV in v5.0. This library targets v3.4 only.

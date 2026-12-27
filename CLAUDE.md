@@ -35,6 +35,10 @@ smppkit is a simple, testable SMPP 3.4 client for Rust, with a built-in mock SMS
 - Before proposing a change, run:
   `cargo fmt --all && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-features`
 
+## Language
+
+- Everything is in English: code, comments, messages, tests, sample texts, docs, commits, issues and pull requests.
+
 ## Workflow
 
 - Work is tracked in GitHub issues, milestone `v0.1`. One issue = one branch = one pull request.

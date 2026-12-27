@@ -58,7 +58,7 @@ fn ucs2_wire_bytes() {
 #[test]
 fn encoding_choice() {
     assert_eq!(Encoding::for_text(""), Encoding::Gsm7);
-    assert_eq!(Encoding::for_text("déjà réglé à 5 €"), Encoding::Gsm7);
+    assert_eq!(Encoding::for_text("Café menu: 5 €"), Encoding::Gsm7);
     // Only the capital cedilla is in the GSM alphabet.
     assert_eq!(Encoding::for_text("Ça"), Encoding::Gsm7);
     assert_eq!(Encoding::for_text("ça"), Encoding::Ucs2);

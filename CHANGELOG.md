@@ -33,3 +33,7 @@ First release.
 ### Command line (`smppkit-cli`, not on crates.io)
 
 - `smppkit mock` runs the mock SMSC, `smppkit send` sends a message and waits for its receipts (#17, #40).
+
+### Documentation
+
+- README, API docs and examples, all in English (#42, #62).

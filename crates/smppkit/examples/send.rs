@@ -4,7 +4,7 @@
 //!
 //! ```sh
 //! cargo run -p smppkit-cli -- mock
-//! cargo run -p smppkit --example send -- 33600000000 "Ça marche, même en français"
+//! cargo run -p smppkit --example send -- 33600000000 "It works, even with emoji 🎉"
 //! ```
 //!
 //! Then type `receipt 1` in the first one.
