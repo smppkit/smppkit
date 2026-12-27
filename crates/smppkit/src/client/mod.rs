@@ -21,7 +21,7 @@
 //! }).await?;
 //!
 //! if let Some(sm) = delivers.recv().await {
-//!     println!("receipt: {:?}", sm.short_message);
+//!     println!("receipt: {:?}", sm.delivery_receipt());
 //! }
 //!
 //! session.unbind().await?;
@@ -338,6 +338,9 @@ pub struct DeliverReceiver {
 impl DeliverReceiver {
     /// Wait for the next incoming `deliver_sm`. Returns `None` when the
     /// session is closed.
+    ///
+    /// Use [`SubmitSm::delivery_receipt`] to tell a receipt from an incoming
+    /// message.
     pub async fn recv(&mut self) -> Option<SubmitSm> {
         self.rx.recv().await
     }

@@ -2,6 +2,7 @@
 
 use smppkit::client::Client;
 use smppkit::codec::{SubmitSm, SubmitSmResp};
+use smppkit::receipt::MessageState;
 use smppkit::testkit::MockSmsc;
 
 fn default_sm(destination: &str, text: &str) -> SubmitSm {
@@ -65,13 +66,15 @@ async fn deliver_sm_arrives_via_receiver() {
         .expect("timed out waiting for deliver_sm")
         .expect("deliver channel closed");
 
-    // The receipt short_message contains the message ID.
-    let text = String::from_utf8_lossy(&sm.short_message);
-    assert!(
-        text.contains(&resp.message_id),
-        "receipt text {text:?} should contain message_id {}",
-        resp.message_id
+    let receipt = sm.delivery_receipt().expect("a delivery receipt");
+    assert_eq!(receipt.message_id, resp.message_id);
+    assert_eq!(receipt.state, Some(MessageState::Delivered));
+    assert_eq!(
+        receipt.submit_date,
+        Some(smsc.submitted()[0].submit_date.clone())
     );
+    assert!(receipt.done_date >= receipt.submit_date);
+    assert_eq!(receipt.text.as_deref(), Some(b"receipt test".as_slice()));
 
     session.unbind().await.unwrap();
 }

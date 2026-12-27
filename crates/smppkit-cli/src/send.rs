@@ -7,6 +7,8 @@ use tokio::time::{Duration, timeout};
 
 use smppkit::codec::{BindBody, CommandStatus, DeliverSmResp, HeaderOnlyBody, Pdu, SubmitSm};
 
+use smppkit::receipt::DeliveryReceipt;
+
 use crate::framing::read_frame;
 
 pub async fn run(
@@ -111,8 +113,10 @@ pub async fn run(
                     )
                     .await?;
 
-                    if sm.esm_class & 0x04 != 0 {
-                        println!("receipt: {}", String::from_utf8_lossy(&sm.short_message));
+                    // Not compared with message_id: some SMSCs write it in
+                    // another base in receipts.
+                    if let Some(receipt) = sm.delivery_receipt() {
+                        println!("receipt: {}", describe_receipt(&receipt));
                         // Unbind cleanly before exiting.
                         let _ = send_pdu(
                             &mut wr,
@@ -154,6 +158,20 @@ pub async fn run(
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
+
+fn describe_receipt(receipt: &DeliveryReceipt) -> String {
+    let mut line = format!("message_id={:?}", receipt.message_id);
+    if let Some(state) = &receipt.state {
+        line += &format!(" state={state:?}");
+    }
+    if let Some(error) = &receipt.error {
+        line += &format!(" err={error}");
+    }
+    if let Some(date) = &receipt.done_date {
+        line += &format!(" done={date}");
+    }
+    line
+}
 
 fn next_seq(seq: &mut u32) -> u32 {
     *seq += 1;

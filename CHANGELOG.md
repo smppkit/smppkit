@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Delivery receipts: `SubmitSm::delivery_receipt` and `DeliveryReceipt::parse_text`, lenient with SMSC variants; the `receipted_message_id` and `message_state` TLVs win over the text. `MockSmsc` receipts carry dates and text (#15).
 - SMPP 3.3 compatibility mode: `SmppVersion`, `Client::version`, `Session::version`. On a 3.3 session, sending a TLV or binding as a transceiver is a clear error. `MockSmsc` sends `sc_interface_version`, treats ESMEs that bind below `0x34` as 3.3, and `MockSmsc::start_v33` acts as a 3.3 SMSC (#38).
 - Codec: `BindBody` and `SubmitSmResp` no longer expose `tlvs`, which SMPP 3.4 does not allow there; TLVs received on these PDUs are ignored. `DecodeError::Tlv` and `EncodeError::TlvValueTooLong` name the failing tag (#39).
 - Testkit: `MockSmsc::start_on` picks the listen address, `MockSmsc::events` reports connections and PDUs; receipts go to the oldest RX or TRX session. The CLI `mock` command now runs on `MockSmsc` instead of its own copy (#40).
