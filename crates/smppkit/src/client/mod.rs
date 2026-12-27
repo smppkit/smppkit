@@ -2,7 +2,8 @@
 //!
 //! [`Client`] connects and binds, which gives a [`Session`]. Send with
 //! [`Session::submit`], receive with [`Session::delivers`]. Settings such as the
-//! window or the timeouts are methods of [`Client`].
+//! window or the timeouts are methods of [`Client`]. For TLS, turn on the `tls`
+//! feature and use `Client::connect_tls`.
 //!
 //! # Quick start
 //!
