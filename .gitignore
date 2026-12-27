@@ -5,3 +5,7 @@
 
 # Secrets (test SMSC credentials)
 .env
+.env.*
+
+# Network captures (may contain real messages and phone numbers)
+*.pcap
