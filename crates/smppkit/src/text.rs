@@ -24,7 +24,7 @@ use std::fmt;
 use crate::codec::SubmitSm;
 
 /// `esm_class` flag: `short_message` starts with a user data header (§5.2.12).
-const UDHI: u8 = 0b0100_0000;
+pub(crate) const UDHI: u8 = 0b0100_0000;
 /// Escape to the GSM extension table.
 const ESC: u8 = 0x1B;
 

@@ -6,6 +6,7 @@
 //! |---|---|
 //! | Connect, send and receive | [`client`] |
 //! | Send accents, emoji or long texts | [`text`], [`SubmitSm::split_text`](codec::SubmitSm::split_text) |
+//! | Join the parts of long incoming messages | [`reassembly`] |
 //! | Know if a message was delivered | [`receipt`], [`SubmitSm::delivery_receipt`](codec::SubmitSm::delivery_receipt) |
 #![cfg_attr(
     feature = "tls",
@@ -67,6 +68,7 @@
 #![warn(missing_docs)]
 
 pub mod codec;
+pub mod reassembly;
 pub mod receipt;
 pub mod text;
 
