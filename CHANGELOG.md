@@ -3,6 +3,10 @@
 ## Unreleased
 
 - `.gitignore` covers `.env.*` files and `*.pcap` network captures (#64).
+- TLS (feature `tls`, on rustls): `Client::connect_tls` and `TlsConfig`, with the system CAs or a private one, and client certificates (#43).
+- `MockSmsc::start_tls_on` and `MockEvent::TlsFailed` to test over TLS (#43).
+- `smppkit send --tls`, with `--ca`, `--cert` and `--key`. `smppkit mock` accepts TLS with `--cert` and `--key` (#43).
+- The client flushes the stream after each PDU. Before, a TLS or buffered stream passed to `Client::new` could hold a PDU back (#43).
 
 ## 0.1.0 - 2026-12-27
 

@@ -14,7 +14,7 @@ it without a real SMSC.
 - **Text done right**: GSM 7-bit or UCS-2 picked automatically, long messages split, receipts parsed.
 - **Testable**: a mock SMSC runs inside `cargo test`.
 - **Tolerant**: works with SMPP 3.3 SMSCs, and with the many variants of receipts.
-- **Small**: tokio is the only dependency, and the codec alone needs none. No `unsafe`.
+- **Small**: tokio is the only dependency unless you need TLS, and the codec alone needs none. No `unsafe`.
 
 ## Quick start
 
@@ -55,6 +55,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 If your SMSC asks for a `system_type`, a window or other timeouts, set them before
 the bind: `.system_type("VMA").window(50)`.
 
+## TLS
+
+With the `tls` feature, on [rustls](https://github.com/rustls/rustls):
+
+```rust
+use smppkit::client::{Client, TlsConfig};
+
+let config = TlsConfig::new()
+    .ca_pem(std::fs::read("ca.pem")?) // only for an SMSC with a private CA
+    .client_cert_pem(std::fs::read("client.pem")?, std::fs::read("client.key")?) // only if the SMSC asks for one
+    .build()?;
+let client = Client::connect_tls("smsc.example.com:3550", "smsc.example.com", config).await?;
+```
+
+The certificate and the host name of the SMSC are always verified. Without
+`ca_pem`, the CAs of the system are trusted.
+
 ## Test without an SMSC
 
 In your tests, with the `testkit` feature:
@@ -93,6 +110,7 @@ Type `receipt 1` in the first one to send the delivery receipt.
 |---|---|---|
 | `client` | yes | Async client, on tokio |
 | `testkit` | no | Mock SMSC for tests, on tokio |
+| `tls` | no | TLS for the client and the mock SMSC, on rustls |
 
 The PDU codec, text encoding and receipt parsing are always there. For those
 alone, without tokio: `default-features = false`.
@@ -103,9 +121,8 @@ Young project: the API can still change between 0.x versions, and smppkit has on
 been tested against its own mock so far. Reports from real SMSCs are very welcome
 in the [issues](https://github.com/smppkit/smppkit/issues).
 
-Not supported yet: TLS, automatic reconnection, reassembly of long incoming
-messages, `data_sm`, `query_sm`, `cancel_sm`, `replace_sm`, `submit_multi`, and
-SMPP 5.0.
+Not supported yet: automatic reconnection, reassembly of long incoming messages,
+`data_sm`, `query_sm`, `cancel_sm`, `replace_sm`, `submit_multi`, and SMPP 5.0.
 
 Minimum Rust version: 1.85.
 

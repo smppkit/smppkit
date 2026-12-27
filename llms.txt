@@ -2,9 +2,9 @@
 
 > Simple, testable SMPP 3.4 client for Rust, with a built-in mock SMSC. Use it to send SMS through an SMSC or SMS aggregator over SMPP, receive delivery receipts, and test all of it locally without a real SMSC.
 
-Install: `cargo add smppkit`. For the mock SMSC in tests: `cargo add --dev smppkit --features testkit`.
+Install: `cargo add smppkit`. For the mock SMSC in tests: `cargo add --dev smppkit --features testkit`. For TLS: `cargo add smppkit --features tls`.
 
-Status: 0.1. Async client on tokio, SMPP 3.4 with a 3.3 compatibility mode, GSM 03.38 and UCS-2 text, long message splitting, delivery receipt parsing. Not supported yet: TLS, automatic reconnection, SMPP 5.0, SMSC server.
+Status: 0.1. Async client on tokio, SMPP 3.4 with a 3.3 compatibility mode, GSM 03.38 and UCS-2 text, long message splitting, delivery receipt parsing, optional TLS with private CA and client certificates. Not supported yet: automatic reconnection, SMPP 5.0, SMSC server.
 
 ## Docs
 

@@ -7,16 +7,27 @@
 //! - `receipt <message_id>` — send a `deliver_sm` receipt to the active RX/TRX session.
 //! - `help`                 — list commands.
 
+use std::sync::Arc;
+
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use smppkit::codec::{CommandStatus, Pdu, SubmitSm};
 use smppkit::testkit::{MockEvent, MockSmsc};
 use smppkit::text::Encoding;
+use smppkit::tokio_rustls::rustls::ServerConfig;
 
-pub async fn run(host: &str, port: u16) -> Result<(), Box<dyn std::error::Error>> {
-    let smsc = MockSmsc::start_on(format!("{host}:{port}")).await?;
+pub async fn run(
+    host: &str,
+    port: u16,
+    tls: Option<Arc<ServerConfig>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = format!("{host}:{port}");
+    let (smsc, security) = match tls {
+        Some(config) => (MockSmsc::start_tls_on(addr, config).await?, " (TLS)"),
+        None => (MockSmsc::start_on(addr).await?, ""),
+    };
     let mut events = smsc.events();
-    println!("mock SMSC listening on {}", smsc.addr());
+    println!("mock SMSC listening on {}{security}", smsc.addr());
     println!("stdin commands: receipt <message_id> | help");
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -82,6 +93,7 @@ fn describe(event: &MockEvent) -> String {
             peer,
             sequence_number,
         } => format!("[{peer}] unexpected deliver_sm_resp, sequence_number={sequence_number}"),
+        MockEvent::TlsFailed { peer, error } => format!("[{peer}] TLS handshake failed: {error}"),
         MockEvent::Disconnected { peer } => format!("[{peer}] disconnected"),
         other => format!("{other:?}"),
     }

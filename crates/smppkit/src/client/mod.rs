@@ -31,6 +31,12 @@
 //! # }
 //! ```
 
+#[cfg(feature = "tls")]
+mod tls;
+
+#[cfg(feature = "tls")]
+pub use tls::{TlsConfig, TlsError};
+
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -60,7 +66,8 @@ const MAX_SEQUENCE: u32 = 0x7FFF_FFFF;
 /// Errors returned by [`Client`] and [`Session`] operations.
 #[derive(Debug)]
 pub enum ClientError {
-    /// TCP or I/O error.
+    /// TCP or I/O error. Over TLS, also a failed handshake: an untrusted
+    /// certificate, or a client certificate that the SMSC refuses.
     Io(std::io::Error),
     /// PDU encoding failed (bad field value).
     Encode(EncodeError),
@@ -74,7 +81,7 @@ pub enum ClientError {
     /// The SMSC answered with a PDU of the wrong type.
     UnexpectedResponse,
     /// No response received in time, see [`Client::request_timeout`] and
-    /// [`Client::bind_timeout`].
+    /// [`Client::bind_timeout`]. Also a TLS handshake that takes too long.
     Timeout,
     /// The connection was closed before a response arrived.
     Closed,
@@ -245,8 +252,8 @@ fn next_sequence(seq: u32) -> u32 {
 /// Pre-bound SMPP connection. Call one of the `bind_*` methods to get a
 /// [`Session`].
 ///
-/// Generic over any `AsyncRead + AsyncWrite` stream so TLS (or in-process
-/// pipes) work without extra wiring.
+/// Generic over any `AsyncRead + AsyncWrite` stream, such as a TLS stream or an
+/// in-process pipe. For TLS, use `Client::connect_tls` (feature `tls`).
 ///
 /// # Settings
 ///
@@ -535,6 +542,8 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
     // ── exchange with the SMSC ────────────────────────────────────────────────
     let exchange = async {
         writer.write_all(&frame).await?;
+        // A TLS or buffered stream may still hold the bytes.
+        writer.flush().await?;
         read_pdu(&mut reader).await
     };
     let (pdu, _seq, status) = time::timeout(config.bind_timeout, exchange)
@@ -599,7 +608,11 @@ async fn writer_loop<W: AsyncWriteExt + Unpin>(
     timeout: Duration,
 ) {
     while let Some(frame) = rx.recv().await {
-        match time::timeout(timeout, writer.write_all(&frame)).await {
+        let write = async {
+            writer.write_all(&frame).await?;
+            writer.flush().await
+        };
+        match time::timeout(timeout, write).await {
             Ok(Ok(())) => {}
             _ => return,
         }

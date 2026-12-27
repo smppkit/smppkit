@@ -7,6 +7,7 @@
 //! | Connect, send and receive | [`client`] |
 //! | Send accents, emoji or long texts | [`text`], [`SubmitSm::split_text`](codec::SubmitSm::split_text) |
 //! | Know if a message was delivered | [`receipt`], [`SubmitSm::delivery_receipt`](codec::SubmitSm::delivery_receipt) |
+//! | Connect over TLS | `client::TlsConfig`, `Client::connect_tls` |
 //! | Test your application without an SMSC | `testkit` |
 //! | Encode or decode PDUs yourself | [`codec`] |
 //!
@@ -14,8 +15,9 @@
 //!
 //! - `client` (default): the async client, on tokio.
 //! - `testkit`: the mock SMSC, on tokio. Enable it in `[dev-dependencies]`.
+//! - `tls`: TLS for the client and the mock SMSC, on rustls. Turns `client` on.
 //!
-//! Without either, there is no dependency at all.
+//! Without any of them, there is no dependency at all.
 //!
 //! # Vocabulary
 //!
@@ -66,3 +68,8 @@ pub mod client;
 
 #[cfg(feature = "testkit")]
 pub mod testkit;
+
+/// The TLS library used by the `tls` feature, re-exported so that you can build
+/// a rustls configuration without a version mismatch.
+#[cfg(feature = "tls")]
+pub use tokio_rustls;
