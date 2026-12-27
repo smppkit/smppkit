@@ -36,9 +36,11 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, ToSocketAddrs};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::mpsc;
+#[cfg(feature = "tls")]
+use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
 use crate::codec::{
     BindResp, CommandStatus, DecodeError, EncodeError, HEADER_LEN, HeaderOnlyBody, MAX_PDU_LEN,
@@ -145,6 +147,15 @@ pub enum MockEvent {
         /// Why decoding failed.
         error: DecodeError,
     },
+    /// The TLS handshake failed, for example because the ESME does not trust
+    /// the certificate, or has no client certificate. The mock closes the
+    /// connection.
+    TlsFailed {
+        /// Address of the ESME.
+        peer: SocketAddr,
+        /// Why the handshake failed.
+        error: String,
+    },
     /// The connection is closed.
     Disconnected {
         /// Address of the ESME.
@@ -248,7 +259,7 @@ impl MockSmsc {
     ///
     /// Returns an error if the address cannot be bound.
     pub async fn start_on<A: ToSocketAddrs>(addr: A) -> std::io::Result<Self> {
-        Self::start_with(addr, SmppVersion::V3_4).await
+        Self::start_with(addr, SmppVersion::V3_4, Transport::Tcp).await
     }
 
     /// Starts a mock SMSC that only speaks SMPP 3.3, on a random localhost port.
@@ -258,12 +269,32 @@ impl MockSmsc {
     /// regular mock treats each ESME that binds with an `interface_version`
     /// below `0x34` in the same way (§3.4).
     pub async fn start_v33() -> Self {
-        Self::start_with("127.0.0.1:0", SmppVersion::V3_3)
+        Self::start_with("127.0.0.1:0", SmppVersion::V3_3, Transport::Tcp)
             .await
             .expect("mock SMSC: bind failed")
     }
 
-    async fn start_with<A: ToSocketAddrs>(addr: A, version: SmppVersion) -> std::io::Result<Self> {
+    /// Starts a mock SMSC that only accepts TLS, on a given address. Use
+    /// `127.0.0.1:0` for a random port.
+    ///
+    /// The certificate, and whether the ESME needs one too, are up to `config`.
+    /// rustls is re-exported as [`crate::tokio_rustls::rustls`]. Failed
+    /// handshakes are reported as [`MockEvent::TlsFailed`].
+    ///
+    /// Returns an error if the address cannot be bound.
+    #[cfg(feature = "tls")]
+    pub async fn start_tls_on<A: ToSocketAddrs>(
+        addr: A,
+        config: Arc<ServerConfig>,
+    ) -> std::io::Result<Self> {
+        Self::start_with(addr, SmppVersion::V3_4, Transport::Tls(config.into())).await
+    }
+
+    async fn start_with<A: ToSocketAddrs>(
+        addr: A,
+        version: SmppVersion,
+        transport: Transport,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let state = Arc::new(Mutex::new(MockState {
@@ -285,7 +316,7 @@ impl MockSmsc {
                     st.next_conn_id += 1;
                     id
                 };
-                tokio::spawn(handle_connection(stream, peer, s, conn_id));
+                tokio::spawn(transport.clone().serve(stream, peer, s, conn_id));
             }
         });
         Ok(Self { addr, state })
@@ -379,19 +410,52 @@ impl MockSmsc {
 
 // ── connection handler ────────────────────────────────────────────────────────
 
-async fn handle_connection(
-    stream: tokio::net::TcpStream,
+/// What the mock expects on a new TCP connection.
+#[derive(Clone)]
+enum Transport {
+    Tcp,
+    #[cfg(feature = "tls")]
+    Tls(TlsAcceptor),
+}
+
+impl Transport {
+    async fn serve(
+        self,
+        stream: TcpStream,
+        peer: SocketAddr,
+        state: Arc<Mutex<MockState>>,
+        conn_id: u64,
+    ) {
+        state.lock().unwrap().emit(MockEvent::Connected { peer });
+        match self {
+            Self::Tcp => handle_connection(stream, peer, &state, conn_id).await,
+            #[cfg(feature = "tls")]
+            Self::Tls(acceptor) => match acceptor.accept(stream).await {
+                Ok(stream) => handle_connection(stream, peer, &state, conn_id).await,
+                Err(e) => {
+                    let error = e.to_string();
+                    let event = MockEvent::TlsFailed { peer, error };
+                    state.lock().unwrap().emit(event);
+                }
+            },
+        }
+        let event = MockEvent::Disconnected { peer };
+        state.lock().unwrap().emit(event);
+    }
+}
+
+async fn handle_connection<S: AsyncRead + AsyncWrite + Send + 'static>(
+    stream: S,
     peer: SocketAddr,
-    state: Arc<Mutex<MockState>>,
+    state: &Arc<Mutex<MockState>>,
     conn_id: u64,
 ) {
-    state.lock().unwrap().emit(MockEvent::Connected { peer });
-    let (rd, wr) = stream.into_split();
+    let (rd, wr) = tokio::io::split(stream);
     let mut rd = BufReader::new(rd);
     let (tx, rx) = mpsc::channel::<Outgoing>(16);
 
     // Writer task — drains the channel and sends PDUs to the ESME.
-    let writer = tokio::spawn(write_loop(wr, rx, peer, Arc::clone(&state)));
+    let writer = tokio::spawn(write_loop(wr, rx, peer, Arc::clone(state)));
 
     let mut bind_kind: Option<BindKind> = None;
 
@@ -426,7 +490,7 @@ async fn handle_connection(
             });
             Some(nack(CommandStatus::ESME_RSYSERR))
         } else {
-            dispatch(pdu, &mut bind_kind, &state, &tx, conn_id)
+            dispatch(pdu, &mut bind_kind, state, &tx, conn_id)
         };
         if let Some((pdu, status)) = response {
             let outgoing = Outgoing {
@@ -447,8 +511,6 @@ async fn handle_connection(
     state.lock().unwrap().sessions.remove(&conn_id);
     drop(tx);
     let _ = writer.await;
-    let event = MockEvent::Disconnected { peer };
-    state.lock().unwrap().emit(event);
 }
 
 /// Reads one full PDU. Returns `None` when the connection is closed or the
@@ -467,8 +529,8 @@ async fn read_frame<R: AsyncReadExt + Unpin>(rd: &mut R) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-async fn write_loop(
-    mut wr: tokio::net::tcp::OwnedWriteHalf,
+async fn write_loop<W: AsyncWrite + Unpin>(
+    mut wr: W,
     mut rx: mpsc::Receiver<Outgoing>,
     peer: SocketAddr,
     state: Arc<Mutex<MockState>>,
@@ -478,7 +540,7 @@ async fn write_loop(
         out.pdu
             .encode(out.sequence_number, out.status, &mut bytes)
             .expect("the mock only builds valid PDUs");
-        if wr.write_all(&bytes).await.is_err() {
+        if wr.write_all(&bytes).await.is_err() || wr.flush().await.is_err() {
             break;
         }
         state.lock().unwrap().emit(MockEvent::Sent {
@@ -488,6 +550,7 @@ async fn write_loop(
             status: out.status,
         });
     }
+    let _ = wr.shutdown().await;
 }
 
 // ── PDU dispatch ──────────────────────────────────────────────────────────────

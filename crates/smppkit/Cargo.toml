@@ -20,11 +20,17 @@ default = ["client"]
 client = ["dep:tokio"]
 # Mock SMSC for tests, on tokio.
 testkit = ["dep:tokio"]
+# TLS for the client, and for the mock SMSC with `testkit`. On rustls.
+tls = ["client", "dep:tokio-rustls", "dep:rustls-native-certs"]
 
 [dependencies]
 tokio = { version = "1", optional = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "macros", "time"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+rustls-native-certs = { version = "0.8", optional = true }
 
 [dev-dependencies]
+# Certificates for the TLS tests, generated at run time.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 # Paused clock, to test timeouts without waiting.
 tokio = { version = "1", features = ["test-util"] }
 
@@ -39,6 +45,10 @@ required-features = ["client", "testkit"]
 [[test]]
 name = "smpp33"
 required-features = ["client", "testkit"]
+
+[[test]]
+name = "tls"
+required-features = ["tls", "testkit"]
 
 [[example]]
 name = "send"

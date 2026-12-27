@@ -7,7 +7,7 @@ use smppkit::codec::{
     BindBody, BindResp, CommandId, CommandStatus, Header, HeaderOnlyBody, Pdu, SmppVersion,
     SubmitSm, SubmitSmResp,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, DuplexStream};
 
 const OK: CommandStatus = CommandStatus::ESME_ROK;
 
@@ -399,4 +399,26 @@ async fn timeouts_and_interval() {
     let (session, _smsc) = bound_with(|c| c.enquire_link_interval(None)).await;
     let day = tokio::time::timeout(secs(86_400), session.delivers().recv()).await;
     assert!(day.is_err());
+}
+
+/// A stream can keep bytes until it is flushed, as TLS streams do.
+#[tokio::test]
+async fn buffered_stream_is_flushed() {
+    let (client, smsc) = tokio::io::duplex(64 * 1024);
+    let mut smsc = Smsc(smsc);
+    let client = Client::new(BufWriter::new(client));
+    let (session, ()) = tokio::join!(client.bind_transceiver("esme", "secret"), async {
+        let (_, seq, _) = smsc.recv().await;
+        smsc.send(bind_resp(), seq, OK).await;
+    });
+    let session = session.unwrap();
+
+    let (result, ()) = tokio::join!(session.submit(SubmitSm::new("1", "2", "hi")), async {
+        let (_, seq, _) = smsc.recv().await;
+        let resp = SubmitSmResp {
+            message_id: "1".into(),
+        };
+        smsc.send(Pdu::SubmitSmResp(resp), seq, OK).await;
+    });
+    assert_eq!(result.unwrap().message_id, "1");
 }

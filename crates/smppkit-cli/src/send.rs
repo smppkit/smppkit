@@ -2,9 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::{Duration, Instant, timeout_at};
 
 use smppkit::codec::{BindBody, CommandStatus, DeliverSmResp, HeaderOnlyBody, Pdu, SubmitSm};
@@ -17,19 +15,15 @@ use crate::framing::read_frame;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn run(
-    host: &str,
-    port: u16,
+    stream: impl AsyncRead + AsyncWrite,
     system_id: &str,
     password: &str,
     from: &str,
     to: &str,
     text: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    println!("connecting to {host}:{port}...");
-    let stream = TcpStream::connect(format!("{host}:{port}")).await?;
-    let (rd, wr) = stream.into_split();
+    let (rd, mut wr) = tokio::io::split(stream);
     let mut rd = BufReader::new(rd);
-    let mut wr = wr;
     let mut seq: u32 = 0;
 
     // ── bind as transceiver ──────────────────────────────────────────────────
@@ -160,6 +154,7 @@ pub async fn run(
         CommandStatus::ESME_ROK,
     )
     .await;
+    let _ = wr.shutdown().await;
     Ok(())
 }
 
@@ -193,7 +188,7 @@ fn next_seq(seq: &mut u32) -> u32 {
 }
 
 async fn send_pdu(
-    wr: &mut OwnedWriteHalf,
+    wr: &mut (impl AsyncWrite + Unpin),
     pdu: Pdu,
     seq: u32,
     status: CommandStatus,
@@ -201,11 +196,12 @@ async fn send_pdu(
     let mut buf = Vec::new();
     pdu.encode(seq, status, &mut buf)?;
     wr.write_all(&buf).await?;
+    wr.flush().await?;
     Ok(())
 }
 
 async fn recv_pdu(
-    rd: &mut BufReader<OwnedReadHalf>,
+    rd: &mut (impl AsyncRead + Unpin),
 ) -> Result<(Pdu, u32, CommandStatus), Box<dyn std::error::Error>> {
     let frame = read_frame(rd).await?;
     let (pdu, seq, status) = Pdu::decode(&frame)?;

@@ -1,14 +1,19 @@
 //! `smppkit` command-line tester.
 //!
-//! - `smppkit mock [--host H] [--port P]`: run a logging mock SMSC.
+//! - `smppkit mock [--host H] [--port P]`: run a logging mock SMSC. With
+//!   `--cert` and `--key`, over TLS.
 //! - `smppkit send --host H --system-id ID --password PW --to TO --text MSG`:
-//!   bind, submit, and wait for the delivery receipt.
+//!   bind, submit, and wait for the delivery receipt. With `--tls`, over TLS.
 
 mod framing;
 mod mock;
 mod send;
+mod tls;
+
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use tokio::net::TcpStream;
 
 /// SMPP 3.4 command-line tester.
 #[derive(Parser)]
@@ -28,6 +33,15 @@ enum Cmd {
         /// Listen port.
         #[arg(long, default_value_t = 2775)]
         port: u16,
+        /// Accept TLS only, with this certificate chain (PEM file).
+        #[arg(long, requires = "key")]
+        cert: Option<PathBuf>,
+        /// Private key of --cert (PEM file).
+        #[arg(long, requires = "cert")]
+        key: Option<PathBuf>,
+        /// Require a client certificate issued by this CA (PEM file).
+        #[arg(long, requires = "cert")]
+        ca: Option<PathBuf>,
     },
     /// Bind to an SMSC, submit one message, and wait for the delivery receipt.
     Send {
@@ -52,14 +66,44 @@ enum Cmd {
         /// Message text. Sent as GSM 7-bit or UCS-2, in several parts if long.
         #[arg(long)]
         text: String,
+        /// Connect over TLS. The certificate must be valid for --host.
+        #[arg(long)]
+        tls: bool,
+        /// Trust this CA instead of the system ones (PEM file).
+        #[arg(long, requires = "tls")]
+        ca: Option<PathBuf>,
+        /// Client certificate chain (PEM file).
+        #[arg(long, requires_all = ["tls", "key"])]
+        cert: Option<PathBuf>,
+        /// Private key of --cert (PEM file).
+        #[arg(long, requires_all = ["tls", "cert"])]
+        key: Option<PathBuf>,
     },
 }
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
-    let result = match cli.command {
-        Cmd::Mock { host, port } => mock::run(&host, port).await,
+    if let Err(e) = run(Cli::parse().command).await {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(command: Cmd) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
+        Cmd::Mock {
+            host,
+            port,
+            cert,
+            key,
+            ca,
+        } => {
+            let config = match cert.zip(key) {
+                Some((cert, key)) => Some(tls::server_config(&cert, &key, ca.as_deref())?),
+                None => None,
+            };
+            mock::run(&host, port, config).await
+        }
         Cmd::Send {
             host,
             port,
@@ -68,10 +112,26 @@ async fn main() {
             from,
             to,
             text,
-        } => send::run(&host, port, &system_id, &password, &from, &to, &text).await,
-    };
-    if let Err(e) = result {
-        eprintln!("error: {e}");
-        std::process::exit(1);
+            tls: use_tls,
+            ca,
+            cert,
+            key,
+        } => {
+            // Read the files first: nothing is sent if one of them is wrong.
+            let config = if use_tls {
+                Some(tls::client_config(ca.as_deref(), cert.zip(key))?)
+            } else {
+                None
+            };
+            println!("connecting to {host}:{port}...");
+            let stream = TcpStream::connect(format!("{host}:{port}")).await?;
+            match config {
+                Some(config) => {
+                    let stream = tls::handshake(stream, host, config).await?;
+                    send::run(stream, &system_id, &password, &from, &to, &text).await
+                }
+                None => send::run(stream, &system_id, &password, &from, &to, &text).await,
+            }
+        }
     }
 }
