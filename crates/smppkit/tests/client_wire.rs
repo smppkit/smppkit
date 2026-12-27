@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use smppkit::client::{Client, ClientError, Session};
 use smppkit::codec::{
-    BindResp, CommandId, CommandStatus, Header, HeaderOnlyBody, Pdu, SubmitSm, SubmitSmResp,
+    BindBody, BindResp, CommandId, CommandStatus, Header, HeaderOnlyBody, Pdu, SmppVersion,
+    SubmitSm, SubmitSmResp,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
@@ -45,11 +46,18 @@ fn bind_resp() -> Pdu {
 
 /// A bound transceiver session and the SMSC end of its connection.
 async fn bound() -> (Session, Smsc) {
+    bound_with(|client| client).await
+}
+
+/// Same, with settings.
+async fn bound_with(
+    configure: impl FnOnce(Client<DuplexStream>) -> Client<DuplexStream>,
+) -> (Session, Smsc) {
     let (client, smsc) = tokio::io::duplex(64 * 1024);
     let mut smsc = Smsc(smsc);
     let (session, ()) = tokio::join!(
         async {
-            Client::new(client)
+            configure(Client::new(client))
                 .bind_transceiver("esme", "pw")
                 .await
                 .unwrap()
@@ -282,4 +290,113 @@ async fn silent_smsc_closes_the_session() {
     let start = tokio::time::Instant::now();
     assert!(session.delivers().recv().await.is_none());
     assert_eq!(start.elapsed().as_secs(), 60);
+}
+
+// ── settings ──────────────────────────────────────────────────────────────────
+
+/// Bind request sent by a client, whatever the answer.
+async fn bind_request(
+    configure: impl FnOnce(Client<DuplexStream>) -> Client<DuplexStream>,
+) -> BindBody {
+    let (client, smsc) = tokio::io::duplex(1024);
+    let mut smsc = Smsc(smsc);
+    let client = configure(Client::new(client));
+    let (_, body) = tokio::join!(client.bind_receiver("esme", "pw"), async {
+        let (Pdu::BindReceiver(body), _, _) = smsc.recv().await else {
+            panic!("not a bind_receiver");
+        };
+        drop(smsc);
+        body
+    });
+    body
+}
+
+#[tokio::test]
+async fn bind_fields() {
+    let default = BindBody {
+        system_id: "esme".into(),
+        password: "pw".into(),
+        system_type: String::new(),
+        interface_version: 0x34,
+        addr_ton: 0,
+        addr_npi: 0,
+        address_range: String::new(),
+    };
+    assert_eq!(bind_request(|c| c).await, default);
+    assert_eq!(
+        bind_request(|c| c
+            .system_type("VMA")
+            .address_range(1, 2, "336")
+            .version(SmppVersion::V3_3))
+        .await,
+        BindBody {
+            system_type: "VMA".into(),
+            interface_version: 0x33,
+            addr_ton: 1,
+            addr_npi: 2,
+            address_range: "336".into(),
+            ..default
+        }
+    );
+
+    // Too long: refused before anything is sent.
+    let (client, _smsc) = tokio::io::duplex(1024);
+    let result = Client::new(client)
+        .system_type("x".repeat(13))
+        .bind_receiver("esme", "pw")
+        .await;
+    assert!(matches!(result, Err(ClientError::Encode(_))));
+}
+
+/// Exactly `window` messages leave before the first response. 0 counts as 1,
+/// and a huge value does not panic.
+#[tokio::test(start_paused = true)]
+async fn window_limit() {
+    for (window, sent) in [(0, 1), (1, 1), (3, 3), (usize::MAX, 5)] {
+        let (session, mut smsc) = bound_with(|c| c.window(window)).await;
+        let session = std::sync::Arc::new(session);
+        for _ in 0..5 {
+            let session = session.clone();
+            tokio::spawn(async move { session.submit(message("x")).await });
+        }
+        for _ in 0..sent {
+            assert!(matches!(smsc.recv().await.0, Pdu::SubmitSm(_)));
+        }
+        // Nothing more, long before the 30 s of the other timers.
+        let mut byte = [0];
+        let more = tokio::time::timeout(Duration::from_secs(1), smsc.0.read(&mut byte)).await;
+        assert!(more.is_err(), "window {window}: more than {sent} sent");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeouts_and_interval() {
+    let secs = Duration::from_secs;
+
+    let (client, _smsc) = tokio::io::duplex(1024);
+    let start = tokio::time::Instant::now();
+    let result = Client::new(client)
+        .bind_timeout(secs(3))
+        .bind_transceiver("esme", "pw")
+        .await;
+    assert!(matches!(result, Err(ClientError::Timeout)));
+    assert_eq!(start.elapsed().as_secs(), 3);
+
+    let (session, _smsc) = bound_with(|c| c.request_timeout(secs(4))).await;
+    let start = tokio::time::Instant::now();
+    let result = session.submit(message("x")).await;
+    assert!(matches!(result, Err(ClientError::Timeout)));
+    assert_eq!(start.elapsed().as_secs(), 4);
+
+    // Silent SMSC: noticed after one interval and one timeout.
+    let (session, _smsc) =
+        bound_with(|c| c.enquire_link_interval(secs(7)).request_timeout(secs(2))).await;
+    let start = tokio::time::Instant::now();
+    assert!(session.delivers().recv().await.is_none());
+    assert_eq!(start.elapsed().as_secs(), 9);
+
+    // No check at all: still open after a day.
+    let (session, _smsc) = bound_with(|c| c.enquire_link_interval(None)).await;
+    let day = tokio::time::timeout(secs(86_400), session.delivers().recv()).await;
+    assert!(day.is_err());
 }

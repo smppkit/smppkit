@@ -47,6 +47,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+If your SMSC asks for a `system_type`, a window or other timeouts, set them before
+the bind: `.system_type("VMA").window(50)`.
+
 No SMSC at hand? Run the mock with `cargo run -p smppkit-cli -- mock`, or start
 one inside your tests:
 

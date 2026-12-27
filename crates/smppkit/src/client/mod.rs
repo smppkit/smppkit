@@ -45,13 +45,6 @@ use crate::codec::{
 
 // ── constants ─────────────────────────────────────────────────────────────────
 
-/// Maximum number of in-flight requests at once.
-const DEFAULT_WINDOW: usize = 10;
-/// How often to send `enquire_link` to keep the connection alive (§4.11).
-const ENQUIRE_LINK_INTERVAL: Duration = Duration::from_secs(30);
-/// Per-request timeout: bind, submit, unbind, enquire_link. Also the longest
-/// time a write may take.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many `deliver_sm` wait for the application before the client tells the
 /// SMSC to retry later.
 const DELIVER_QUEUE: usize = 64;
@@ -76,7 +69,8 @@ pub enum ClientError {
     Rejected(CommandStatus),
     /// The SMSC answered with a PDU of the wrong type.
     UnexpectedResponse,
-    /// No response received within the request timeout (30 s).
+    /// No response received in time, see [`Client::request_timeout`] and
+    /// [`Client::bind_timeout`].
     Timeout,
     /// The connection was closed before a response arrived.
     Closed,
@@ -133,8 +127,38 @@ impl From<std::io::Error> for ClientError {
 /// A response and its `command_status`.
 type Response = (Pdu, CommandStatus);
 
+/// Session settings, set with the methods of [`Client`].
+struct Config {
+    version: SmppVersion,
+    system_type: String,
+    addr_ton: u8,
+    addr_npi: u8,
+    address_range: String,
+    window: usize,
+    enquire_link_interval: Option<Duration>,
+    request_timeout: Duration,
+    bind_timeout: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: SmppVersion::default(),
+            system_type: String::new(),
+            addr_ton: 0,
+            addr_npi: 0,
+            address_range: String::new(),
+            window: 10,
+            enquire_link_interval: Some(Duration::from_secs(30)),
+            request_timeout: Duration::from_secs(30),
+            bind_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
 struct Inner {
     link: Mutex<Link>,
+    request_timeout: Duration,
     /// Limits the number of concurrent in-flight requests. Closed with the
     /// session.
     window: Semaphore,
@@ -171,7 +195,7 @@ impl Inner {
         };
         // Forgets the request on timeout, or if the caller stops waiting.
         let _guard = PendingGuard { inner: self, seq };
-        match time::timeout(REQUEST_TIMEOUT, rx).await {
+        match time::timeout(self.request_timeout, rx).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(_)) => Err(ClientError::Closed),
             Err(_) => Err(ClientError::Timeout),
@@ -219,9 +243,28 @@ fn next_sequence(seq: u32) -> u32 {
 ///
 /// Generic over any `AsyncRead + AsyncWrite` stream so TLS (or in-process
 /// pipes) work without extra wiring.
+///
+/// # Settings
+///
+/// The defaults suit most SMSCs. Change them before the bind:
+///
+/// ```no_run
+/// # use std::time::Duration;
+/// # use smppkit::client::{Client, ClientError};
+/// # async fn example() -> Result<(), ClientError> {
+/// let session = Client::connect("127.0.0.1:2775")
+///     .await?
+///     .system_type("VMA")
+///     .window(50)
+///     .request_timeout(Duration::from_secs(10))
+///     .bind_transceiver("esme", "secret")
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
 pub struct Client<T> {
     stream: T,
-    version: SmppVersion,
+    config: Config,
 }
 
 impl Client<TcpStream> {
@@ -236,7 +279,7 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
     pub fn new(stream: T) -> Self {
         Self {
             stream,
-            version: SmppVersion::default(),
+            config: Config::default(),
         }
     }
 
@@ -246,7 +289,55 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
     /// Only needed for an SMSC that refuses 3.4 binds: a 3.3 SMSC that accepts
     /// them is detected from its response, see [`Session::version`].
     pub fn version(mut self, version: SmppVersion) -> Self {
-        self.version = version;
+        self.config.version = version;
+        self
+    }
+
+    /// Set `system_type` (§5.2.3), which some SMSCs require. Default: empty.
+    /// Max 12 characters, checked at bind time.
+    pub fn system_type(mut self, system_type: impl Into<String>) -> Self {
+        self.config.system_type = system_type.into();
+        self
+    }
+
+    /// Set the addresses served by this ESME: `addr_ton`, `addr_npi` and
+    /// `address_range` (§5.2.5 to §5.2.7). Default: 0, 0 and empty, which lets
+    /// the SMSC decide. The range has max 40 characters, checked at bind time.
+    pub fn address_range(mut self, ton: u8, npi: u8, range: impl Into<String>) -> Self {
+        self.config.addr_ton = ton;
+        self.config.addr_npi = npi;
+        self.config.address_range = range.into();
+        self
+    }
+
+    /// Set how many [`Session::submit`] can wait for their response at the same
+    /// time. Default: 10. The SMSC operator usually gives a maximum. 0 counts
+    /// as 1.
+    pub fn window(mut self, window: usize) -> Self {
+        self.config.window = window;
+        self
+    }
+
+    /// Set how often to check the connection with `enquire_link` (§4.11), or
+    /// `None` to never do it. Default: 30 seconds.
+    ///
+    /// Without this check, a connection that dies silently is only noticed when
+    /// a request times out.
+    pub fn enquire_link_interval(mut self, interval: impl Into<Option<Duration>>) -> Self {
+        self.config.enquire_link_interval = interval.into();
+        self
+    }
+
+    /// Set how long to wait for the response to `submit_sm`, `enquire_link` and
+    /// `unbind`. Default: 30 seconds.
+    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+        self.config.request_timeout = timeout;
+        self
+    }
+
+    /// Set how long to wait for the response to the bind. Default: 30 seconds.
+    pub fn bind_timeout(mut self, timeout: Duration) -> Self {
+        self.config.bind_timeout = timeout;
         self
     }
 
@@ -260,7 +351,7 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
         system_id: &str,
         password: &str,
     ) -> Result<Session, ClientError> {
-        if !self.version.supports_transceiver() {
+        if !self.config.version.supports_transceiver() {
             return Err(ClientError::TransceiverNotSupported);
         }
         bind(self, CommandId::BindTransceiver, system_id, password).await
@@ -291,7 +382,7 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
 /// other `bind_*` variants).
 ///
 /// Background tasks read PDUs, answer the SMSC (`deliver_sm`, `enquire_link`,
-/// `unbind`), and send an `enquire_link` every 30 seconds.
+/// `unbind`), and send an `enquire_link` at regular intervals.
 ///
 /// The session closes when the SMSC unbinds or disconnects, when it stops
 /// answering `enquire_link`, or when this value is dropped. From then on,
@@ -326,10 +417,10 @@ impl Session {
 
     /// Submit a message and wait for `submit_sm_resp`.
     ///
-    /// At most 10 requests run concurrently; this call waits until a slot is
-    /// available. Returns [`ClientError::Rejected`] if the SMSC refuses the
-    /// message, [`ClientError::Timeout`] if it does not answer within 30
-    /// seconds, and [`ClientError::Closed`] at once when the session is closed.
+    /// The number of concurrent requests is limited by [`Client::window`]; this
+    /// call waits until a slot is available. Returns [`ClientError::Rejected`] if
+    /// the SMSC refuses the message, [`ClientError::Timeout`] if it does not
+    /// answer within [`Client::request_timeout`], and [`ClientError::Closed`] at once when the session is closed.
     ///
     /// After `Timeout` or `Closed`, the SMSC may still have accepted the
     /// message: submitting it again can deliver it twice.
@@ -416,17 +507,18 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
     system_id: &str,
     password: &str,
 ) -> Result<Session, ClientError> {
-    let (mut reader, mut writer) = tokio::io::split(client.stream);
+    let Client { stream, config } = client;
+    let (mut reader, mut writer) = tokio::io::split(stream);
 
     // ── send bind request (sequence_number = 1) ───────────────────────────────
     let body = BindBody {
         system_id: system_id.to_owned(),
         password: password.to_owned(),
-        system_type: String::new(),
-        interface_version: client.version.interface_version(),
-        addr_ton: 0,
-        addr_npi: 0,
-        address_range: String::new(),
+        system_type: config.system_type,
+        interface_version: config.version.interface_version(),
+        addr_ton: config.addr_ton,
+        addr_npi: config.addr_npi,
+        address_range: config.address_range,
     };
     let bind_pdu = match cmd {
         CommandId::BindTransceiver => Pdu::BindTransceiver(body),
@@ -441,7 +533,7 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
         writer.write_all(&frame).await?;
         read_pdu(&mut reader).await
     };
-    let (pdu, _seq, status) = time::timeout(REQUEST_TIMEOUT, exchange)
+    let (pdu, _seq, status) = time::timeout(config.bind_timeout, exchange)
         .await
         .map_err(|_| ClientError::Timeout)??;
     let resp = match (cmd, pdu) {
@@ -465,17 +557,18 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
             pending: HashMap::new(),
             next_seq: 2, // 1 was used for bind
         }),
-        window: Semaphore::new(DEFAULT_WINDOW),
+        request_timeout: config.request_timeout,
+        window: Semaphore::new(config.window.clamp(1, Semaphore::MAX_PERMITS)),
     });
 
-    let writer = tokio::spawn(writer_loop(writer, write_rx));
+    let writer = tokio::spawn(writer_loop(writer, write_rx, config.request_timeout));
     let task = tokio::spawn({
         let inner = Arc::clone(&inner);
         async move {
             // The first loop to end ends the session.
             tokio::select! {
                 () = read_loop(reader, &inner, deliver_tx) => {}
-                () = link_loop(&inner) => {}
+                () = link_loop(&inner, config.enquire_link_interval) => {}
                 _ = writer => {}
             }
             inner.close();
@@ -484,7 +577,7 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
 
     Ok(Session {
         inner,
-        version: client.version.min(resp.version()),
+        version: config.version.min(resp.version()),
         deliver_rx: DeliverReceiver {
             rx: Arc::new(tokio::sync::Mutex::new(deliver_rx)),
         },
@@ -499,14 +592,15 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
 async fn writer_loop<W: AsyncWriteExt + Unpin>(
     mut writer: W,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    timeout: Duration,
 ) {
     while let Some(frame) = rx.recv().await {
-        match time::timeout(REQUEST_TIMEOUT, writer.write_all(&frame)).await {
+        match time::timeout(timeout, writer.write_all(&frame)).await {
             Ok(Ok(())) => {}
             _ => return,
         }
     }
-    let _ = time::timeout(REQUEST_TIMEOUT, writer.shutdown()).await;
+    let _ = time::timeout(timeout, writer.shutdown()).await;
 }
 
 /// Reads PDUs from the stream and routes them. A response carries the
@@ -566,11 +660,15 @@ async fn read_loop<R: AsyncReadExt + Unpin>(
     }
 }
 
-/// Sends `enquire_link` every 30 s to keep the connection alive (§4.11). Ends
-/// when the SMSC does not answer: any response at all counts.
-async fn link_loop(inner: &Inner) {
+/// Sends `enquire_link` at each interval to keep the connection alive (§4.11).
+/// Ends when the SMSC does not answer: any response at all counts. Never ends
+/// without an interval.
+async fn link_loop(inner: &Inner, interval: Option<Duration>) {
+    let Some(interval) = interval else {
+        return std::future::pending().await;
+    };
     loop {
-        time::sleep(ENQUIRE_LINK_INTERVAL).await;
+        time::sleep(interval).await;
         if inner
             .request(&Pdu::EnquireLink(HeaderOnlyBody))
             .await
