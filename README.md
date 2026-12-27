@@ -59,6 +59,10 @@ the bind: `.system_type("VMA").window(50)`.
 
 With the `tls` feature, on [rustls](https://github.com/rustls/rustls):
 
+```toml
+smppkit = { version = "0.1", features = ["tls"] }
+```
+
 ```rust
 use smppkit::client::{Client, TlsConfig};
 
