@@ -427,7 +427,8 @@ async fn writer_loop<W: AsyncWriteExt + Unpin>(
     }
 }
 
-/// IO task: reads PDUs from the stream and routes them.
+/// IO task: reads PDUs from the stream and routes them. A response carries the
+/// `sequence_number` of its request (§3.2).
 async fn io_loop<R: AsyncReadExt + Unpin>(
     mut reader: R,
     inner: Arc<Inner>,
@@ -441,12 +442,11 @@ async fn io_loop<R: AsyncReadExt + Unpin>(
         match pdu {
             Pdu::DeliverSm(ref sm) => {
                 // Auto-reply with deliver_sm_resp before forwarding.
-                let resp_seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
                 if let Ok(frame) = encode_pdu(
                     &Pdu::DeliverSmResp(DeliverSmResp {
                         message_id: String::new(),
                     }),
-                    resp_seq,
+                    seq,
                     CommandStatus::ESME_ROK,
                 ) {
                     let _ = inner.write_tx.send(frame);
@@ -455,10 +455,9 @@ async fn io_loop<R: AsyncReadExt + Unpin>(
                 let _ = deliver_tx.try_send(sm.clone());
             }
             Pdu::EnquireLink(_) => {
-                let resp_seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
                 if let Ok(frame) = encode_pdu(
                     &Pdu::EnquireLinkResp(HeaderOnlyBody),
-                    resp_seq,
+                    seq,
                     CommandStatus::ESME_ROK,
                 ) {
                     let _ = inner.write_tx.send(frame);
@@ -466,10 +465,9 @@ async fn io_loop<R: AsyncReadExt + Unpin>(
             }
             Pdu::Unbind(_) => {
                 // SMSC-initiated unbind: reply and close.
-                let resp_seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
                 if let Ok(frame) = encode_pdu(
                     &Pdu::UnbindResp(HeaderOnlyBody),
-                    resp_seq,
+                    seq,
                     CommandStatus::ESME_ROK,
                 ) {
                     let _ = inner.write_tx.send(frame);
@@ -478,10 +476,9 @@ async fn io_loop<R: AsyncReadExt + Unpin>(
             }
             Pdu::Unknown { .. } => {
                 // Unknown request: send generic_nack with ESME_RINVCMDID (§4.3).
-                let resp_seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
                 if let Ok(frame) = encode_pdu(
                     &Pdu::GenericNack(HeaderOnlyBody),
-                    resp_seq,
+                    seq,
                     CommandStatus::ESME_RINVCMDID,
                 ) {
                     let _ = inner.write_tx.send(frame);

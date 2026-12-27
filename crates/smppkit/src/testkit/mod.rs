@@ -5,7 +5,7 @@
 //! inspect the session. [`MockSmsc::events`] reports everything that happens on
 //! the wire, for logging or finer assertions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -103,6 +103,15 @@ pub enum MockEvent {
         /// `command_status` of the PDU.
         status: CommandStatus,
     },
+    /// The ESME answered a `deliver_sm` that was never sent to it, or answered
+    /// twice. A response must carry the `sequence_number` of its request. The
+    /// mock rejects it with a `generic_nack`.
+    UnexpectedResponse {
+        /// Address of the ESME.
+        peer: SocketAddr,
+        /// The unknown `sequence_number`.
+        sequence_number: u32,
+    },
     /// The ESME sent bytes that are not a valid PDU. The mock closes the
     /// connection.
     DecodeFailed {
@@ -161,6 +170,8 @@ struct Session {
     version: SmppVersion,
     /// PDUs to write to the ESME.
     tx: mpsc::Sender<Outgoing>,
+    /// Sequence numbers of the `deliver_sm` waiting for their response.
+    unanswered: HashSet<u32>,
 }
 
 struct MockState {
@@ -289,16 +300,15 @@ impl MockSmsc {
     /// chosen (§2.1). Returns [`MockError::NoActiveSession`] when no such
     /// session exists.
     pub async fn deliver_receipt(&self, message_id: &str) -> Result<(), MockError> {
-        let (deliver, seq, tx) = {
+        let (deliver, seq, conn_id, tx) = {
             let mut state = self.state.lock().unwrap();
 
-            let tx = state
+            let (conn_id, tx) = state
                 .sessions
-                .values()
-                .find(|s| s.bind.can_deliver())
-                .ok_or(MockError::NoActiveSession)?
-                .tx
-                .clone();
+                .iter()
+                .find(|(_, s)| s.bind.can_deliver())
+                .map(|(id, s)| (*id, s.tx.clone()))
+                .ok_or(MockError::NoActiveSession)?;
 
             let msg = state
                 .submitted
@@ -324,11 +334,14 @@ impl MockSmsc {
                 .source_ton_npi(1, 1)
                 .dest_ton_npi(1, 1);
             deliver.esm_class = 0x04; // delivery receipt (§5.2.12)
-            (deliver, seq, tx)
+            (deliver, seq, conn_id, tx)
         };
         deliver
             .encode_deliver_sm(seq, &mut Vec::new())
             .map_err(MockError::InvalidReceipt)?;
+        if let Some(session) = self.state.lock().unwrap().sessions.get_mut(&conn_id) {
+            session.unanswered.insert(seq);
+        }
         tx.send(Outgoing {
             pdu: Pdu::DeliverSm(deliver),
             sequence_number: seq,
@@ -374,7 +387,23 @@ async fn handle_connection(
         });
 
         let close = matches!(pdu, Pdu::Unbind(_)) && bind_kind.is_some();
-        if let Some((pdu, status)) = dispatch(pdu, &mut bind_kind, &state, &tx, conn_id) {
+        let unexpected = matches!(pdu, Pdu::DeliverSmResp(_))
+            && !state
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(&conn_id)
+                .is_some_and(|s| s.unanswered.remove(&sequence_number));
+        let response = if unexpected {
+            state.lock().unwrap().emit(MockEvent::UnexpectedResponse {
+                peer,
+                sequence_number,
+            });
+            Some(nack(CommandStatus::ESME_RSYSERR))
+        } else {
+            dispatch(pdu, &mut bind_kind, &state, &tx, conn_id)
+        };
+        if let Some((pdu, status)) = response {
             let outgoing = Outgoing {
                 pdu,
                 sequence_number,
@@ -470,6 +499,7 @@ fn dispatch(
                     bind: kind,
                     version,
                     tx: tx.clone(),
+                    unanswered: HashSet::new(),
                 },
             );
             resp

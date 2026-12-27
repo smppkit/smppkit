@@ -4,7 +4,9 @@
 //! verifies the mock's behaviour: bind acceptance, submit_sm recording,
 //! deliver_sm delivery, and session-rule enforcement.
 
-use smppkit::codec::{BindBody, CommandStatus, DecodeError, HeaderOnlyBody, Pdu, SubmitSm};
+use smppkit::codec::{
+    BindBody, CommandStatus, DecodeError, DeliverSmResp, HeaderOnlyBody, Pdu, SubmitSm,
+};
 use smppkit::testkit::{MockError, MockEvent, MockSmsc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -675,4 +677,48 @@ async fn receipt_goes_to_the_oldest_receiver() {
         .await
         .expect("the oldest session should get the receipt");
     assert!(matches!(pdu, Pdu::DeliverSm(_)));
+}
+
+/// A `deliver_sm_resp` is accepted once, with the `sequence_number` of the
+/// `deliver_sm`.
+#[tokio::test]
+async fn deliver_sm_resp_must_match_a_deliver_sm() {
+    let smsc = MockSmsc::start().await;
+    let ok = CommandStatus::ESME_ROK;
+    let mut s = connect(smsc.port()).await;
+    let peer = s.local_addr().unwrap();
+    send_pdu(&mut s, Pdu::BindTransceiver(bind_body()), 1, ok).await;
+    recv_pdu(&mut s).await;
+    send_pdu(&mut s, Pdu::SubmitSm(submit_body("1", "2", b"x")), 2, ok).await;
+    recv_pdu(&mut s).await;
+    smsc.deliver_receipt("1").await.unwrap();
+    let (_, deliver_seq, _) = recv_pdu(&mut s).await;
+
+    let mut events = smsc.events();
+    let resp = || {
+        Pdu::DeliverSmResp(DeliverSmResp {
+            message_id: String::new(),
+        })
+    };
+    // Wrong number, right one, right one again.
+    for seq in [deliver_seq + 100, deliver_seq, deliver_seq] {
+        send_pdu(&mut s, resp(), seq, ok).await;
+    }
+    for seq in [deliver_seq + 100, deliver_seq] {
+        let (pdu, got, status) = recv_pdu(&mut s).await;
+        assert!(matches!(pdu, Pdu::GenericNack(_)));
+        assert_eq!((got, status), (seq, CommandStatus::ESME_RSYSERR));
+    }
+    let mut unexpected = Vec::new();
+    while unexpected.len() < 2 {
+        if let MockEvent::UnexpectedResponse {
+            peer: p,
+            sequence_number,
+        } = events.recv().await.unwrap()
+        {
+            assert_eq!(p, peer);
+            unexpected.push(sequence_number);
+        }
+    }
+    assert_eq!(unexpected, [deliver_seq + 100, deliver_seq]);
 }

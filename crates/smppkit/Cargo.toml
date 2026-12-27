@@ -47,3 +47,7 @@ required-features = ["client"]
 name = "test_with_mock"
 required-features = ["client", "testkit"]
 test = true
+
+[[test]]
+name = "client_wire"
+required-features = ["client"]

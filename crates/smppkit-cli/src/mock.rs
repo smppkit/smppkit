@@ -78,6 +78,10 @@ fn describe(event: &MockEvent) -> String {
             line
         }
         MockEvent::DecodeFailed { peer, error } => format!("[{peer}] ← <decode error: {error}>"),
+        MockEvent::UnexpectedResponse {
+            peer,
+            sequence_number,
+        } => format!("[{peer}] unexpected deliver_sm_resp, sequence_number={sequence_number}"),
         MockEvent::Disconnected { peer } => format!("[{peer}] disconnected"),
         other => format!("{other:?}"),
     }
