@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Client: a `deliver_sm` is acknowledged only when the application can read it, else the SMSC gets `ESME_RMSGQFUL` and retries. Requests fail with `Closed` at once when the connection is closed, `bind` has a timeout, a `generic_nack` gives `Rejected` with its status, a dropped `Session` closes its connection, and an SMSC that stops answering `enquire_link` closes the session. `Session::delivers` can be called several times (#36).
 - Client: responses to `deliver_sm`, `enquire_link`, `unbind` and unknown requests carry the `sequence_number` of the request, instead of a new one that the SMSC could not match. `MockSmsc` rejects a `deliver_sm_resp` it does not expect and reports `MockEvent::UnexpectedResponse` (#35).
 - Packaging: license files in the crate, examples `send`, `receive` and `test_with_mock`, quick start in the README, version `0.1.0` (#42).
 - Codec: `SubmitSm::new` and builder methods for the common fields (#8).

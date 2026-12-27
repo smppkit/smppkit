@@ -27,11 +27,11 @@ use smppkit::codec::SubmitSm;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut session = Client::connect("127.0.0.1:2775")
+    let session = Client::connect("127.0.0.1:2775")
         .await?
         .bind_transceiver("esme", "secret")
         .await?;
-    let mut delivers = session.delivers();
+    let delivers = session.delivers();
 
     let message = SubmitSm::new("12345", "33600000000", "").registered_delivery(1);
     for part in message.split_text("Ça marche, même en français", 1)? {

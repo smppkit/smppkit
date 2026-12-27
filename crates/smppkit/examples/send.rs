@@ -19,11 +19,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: send <destination> <text>".into());
     };
 
-    let mut session = Client::connect("127.0.0.1:2775")
+    let session = Client::connect("127.0.0.1:2775")
         .await?
         .bind_transceiver("esme", "secret")
         .await?;
-    let mut delivers = session.delivers();
+    let delivers = session.delivers();
 
     // One part per SMS, in GSM 7-bit or UCS-2 depending on the text.
     let parts = SubmitSm::new("12345", to, "")

@@ -7,12 +7,12 @@
 //! use smppkit::codec::SubmitSm;
 //!
 //! # #[tokio::main] async fn main() -> Result<(), smppkit::client::ClientError> {
-//! let mut session = Client::connect("127.0.0.1:2775")
+//! let session = Client::connect("127.0.0.1:2775")
 //!     .await?
 //!     .bind_transceiver("system", "secret")
 //!     .await?;
 //!
-//! let mut delivers = session.delivers();
+//! let delivers = session.delivers();
 //!
 //! let message = SubmitSm::new("12345", "447700900000", b"Hello").registered_delivery(1);
 //! let resp = session.submit(message).await?;
@@ -29,8 +29,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -50,8 +49,14 @@ use crate::codec::{
 const DEFAULT_WINDOW: usize = 10;
 /// How often to send `enquire_link` to keep the connection alive (§4.11).
 const ENQUIRE_LINK_INTERVAL: Duration = Duration::from_secs(30);
-/// Per-request timeout: submit, unbind, enquire_link.
+/// Per-request timeout: bind, submit, unbind, enquire_link. Also the longest
+/// time a write may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many `deliver_sm` wait for the application before the client tells the
+/// SMSC to retry later.
+const DELIVER_QUEUE: usize = 64;
+/// Highest `sequence_number` (§3.2).
+const MAX_SEQUENCE: u32 = 0x7FFF_FFFF;
 
 // ── error ─────────────────────────────────────────────────────────────────────
 
@@ -66,8 +71,11 @@ pub enum ClientError {
     Decode(DecodeError),
     /// The SMSC rejected the bind with a non-OK `command_status`.
     BindFailed(CommandStatus),
-    /// The SMSC rejected `submit_sm` with a non-OK `command_status`.
+    /// The SMSC rejected the request with a non-OK `command_status`, or with a
+    /// `generic_nack`.
     Rejected(CommandStatus),
+    /// The SMSC answered with a PDU of the wrong type.
+    UnexpectedResponse,
     /// No response received within the request timeout (30 s).
     Timeout,
     /// The connection was closed before a response arrived.
@@ -90,7 +98,8 @@ impl fmt::Display for ClientError {
             Self::Encode(e) => write!(f, "encode error: {e}"),
             Self::Decode(e) => write!(f, "decode error: {e}"),
             Self::BindFailed(s) => write!(f, "bind failed: command_status=0x{:08x}", s.0),
-            Self::Rejected(s) => write!(f, "submit rejected: command_status=0x{:08x}", s.0),
+            Self::Rejected(s) => write!(f, "request rejected: command_status=0x{:08x}", s.0),
+            Self::UnexpectedResponse => write!(f, "response of the wrong type"),
             Self::Timeout => write!(f, "request timed out"),
             Self::Closed => write!(f, "connection closed"),
             Self::TlvNotSupported { tag } => write!(
@@ -121,17 +130,86 @@ impl From<std::io::Error> for ClientError {
 
 // ── shared inner state ────────────────────────────────────────────────────────
 
-type PendingMap = Mutex<HashMap<u32, oneshot::Sender<(Pdu, CommandStatus)>>>;
+/// A response and its `command_status`.
+type Response = (Pdu, CommandStatus);
 
 struct Inner {
-    /// Channel to the writer task; send an encoded frame to put it on the wire.
-    write_tx: mpsc::UnboundedSender<Vec<u8>>,
+    link: Mutex<Link>,
+    /// Limits the number of concurrent in-flight requests. Closed with the
+    /// session.
+    window: Semaphore,
+}
+
+/// Everything that changes when the session closes, under one lock: a request
+/// is either registered before the close, and woken by it, or refused.
+struct Link {
+    /// Channel to the writer task; `None` once the session is closed.
+    write_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     /// Correlates in-flight requests (by sequence number) to their waiters.
-    pending: PendingMap,
-    /// Monotonically-increasing sequence number counter.
-    next_seq: AtomicU32,
-    /// Limits the number of concurrent in-flight requests.
-    window: Arc<Semaphore>,
+    pending: HashMap<u32, oneshot::Sender<Response>>,
+    /// Sequence number of the next request.
+    next_seq: u32,
+}
+
+impl Inner {
+    fn link(&self) -> MutexGuard<'_, Link> {
+        self.link.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sends a request and waits for its response, whatever its type.
+    async fn request(&self, pdu: &Pdu) -> Result<Response, ClientError> {
+        let (tx, rx) = oneshot::channel();
+        let seq = {
+            let mut link = self.link();
+            let seq = link.next_seq;
+            let frame = encode_pdu(pdu, seq, CommandStatus::ESME_ROK)?;
+            let write_tx = link.write_tx.as_ref().ok_or(ClientError::Closed)?;
+            write_tx.send(frame).map_err(|_| ClientError::Closed)?;
+            link.pending.insert(seq, tx);
+            link.next_seq = next_sequence(seq);
+            seq
+        };
+        // Forgets the request on timeout, or if the caller stops waiting.
+        let _guard = PendingGuard { inner: self, seq };
+        match time::timeout(REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(_)) => Err(ClientError::Closed),
+            Err(_) => Err(ClientError::Timeout),
+        }
+    }
+
+    /// Answers the request `seq` of the SMSC.
+    fn respond(&self, pdu: &Pdu, seq: u32, status: CommandStatus) {
+        if let (Ok(frame), Some(tx)) = (encode_pdu(pdu, seq, status), &self.link().write_tx) {
+            let _ = tx.send(frame);
+        }
+    }
+
+    /// Closes the session: waiting requests fail with [`ClientError::Closed`],
+    /// and so do new ones. The writer task flushes what is queued, then closes
+    /// the connection.
+    fn close(&self) {
+        let mut link = self.link();
+        link.write_tx = None;
+        link.pending.clear();
+        self.window.close();
+    }
+}
+
+struct PendingGuard<'a> {
+    inner: &'a Inner,
+    seq: u32,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.link().pending.remove(&self.seq);
+    }
+}
+
+/// Sequence numbers go from 1 to [`MAX_SEQUENCE`], then start again.
+fn next_sequence(seq: u32) -> u32 {
+    if seq >= MAX_SEQUENCE { 1 } else { seq + 1 }
 }
 
 // ── Client ────────────────────────────────────────────────────────────────────
@@ -212,17 +290,26 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
 /// A bound SMPP session. Obtained from [`Client::bind_transceiver`] (or the
 /// other `bind_*` variants).
 ///
-/// The session runs two background tasks:
-/// - an **IO task** that reads PDUs, routes responses to their waiters, and
-///   auto-replies to `deliver_sm`, `enquire_link`, and `unbind`.
-/// - an **enquire_link task** that sends a keepalive every 30 seconds.
+/// Background tasks read PDUs, answer the SMSC (`deliver_sm`, `enquire_link`,
+/// `unbind`), and send an `enquire_link` every 30 seconds.
+///
+/// The session closes when the SMSC unbinds or disconnects, when it stops
+/// answering `enquire_link`, or when this value is dropped. From then on,
+/// requests return [`ClientError::Closed`] at once, and
+/// [`DeliverReceiver::recv`] returns `None` after the messages already received.
+/// Prefer [`Session::unbind`] to a drop: it tells the SMSC first.
 pub struct Session {
     inner: Arc<Inner>,
     version: SmppVersion,
-    /// `Some` until [`Session::delivers`] is called.
-    deliver_rx: Option<mpsc::Receiver<SubmitSm>>,
-    _io_task: JoinHandle<()>,
-    _link_task: JoinHandle<()>,
+    deliver_rx: DeliverReceiver,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.inner.close();
+        self.task.abort();
+    }
 }
 
 impl Session {
@@ -239,9 +326,13 @@ impl Session {
 
     /// Submit a message and wait for `submit_sm_resp`.
     ///
-    /// At most 10 requests run concurrently; this call
-    /// blocks until a slot is available. Returns an error if the SMSC rejects
-    /// the message or the per-request timeout fires.
+    /// At most 10 requests run concurrently; this call waits until a slot is
+    /// available. Returns [`ClientError::Rejected`] if the SMSC refuses the
+    /// message, [`ClientError::Timeout`] if it does not answer within 30
+    /// seconds, and [`ClientError::Closed`] at once when the session is closed.
+    ///
+    /// After `Timeout` or `Closed`, the SMSC may still have accepted the
+    /// message: submitting it again can deliver it twice.
     pub async fn submit(&self, sm: SubmitSm) -> Result<SubmitSmResp, ClientError> {
         if let Some(tlv) = sm.tlvs.first() {
             if !self.version.supports_tlvs() {
@@ -249,78 +340,47 @@ impl Session {
             }
         }
 
-        let permit = Arc::clone(&self.inner.window)
-            .acquire_owned()
+        let _permit = self
+            .inner
+            .window
+            .acquire()
             .await
             .map_err(|_| ClientError::Closed)?;
-
-        let seq = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.inner.pending.lock().unwrap().insert(seq, tx);
-
-        let mut buf = Vec::new();
-        Pdu::SubmitSm(sm)
-            .encode(seq, CommandStatus::ESME_ROK, &mut buf)
-            .map_err(ClientError::Encode)?;
-        self.inner
-            .write_tx
-            .send(buf)
-            .map_err(|_| ClientError::Closed)?;
-
-        let result = time::timeout(REQUEST_TIMEOUT, rx).await;
-        drop(permit);
-
-        match result {
-            Ok(Ok((Pdu::SubmitSmResp(r), status))) => {
-                if status.is_ok() {
-                    Ok(r)
-                } else {
-                    Err(ClientError::Rejected(status))
-                }
+        match self.inner.request(&Pdu::SubmitSm(sm)).await? {
+            (Pdu::SubmitSmResp(r), CommandStatus::ESME_ROK) => Ok(r),
+            (Pdu::SubmitSmResp(_) | Pdu::GenericNack(_), status) => {
+                Err(ClientError::Rejected(status))
             }
-            Ok(Ok(_)) => Err(ClientError::Closed),
-            Ok(Err(_)) => Err(ClientError::Closed),
-            Err(_) => {
-                self.inner.pending.lock().unwrap().remove(&seq);
-                Err(ClientError::Timeout)
-            }
+            _ => Err(ClientError::UnexpectedResponse),
         }
     }
 
     /// Return a [`DeliverReceiver`] for incoming `deliver_sm` PDUs (receipts
-    /// and mobile-originating messages). Can only be called once; panics on a
-    /// second call.
+    /// and mobile-originating messages).
     ///
-    /// Auto-`deliver_sm_resp` is sent by the IO task before forwarding the PDU
-    /// here, so the application never needs to reply manually.
-    pub fn delivers(&mut self) -> DeliverReceiver {
-        DeliverReceiver {
-            rx: self
-                .deliver_rx
-                .take()
-                .expect("Session::delivers() called more than once"),
-        }
+    /// Can be called several times: all receivers share one queue, and each
+    /// message goes to one of them.
+    ///
+    /// The session acknowledges a message once it is in that queue. The queue
+    /// holds 64 messages: when it is full, the SMSC gets `ESME_RMSGQFUL`, so
+    /// that it sends the message again later. An application that expects
+    /// receipts or messages must therefore keep reading.
+    pub fn delivers(&self) -> DeliverReceiver {
+        self.deliver_rx.clone()
     }
 
     /// Send `unbind`, wait for `unbind_resp`, then shut down the session.
+    ///
+    /// An SMSC that closes the connection instead of answering is not an error.
     pub async fn unbind(self) -> Result<(), ClientError> {
-        let seq = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.inner.pending.lock().unwrap().insert(seq, tx);
-
-        let mut buf = Vec::new();
-        Pdu::Unbind(HeaderOnlyBody)
-            .encode(seq, CommandStatus::ESME_ROK, &mut buf)
-            .map_err(ClientError::Encode)?;
-        self.inner
-            .write_tx
-            .send(buf)
-            .map_err(|_| ClientError::Closed)?;
-
-        let _ = time::timeout(REQUEST_TIMEOUT, rx).await;
-        self._io_task.abort();
-        self._link_task.abort();
-        Ok(())
+        match self.inner.request(&Pdu::Unbind(HeaderOnlyBody)).await {
+            Ok((Pdu::UnbindResp(_), CommandStatus::ESME_ROK)) | Err(ClientError::Closed) => Ok(()),
+            Ok((Pdu::UnbindResp(_) | Pdu::GenericNack(_), status)) => {
+                Err(ClientError::Rejected(status))
+            }
+            Ok(_) => Err(ClientError::UnexpectedResponse),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -328,19 +388,23 @@ impl Session {
 
 /// Receiver for incoming `deliver_sm` PDUs (delivery receipts, MO messages).
 ///
-/// Obtained from [`Session::delivers`]. Returns `None` when the session closes.
+/// Obtained from [`Session::delivers`]. Clones share the same queue.
+#[derive(Clone)]
 pub struct DeliverReceiver {
-    rx: mpsc::Receiver<SubmitSm>,
+    rx: Arc<tokio::sync::Mutex<mpsc::Receiver<SubmitSm>>>,
 }
 
 impl DeliverReceiver {
     /// Wait for the next incoming `deliver_sm`. Returns `None` when the
-    /// session is closed.
+    /// session is closed and the queue is empty.
+    ///
+    /// No message is lost if the returned future is dropped, for example in
+    /// `tokio::select!`.
     ///
     /// Use [`SubmitSm::delivery_receipt`] to tell a receipt from an incoming
     /// message.
-    pub async fn recv(&mut self) -> Option<SubmitSm> {
-        self.rx.recv().await
+    pub async fn recv(&self) -> Option<SubmitSm> {
+        self.rx.lock().await.recv().await
     }
 }
 
@@ -370,164 +434,149 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
         CommandId::BindReceiver => Pdu::BindReceiver(body),
         _ => unreachable!(),
     };
-    let mut buf = Vec::new();
-    bind_pdu
-        .encode(1, CommandStatus::ESME_ROK, &mut buf)
-        .map_err(ClientError::Encode)?;
-    writer.write_all(&buf).await?;
+    let frame = encode_pdu(&bind_pdu, 1, CommandStatus::ESME_ROK)?;
 
-    // ── read bind response ────────────────────────────────────────────────────
-    let (pdu, _seq, status) = read_pdu(&mut reader).await?;
+    // ── exchange with the SMSC ────────────────────────────────────────────────
+    let exchange = async {
+        writer.write_all(&frame).await?;
+        read_pdu(&mut reader).await
+    };
+    let (pdu, _seq, status) = time::timeout(REQUEST_TIMEOUT, exchange)
+        .await
+        .map_err(|_| ClientError::Timeout)??;
+    let resp = match (cmd, pdu) {
+        (CommandId::BindTransmitter, Pdu::BindTransmitterResp(r))
+        | (CommandId::BindReceiver, Pdu::BindReceiverResp(r))
+        | (CommandId::BindTransceiver, Pdu::BindTransceiverResp(r)) => r,
+        (_, Pdu::GenericNack(_)) => return Err(ClientError::BindFailed(status)),
+        _ => return Err(ClientError::UnexpectedResponse),
+    };
     if !status.is_ok() {
         return Err(ClientError::BindFailed(status));
     }
-    let smsc_version = match &pdu {
-        Pdu::BindTransmitterResp(r) | Pdu::BindReceiverResp(r) | Pdu::BindTransceiverResp(r) => {
-            r.version()
-        }
-        _ => SmppVersion::V3_3,
-    };
 
     // ── start background tasks ────────────────────────────────────────────────
-    let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let (deliver_tx, deliver_rx) = mpsc::channel::<SubmitSm>(64);
+    let (write_tx, write_rx) = mpsc::unbounded_channel();
+    let (deliver_tx, deliver_rx) = mpsc::channel(DELIVER_QUEUE);
 
     let inner = Arc::new(Inner {
-        write_tx,
-        // sequence counter starts at 2 (1 was used for bind)
-        next_seq: AtomicU32::new(2),
-        pending: Mutex::new(HashMap::new()),
-        window: Arc::new(Semaphore::new(DEFAULT_WINDOW)),
+        link: Mutex::new(Link {
+            write_tx: Some(write_tx),
+            pending: HashMap::new(),
+            next_seq: 2, // 1 was used for bind
+        }),
+        window: Semaphore::new(DEFAULT_WINDOW),
     });
 
-    let io_task = tokio::spawn(io_loop(reader, Arc::clone(&inner), deliver_tx));
-    let link_task = tokio::spawn(link_loop(Arc::clone(&inner)));
-    tokio::spawn(writer_loop(writer, write_rx));
+    let writer = tokio::spawn(writer_loop(writer, write_rx));
+    let task = tokio::spawn({
+        let inner = Arc::clone(&inner);
+        async move {
+            // The first loop to end ends the session.
+            tokio::select! {
+                () = read_loop(reader, &inner, deliver_tx) => {}
+                () = link_loop(&inner) => {}
+                _ = writer => {}
+            }
+            inner.close();
+        }
+    });
 
     Ok(Session {
         inner,
-        version: client.version.min(smsc_version),
-        deliver_rx: Some(deliver_rx),
-        _io_task: io_task,
-        _link_task: link_task,
+        version: client.version.min(resp.version()),
+        deliver_rx: DeliverReceiver {
+            rx: Arc::new(tokio::sync::Mutex::new(deliver_rx)),
+        },
+        task,
     })
 }
 
 // ── background tasks ──────────────────────────────────────────────────────────
 
-/// Writer task: drains the channel and writes frames to the TCP stream.
+/// Writes frames to the stream until the session closes, then closes the
+/// stream. Ends early if the connection is broken or stuck.
 async fn writer_loop<W: AsyncWriteExt + Unpin>(
     mut writer: W,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
     while let Some(frame) = rx.recv().await {
-        if writer.write_all(&frame).await.is_err() {
-            break;
+        match time::timeout(REQUEST_TIMEOUT, writer.write_all(&frame)).await {
+            Ok(Ok(())) => {}
+            _ => return,
         }
     }
+    let _ = time::timeout(REQUEST_TIMEOUT, writer.shutdown()).await;
 }
 
-/// IO task: reads PDUs from the stream and routes them. A response carries the
+/// Reads PDUs from the stream and routes them. A response carries the
 /// `sequence_number` of its request (§3.2).
-async fn io_loop<R: AsyncReadExt + Unpin>(
+async fn read_loop<R: AsyncReadExt + Unpin>(
     mut reader: R,
-    inner: Arc<Inner>,
+    inner: &Inner,
     deliver_tx: mpsc::Sender<SubmitSm>,
 ) {
-    loop {
-        let (pdu, seq, status) = match read_pdu(&mut reader).await {
-            Ok(x) => x,
-            Err(_) => break,
-        };
+    let ok = CommandStatus::ESME_ROK;
+    while let Ok((pdu, seq, status)) = read_pdu(&mut reader).await {
         match pdu {
-            Pdu::DeliverSm(ref sm) => {
-                // Auto-reply with deliver_sm_resp before forwarding.
-                if let Ok(frame) = encode_pdu(
-                    &Pdu::DeliverSmResp(DeliverSmResp {
-                        message_id: String::new(),
-                    }),
-                    seq,
-                    CommandStatus::ESME_ROK,
-                ) {
-                    let _ = inner.write_tx.send(frame);
-                }
-                // Forward; ignore error when receiver is dropped.
-                let _ = deliver_tx.try_send(sm.clone());
+            Pdu::DeliverSm(sm) => {
+                // Acknowledged only once the application can read it. Waiting
+                // for room here would also block the responses to `submit`.
+                let status = match deliver_tx.try_send(sm) {
+                    Ok(()) => ok,
+                    Err(_) => CommandStatus::ESME_RMSGQFUL,
+                };
+                let resp = DeliverSmResp {
+                    message_id: String::new(),
+                };
+                inner.respond(&Pdu::DeliverSmResp(resp), seq, status);
             }
-            Pdu::EnquireLink(_) => {
-                if let Ok(frame) = encode_pdu(
-                    &Pdu::EnquireLinkResp(HeaderOnlyBody),
-                    seq,
-                    CommandStatus::ESME_ROK,
-                ) {
-                    let _ = inner.write_tx.send(frame);
-                }
-            }
+            Pdu::EnquireLink(_) => inner.respond(&Pdu::EnquireLinkResp(HeaderOnlyBody), seq, ok),
             Pdu::Unbind(_) => {
                 // SMSC-initiated unbind: reply and close.
-                if let Ok(frame) = encode_pdu(
-                    &Pdu::UnbindResp(HeaderOnlyBody),
-                    seq,
-                    CommandStatus::ESME_ROK,
-                ) {
-                    let _ = inner.write_tx.send(frame);
-                }
-                break;
+                inner.respond(&Pdu::UnbindResp(HeaderOnlyBody), seq, ok);
+                return;
             }
-            Pdu::Unknown { .. } => {
-                // Unknown request: send generic_nack with ESME_RINVCMDID (§4.3).
-                if let Ok(frame) = encode_pdu(
-                    &Pdu::GenericNack(HeaderOnlyBody),
-                    seq,
-                    CommandStatus::ESME_RINVCMDID,
-                ) {
-                    let _ = inner.write_tx.send(frame);
+            Pdu::SubmitSmResp(_)
+            | Pdu::UnbindResp(_)
+            | Pdu::EnquireLinkResp(_)
+            | Pdu::GenericNack(_)
+            | Pdu::DeliverSmResp(_)
+            | Pdu::BindTransmitterResp(_)
+            | Pdu::BindReceiverResp(_)
+            | Pdu::BindTransceiverResp(_) => {
+                // Wake the waiter, if it still waits.
+                if let Some(tx) = inner.link().pending.remove(&seq) {
+                    let _ = tx.send((pdu, status));
                 }
             }
-            other => {
-                // Response PDU: wake the waiter.
-                if let Some(tx) = inner.pending.lock().unwrap().remove(&seq) {
-                    let _ = tx.send((other, status));
-                }
-            }
+            // Response to a request this client never sends.
+            Pdu::Unknown { header, .. } if header.command_id.is_response() => {}
+            // Request that an ESME does not handle (§4.3).
+            Pdu::Unknown { .. }
+            | Pdu::SubmitSm(_)
+            | Pdu::BindTransmitter(_)
+            | Pdu::BindReceiver(_)
+            | Pdu::BindTransceiver(_) => inner.respond(
+                &Pdu::GenericNack(HeaderOnlyBody),
+                seq,
+                CommandStatus::ESME_RINVCMDID,
+            ),
         }
     }
-    // Drop all pending waiters so they see `Closed`.
-    inner.pending.lock().unwrap().clear();
 }
 
-/// Enquire-link task: pings the SMSC every 30 s to keep the connection alive.
-async fn link_loop(inner: Arc<Inner>) {
-    let mut interval = time::interval(ENQUIRE_LINK_INTERVAL);
-    // Skip missed ticks (e.g. after a slow submit).
-    interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    // Skip the initial immediate tick.
-    interval.tick().await;
+/// Sends `enquire_link` every 30 s to keep the connection alive (§4.11). Ends
+/// when the SMSC does not answer: any response at all counts.
+async fn link_loop(inner: &Inner) {
     loop {
-        interval.tick().await;
-
-        let seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        inner.pending.lock().unwrap().insert(seq, tx);
-
-        let frame = match encode_pdu(
-            &Pdu::EnquireLink(HeaderOnlyBody),
-            seq,
-            CommandStatus::ESME_ROK,
-        ) {
-            Ok(f) => f,
-            Err(_) => break,
-        };
-        if inner.write_tx.send(frame).is_err() {
-            break;
-        }
-
-        match time::timeout(REQUEST_TIMEOUT, rx).await {
-            Ok(Ok(_)) => {}
-            _ => {
-                inner.pending.lock().unwrap().remove(&seq);
-                break;
-            }
+        time::sleep(ENQUIRE_LINK_INTERVAL).await;
+        if inner
+            .request(&Pdu::EnquireLink(HeaderOnlyBody))
+            .await
+            .is_err()
+        {
+            return;
         }
     }
 }
@@ -560,4 +609,16 @@ fn encode_pdu(pdu: &Pdu, seq: u32, status: CommandStatus) -> Result<Vec<u8>, Cli
     pdu.encode(seq, status, &mut buf)
         .map_err(ClientError::Encode)?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequence_numbers_wrap() {
+        assert_eq!(next_sequence(1), 2);
+        assert_eq!(next_sequence(0x7FFF_FFFE), 0x7FFF_FFFF);
+        assert_eq!(next_sequence(0x7FFF_FFFF), 1);
+    }
 }

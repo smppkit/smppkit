@@ -9,11 +9,11 @@ use smppkit::text::Encoding;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut session = Client::connect("127.0.0.1:2775")
+    let session = Client::connect("127.0.0.1:2775")
         .await?
         .bind_receiver("esme", "secret")
         .await?;
-    let mut delivers = session.delivers();
+    let delivers = session.delivers();
 
     while let Some(sm) = delivers.recv().await {
         if let Some(receipt) = sm.delivery_receipt() {
