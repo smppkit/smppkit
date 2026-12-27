@@ -58,13 +58,22 @@ impl<'a> Reader<'a> {
 
     /// Reads all remaining bytes as a sequence of TLV records (§3.2.4, §5.3).
     ///
-    /// Any truncation or malformed record returns
+    /// A truncated record returns
     /// [`DecodeError::Tlv`](super::DecodeError::Tlv).
     pub(super) fn read_tlvs(&mut self) -> Result<Vec<Tlv>, DecodeError> {
         let rest = self.buf.get(self.pos..).unwrap_or(&[]);
         let tlvs = Tlv::decode_all(rest)?;
         self.pos = self.buf.len();
         Ok(tlvs)
+    }
+
+    /// Ends the decoding of a PDU that has no optional parameters.
+    ///
+    /// Remaining bytes must be well-formed TLV records, which are ignored: a
+    /// receiver ignores optional parameters it does not expect (§3.3). Anything
+    /// else is a [`DecodeError::Tlv`](super::DecodeError::Tlv).
+    pub(super) fn ignore_unexpected_tlvs(&mut self) -> Result<(), DecodeError> {
+        self.read_tlvs().map(drop)
     }
 }
 

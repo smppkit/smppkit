@@ -27,7 +27,7 @@ Search the diff for each of these:
 
 - [ ] `as u8`, `as u16`, `as u32`, `as usize` applied to a length → must be `try_from` with an error.
 - [ ] `unwrap`, `expect`, `[i]` indexing or slicing on input data in decode paths.
-- [ ] Every new PDU: spec section cited and correct, whole body consumed. Trailing bytes are TLVs only for PDUs that accept optional parameters (see `.claude/smpp-pdu-reference.md`); for all others, trailing bytes must be a decode error.
+- [ ] Every new PDU: spec section cited and correct, whole body consumed. Trailing bytes are TLVs only for PDUs that accept optional parameters (see `.claude/smpp-pdu-reference.md`); for all others, well-formed TLVs are ignored and other trailing bytes are a decode error (header-only PDUs ignore everything).
 - [ ] Every error names the field.
 - [ ] Encoding validates max lengths, NUL in C-Octet Strings, and returns `EncodeError`.
 - [ ] Error responses without a body decode cleanly.

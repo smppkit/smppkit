@@ -130,7 +130,6 @@ fn decodes_submit_sm_resp_body() {
     let body = &SUBMIT_SM_RESP[16..];
     let pdu = SubmitSmResp::decode_body(body).unwrap();
     assert_eq!(pdu.message_id, "1234567890");
-    assert_eq!(pdu.tlvs, vec![]);
 }
 
 #[test]
@@ -153,7 +152,6 @@ fn submit_sm_resp_missing_nul() {
 fn submit_sm_resp_empty_body() {
     let pdu = SubmitSmResp::decode_body(&[]).unwrap();
     assert_eq!(pdu.message_id, "");
-    assert_eq!(pdu.tlvs, vec![]);
 }
 
 #[test]
@@ -246,25 +244,32 @@ const SUBMIT_SM_RESP_WITH_TLV: [u8; 28] = [
     0x4F, 0x4B, // value  = "OK"
 ];
 
+/// Not allowed in 3.4, but 5.0 SMSCs send some: ignored (§3.3), and never sent
+/// back on encode.
 #[test]
-fn decodes_submit_sm_resp_with_tlv() {
+fn submit_sm_resp_ignores_tlvs() {
     let pdu = SubmitSmResp::decode_body(&SUBMIT_SM_RESP_WITH_TLV[16..]).unwrap();
     assert_eq!(pdu.message_id, "msgid");
-    assert_eq!(
-        pdu.tlvs,
-        vec![Tlv {
-            tag: 0x001D,
-            value: vec![0x4F, 0x4B]
-        }]
-    );
-}
-
-#[test]
-fn submit_sm_resp_tlv_round_trip() {
-    let pdu = SubmitSmResp::decode_body(&SUBMIT_SM_RESP_WITH_TLV[16..]).unwrap();
     let mut out = Vec::new();
     pdu.encode(1, CommandStatus::ESME_ROK, &mut out).unwrap();
-    assert_eq!(out.as_slice(), SUBMIT_SM_RESP_WITH_TLV.as_slice());
+    assert_eq!(&out[16..], b"msgid\0");
+}
+
+/// `submit_sm` does have optional parameters: they are kept.
+#[test]
+fn submit_sm_tlv_round_trip() {
+    let pdu = SubmitSm {
+        destination_addr: "33600000000".into(),
+        tlvs: vec![Tlv {
+            tag: 0x0204, // user_message_reference (§5.3.2.17)
+            value: vec![0x00, 0x2A],
+        }],
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    pdu.encode(1, &mut out).unwrap();
+    assert_eq!(out[out.len() - 6..], [0x02, 0x04, 0x00, 0x02, 0x00, 0x2A]);
+    assert_eq!(SubmitSm::decode_body(&out[16..]).unwrap(), pdu);
 }
 
 #[test]
@@ -272,9 +277,10 @@ fn submit_sm_resp_truncated_tlv_errors() {
     let body = &SUBMIT_SM_RESP_WITH_TLV[16..];
     // Truncate inside the TLV section (after "msgid\0" = 6 bytes in body)
     for len in 7..body.len() {
+        let tag = (len >= 8).then_some(0x001D);
         assert_eq!(
             SubmitSmResp::decode_body(&body[..len]),
-            Err(DecodeError::Tlv),
+            Err(DecodeError::Tlv { tag }),
             "expected Tlv error at body length {len}"
         );
     }

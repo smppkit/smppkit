@@ -134,7 +134,6 @@ mod tests {
                 addr_ton: 0,
                 addr_npi: 0,
                 address_range: String::new(),
-                tlvs: vec![],
             }),
             sequence_number: 1,
             status: CommandStatus::ESME_ROK,

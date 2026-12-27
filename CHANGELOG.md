@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Codec: `BindBody` and `SubmitSmResp` no longer expose `tlvs`, which SMPP 3.4 does not allow there; TLVs received on these PDUs are ignored. `DecodeError::Tlv` and `EncodeError::TlvValueTooLong` name the failing tag (#39).
 - Testkit: `MockSmsc::start_on` picks the listen address, `MockSmsc::events` reports connections and PDUs; receipts go to the oldest RX or TRX session. The CLI `mock` command now runs on `MockSmsc` instead of its own copy (#40).
 - Client: `Client::connect` / `Client::new` → `bind_transceiver/transmitter/receiver` → `Session`; `Session::submit` with request window (10) and per-request timeout (30 s); `Session::delivers` → `DeliverReceiver`; `Session::unbind`; automatic `enquire_link` keepalive; generic over `AsyncRead + AsyncWrite` (#14).
 

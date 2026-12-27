@@ -20,14 +20,20 @@ impl Tlv {
     /// Returns `(tlv, remaining)` where `remaining` is the slice after the
     /// consumed TLV. Returns [`DecodeError::Tlv`] if the buffer is truncated.
     pub fn decode_one(buf: &[u8]) -> Result<(Self, &[u8]), DecodeError> {
-        if buf.len() < 4 {
-            return Err(DecodeError::Tlv);
-        }
-        let tag = u16::from_be_bytes([buf[0], buf[1]]);
-        let vlen = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
-        let end = 4 + vlen;
-        let value = buf.get(4..end).ok_or(DecodeError::Tlv)?.to_vec();
-        Ok((Self { tag, value }, &buf[end..]))
+        let (tag, rest) = buf
+            .split_first_chunk::<2>()
+            .ok_or(DecodeError::Tlv { tag: None })?;
+        let tag = u16::from_be_bytes(*tag);
+        let truncated = DecodeError::Tlv { tag: Some(tag) };
+        let Some((len, rest)) = rest.split_first_chunk::<2>() else {
+            return Err(truncated);
+        };
+        let len = usize::from(u16::from_be_bytes(*len));
+        let Some((value, rest)) = rest.split_at_checked(len) else {
+            return Err(truncated);
+        };
+        let value = value.to_vec();
+        Ok((Self { tag, value }, rest))
     }
 
     /// Decodes all TLV records from `buf`, consuming every byte.
@@ -48,6 +54,7 @@ impl Tlv {
     /// Returns [`EncodeError::TlvValueTooLong`] if `value` exceeds 65535 bytes.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         let len = u16::try_from(self.value.len()).map_err(|_| EncodeError::TlvValueTooLong {
+            tag: self.tag,
             actual: self.value.len(),
         })?;
         out.extend_from_slice(&self.tag.to_be_bytes());
@@ -142,20 +149,31 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(
             tlv.encode(&mut out),
-            Err(EncodeError::TlvValueTooLong { actual: 65536 })
+            Err(EncodeError::TlvValueTooLong {
+                tag: 0x0001,
+                actual: 65536
+            })
         );
     }
 
     #[test]
     fn truncate_every_offset_no_panic() {
-        // Every prefix shorter than the full wire must yield DecodeError::Tlv.
+        // Every prefix shorter than the full wire must yield DecodeError::Tlv,
+        // naming the tag as soon as its two bytes are there.
         for len in 0..WIRE.len() {
+            let tag = (len >= 2).then_some(0x020B);
             assert_eq!(
                 Tlv::decode_one(&WIRE[..len]),
-                Err(DecodeError::Tlv),
+                Err(DecodeError::Tlv { tag }),
                 "expected Err at length {len}"
             );
         }
+    }
+
+    #[test]
+    fn error_message_names_the_tag() {
+        let err = Tlv::decode_all(&WIRE[..5]).unwrap_err();
+        assert_eq!(err.to_string(), "TLV 0x020B is truncated");
     }
 
     #[test]

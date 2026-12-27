@@ -3,7 +3,7 @@
 //! `deliver_sm` shares the wire body with `submit_sm`; `deliver_sm_resp` has
 //! only a `message_id` field (always empty per spec) and no TLV parameters.
 
-use smppkit::codec::{CommandStatus, DeliverSmResp, EncodeError, Pdu, SubmitSm};
+use smppkit::codec::{CommandStatus, DecodeError, DeliverSmResp, EncodeError, Pdu, SubmitSm};
 
 // ── wire fixtures ─────────────────────────────────────────────────────────────
 
@@ -190,4 +190,21 @@ fn truncate_deliver_sm_resp_no_panic() {
     for len in 0..DELIVER_SM_RESP.len() {
         let _ = Pdu::decode(&DELIVER_SM_RESP[..len]);
     }
+}
+
+/// `deliver_sm_resp` has no optional parameters: well-formed TLVs are ignored
+/// (§3.3), other trailing bytes are an error.
+#[test]
+fn deliver_sm_resp_trailing_bytes() {
+    let tlv = [
+        0x00, // message_id = ""
+        0x04, 0x25, // tag    = delivery_failure_reason
+        0x00, 0x01, // length = 1
+        0x00, // value
+    ];
+    assert!(DeliverSmResp::decode_body(&tlv).is_ok());
+    assert_eq!(
+        DeliverSmResp::decode_body(&tlv[..5]),
+        Err(DecodeError::Tlv { tag: Some(0x0425) })
+    );
 }

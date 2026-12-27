@@ -26,8 +26,11 @@ pub enum DecodeError {
         /// Name of the field that caused the truncation.
         field: &'static str,
     },
-    /// A TLV optional parameter record was truncated or malformed.
-    Tlv,
+    /// A TLV optional parameter record was truncated.
+    Tlv {
+        /// Tag of the failing record, or `None` if the tag itself is truncated.
+        tag: Option<u16>,
+    },
 }
 
 impl fmt::Display for DecodeError {
@@ -44,7 +47,8 @@ impl fmt::Display for DecodeError {
             Self::Truncated { field } => {
                 write!(f, "PDU body truncated at field `{field}`")
             }
-            Self::Tlv => write!(f, "TLV optional parameter record is truncated or malformed"),
+            Self::Tlv { tag: Some(tag) } => write!(f, "TLV 0x{tag:04X} is truncated"),
+            Self::Tlv { tag: None } => write!(f, "TLV tag is truncated"),
         }
     }
 }
@@ -72,6 +76,8 @@ pub enum EncodeError {
     },
     /// A TLV optional parameter value exceeded the 65535-byte wire maximum (§5.3).
     TlvValueTooLong {
+        /// Tag of the failing TLV.
+        tag: u16,
         /// Actual value length in bytes.
         actual: usize,
     },
@@ -97,8 +103,11 @@ impl fmt::Display for EncodeError {
             Self::NulInField { field } => {
                 write!(f, "field `{field}` contains a NUL byte")
             }
-            Self::TlvValueTooLong { actual } => {
-                write!(f, "TLV value is too long: max 65535 bytes, got {actual}")
+            Self::TlvValueTooLong { tag, actual } => {
+                write!(
+                    f,
+                    "TLV 0x{tag:04X} is too long: max 65535 bytes, got {actual}"
+                )
             }
             Self::MessageTooLong { actual } => {
                 write!(f, "short_message is too long: max 254 bytes, got {actual}")

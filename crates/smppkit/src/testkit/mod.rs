@@ -469,10 +469,7 @@ fn dispatch(
                 destination_addr: sm.destination_addr,
                 short_message: sm.short_message,
             });
-            Pdu::SubmitSmResp(SubmitSmResp {
-                message_id,
-                tlvs: vec![],
-            })
+            Pdu::SubmitSmResp(SubmitSmResp { message_id })
         }
 
         // ── enquire_link ──────────────────────────────────────────────────

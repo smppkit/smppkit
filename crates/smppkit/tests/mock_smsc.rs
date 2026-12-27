@@ -20,7 +20,6 @@ fn bind_body() -> BindBody {
         addr_ton: 0,
         addr_npi: 0,
         address_range: String::new(),
-        tlvs: vec![],
     }
 }
 

@@ -309,7 +309,6 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
         addr_ton: 0,
         addr_npi: 0,
         address_range: String::new(),
-        tlvs: vec![],
     };
     let bind_pdu = match cmd {
         CommandId::BindTransceiver => Pdu::BindTransceiver(body),
