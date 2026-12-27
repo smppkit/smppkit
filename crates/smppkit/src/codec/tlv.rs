@@ -20,6 +20,14 @@ impl Tlv {
     pub const SC_INTERFACE_VERSION: u16 = 0x0210;
     /// Tag of `receipted_message_id`: message a receipt is about (§5.3.2.12).
     pub const RECEIPTED_MESSAGE_ID: u16 = 0x001E;
+    /// Tag of `sar_msg_ref_num`: reference shared by the parts of a long message
+    /// (§5.3.2.22).
+    pub const SAR_MSG_REF_NUM: u16 = 0x020C;
+    /// Tag of `sar_total_segments`: number of parts of a long message
+    /// (§5.3.2.23).
+    pub const SAR_TOTAL_SEGMENTS: u16 = 0x020E;
+    /// Tag of `sar_segment_seqnum`: number of this part, from 1 (§5.3.2.24).
+    pub const SAR_SEGMENT_SEQNUM: u16 = 0x020F;
     /// Tag of `message_payload`: message text too long for `short_message`
     /// (§5.3.2.32).
     pub const MESSAGE_PAYLOAD: u16 = 0x0424;

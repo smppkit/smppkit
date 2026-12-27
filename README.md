@@ -11,7 +11,7 @@ it without a real SMSC.
 ## Why smppkit
 
 - **Simple**: bind, submit and receive with `async`/`await`. Window, timeouts and `enquire_link` are handled for you.
-- **Text done right**: GSM 7-bit or UCS-2 picked automatically, long messages split, receipts parsed.
+- **Text done right**: GSM 7-bit or UCS-2 picked automatically, long messages split and joined again, receipts parsed.
 - **Testable**: a mock SMSC runs inside `cargo test`.
 - **Tolerant**: works with SMPP 3.3 SMSCs, and with the many variants of receipts.
 - **Small**: tokio is the only dependency unless you need TLS, and the codec alone needs none. No `unsafe`.
@@ -125,8 +125,8 @@ Type `receipt 1` in the first one to send the delivery receipt.
 | `testkit` | no | Mock SMSC for tests, on tokio |
 | `tls` | no | TLS for the client and the mock SMSC, on rustls |
 
-The PDU codec, text encoding and receipt parsing are always there. For those
-alone, without tokio: `default-features = false`.
+The PDU codec, text encoding, reassembly and receipt parsing are always there. For
+those alone, without tokio: `default-features = false`.
 
 ## Status
 
@@ -134,8 +134,8 @@ Young project: the API can still change between 0.x versions, and smppkit has on
 been tested against its own mock so far. Reports from real SMSCs are very welcome
 in the [issues](https://github.com/smppkit/smppkit/issues).
 
-Not supported yet: automatic reconnection, reassembly of long incoming messages,
-`data_sm`, `query_sm`, `cancel_sm`, `replace_sm`, `submit_multi`, and SMPP 5.0.
+Not supported yet: automatic reconnection, `data_sm`, `query_sm`,
+`cancel_sm`, `replace_sm`, `submit_multi`, and SMPP 5.0.
 
 Minimum Rust version: 1.85.
 

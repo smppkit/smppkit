@@ -124,26 +124,12 @@ impl SubmitSm {
     /// For an SMSC that marks its receipts in no way at all, call
     /// [`DeliveryReceipt::parse_text`] on the message.
     pub fn delivery_receipt(&self) -> Option<DeliveryReceipt> {
-        let tlv_id = self
-            .tlv_value(Tlv::RECEIPTED_MESSAGE_ID)
-            .map(|v| v.split(|&b| b == 0).next().unwrap_or_default())
-            .map(|v| String::from_utf8_lossy(v).trim().to_owned())
-            .filter(|id| !id.is_empty());
-        let marked = matches!(
-            self.esm_class & MESSAGE_TYPE_MASK,
-            DELIVERY_RECEIPT | INTERMEDIATE_NOTIFICATION
-        );
-        if !marked && tlv_id.is_none() {
+        if !self.is_receipt() {
             return None;
         }
 
-        // A long text is in message_payload, with an empty short_message.
-        let text = match self.tlv_value(Tlv::MESSAGE_PAYLOAD) {
-            Some(payload) if self.short_message.is_empty() => payload,
-            _ => &self.short_message,
-        };
-        let mut receipt = parse_fields(text);
-        if let Some(id) = tlv_id {
+        let mut receipt = parse_fields(self.content());
+        if let Some(id) = self.receipted_message_id() {
             receipt.message_id = id;
         }
         if let Some(&code) = self.tlv_value(Tlv::MESSAGE_STATE).and_then(<[u8]>::first) {
@@ -152,7 +138,32 @@ impl SubmitSm {
         (!receipt.message_id.is_empty()).then_some(receipt)
     }
 
-    fn tlv_value(&self, tag: u16) -> Option<&[u8]> {
+    /// Whether this is marked as a receipt, even one that cannot be read.
+    pub(crate) fn is_receipt(&self) -> bool {
+        matches!(
+            self.esm_class & MESSAGE_TYPE_MASK,
+            DELIVERY_RECEIPT | INTERMEDIATE_NOTIFICATION
+        ) || self.receipted_message_id().is_some()
+    }
+
+    /// Value of the `receipted_message_id` TLV, unless it is empty.
+    fn receipted_message_id(&self) -> Option<String> {
+        self.tlv_value(Tlv::RECEIPTED_MESSAGE_ID)
+            .map(|v| v.split(|&b| b == 0).next().unwrap_or_default())
+            .map(|v| String::from_utf8_lossy(v).trim().to_owned())
+            .filter(|id| !id.is_empty())
+    }
+
+    /// `short_message`, or `message_payload` when it is empty: a long content
+    /// goes there (§5.3.2.32).
+    pub(crate) fn content(&self) -> &[u8] {
+        match self.tlv_value(Tlv::MESSAGE_PAYLOAD) {
+            Some(payload) if self.short_message.is_empty() => payload,
+            _ => &self.short_message,
+        }
+    }
+
+    pub(crate) fn tlv_value(&self, tag: u16) -> Option<&[u8]> {
         self.tlvs
             .iter()
             .find(|t| t.tag == tag)

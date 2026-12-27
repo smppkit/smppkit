@@ -521,7 +521,8 @@ impl DeliverReceiver {
     /// `tokio::select!`.
     ///
     /// Use [`SubmitSm::delivery_receipt`] to tell a receipt from an incoming
-    /// message.
+    /// message. A long message arrives in several parts: join them with a
+    /// [`Reassembler`](crate::reassembly::Reassembler).
     pub async fn recv(&self) -> Option<SubmitSm> {
         self.rx.lock().await.recv().await
     }
