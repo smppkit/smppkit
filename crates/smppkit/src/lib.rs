@@ -7,7 +7,14 @@
 //! | Connect, send and receive | [`client`] |
 //! | Send accents, emoji or long texts | [`text`], [`SubmitSm::split_text`](codec::SubmitSm::split_text) |
 //! | Know if a message was delivered | [`receipt`], [`SubmitSm::delivery_receipt`](codec::SubmitSm::delivery_receipt) |
-//! | Connect over TLS | `client::TlsConfig`, `Client::connect_tls` |
+#![cfg_attr(
+    feature = "tls",
+    doc = "| Connect over TLS | [`Client::connect_tls`](client::Client::connect_tls), [`TlsConfig`](client::TlsConfig) |"
+)]
+#![cfg_attr(
+    not(feature = "tls"),
+    doc = "| Connect over TLS | `Client::connect_tls`, with the `tls` feature |"
+)]
 //! | Test your application without an SMSC | `testkit` |
 //! | Encode or decode PDUs yourself | [`codec`] |
 //!
