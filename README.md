@@ -22,7 +22,11 @@ Tracked in the [v0.1 milestone](https://github.com/smppkit/smppkit/milestone/1).
 - [ ] GSM 03.38 and UCS-2 encoding, long message splitting (UDH)
 - [ ] `smppkit` CLI: `smppkit mock`, `smppkit send`
 
-Out of scope for v0.1: SMPP 5.0 and 3.3, a production SMSC, automatic reconnection.
+SMPP 3.3 SMSCs work through a compatibility mode, detected at bind time: TLVs
+are refused with a clear error, and `bind_transceiver` is replaced by a
+transmitter and a receiver session.
+
+Out of scope for v0.1: SMPP 5.0, a production SMSC, automatic reconnection.
 
 ## Development
 

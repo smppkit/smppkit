@@ -15,6 +15,10 @@ pub struct Tlv {
 }
 
 impl Tlv {
+    /// Tag of `sc_interface_version`: SMPP version supported by the SMSC
+    /// (§5.3.2.25).
+    pub const SC_INTERFACE_VERSION: u16 = 0x0210;
+
     /// Decodes one TLV record from the start of `buf`.
     ///
     /// Returns `(tlv, remaining)` where `remaining` is the slice after the

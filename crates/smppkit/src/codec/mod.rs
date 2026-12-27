@@ -12,6 +12,7 @@ mod ids;
 mod pdu;
 mod submit_sm;
 mod tlv;
+mod version;
 
 pub use bind::{BindBody, BindResp};
 pub use error::{DecodeError, EncodeError};
@@ -21,3 +22,4 @@ pub use ids::{CommandId, CommandStatus};
 pub use pdu::Pdu;
 pub use submit_sm::{DeliverSmResp, SubmitSm, SubmitSmResp};
 pub use tlv::Tlv;
+pub use version::SmppVersion;
