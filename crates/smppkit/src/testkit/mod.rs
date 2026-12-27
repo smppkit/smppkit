@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::codec::{
     BindResp, CommandStatus, DecodeError, EncodeError, HEADER_LEN, HeaderOnlyBody, MAX_PDU_LEN,
-    Pdu, SubmitSm, SubmitSmResp,
+    Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
 
 // ── public types ──────────────────────────────────────────────────────────────
@@ -149,11 +149,14 @@ struct Outgoing {
 
 struct Session {
     bind: BindKind,
+    /// Lower of the versions of the ESME and of the mock (§3.4).
+    version: SmppVersion,
     /// PDUs to write to the ESME.
     tx: mpsc::Sender<Outgoing>,
 }
 
 struct MockState {
+    version: SmppVersion,
     submitted: Vec<SubmittedMessage>,
     next_message_id: u32,
     next_sequence: u32,
@@ -201,9 +204,26 @@ impl MockSmsc {
     ///
     /// Returns an error if the address cannot be bound.
     pub async fn start_on<A: ToSocketAddrs>(addr: A) -> std::io::Result<Self> {
+        Self::start_with(addr, SmppVersion::V3_4).await
+    }
+
+    /// Starts a mock SMSC that only speaks SMPP 3.3, on a random localhost port.
+    ///
+    /// It rejects `bind_transceiver` as an unknown command, never sends a TLV,
+    /// ignores the ones it receives, and keeps `message_id` to 8 characters. A
+    /// regular mock treats each ESME that binds with an `interface_version`
+    /// below `0x34` in the same way (§3.4).
+    pub async fn start_v33() -> Self {
+        Self::start_with("127.0.0.1:0", SmppVersion::V3_3)
+            .await
+            .expect("mock SMSC: bind failed")
+    }
+
+    async fn start_with<A: ToSocketAddrs>(addr: A, version: SmppVersion) -> std::io::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let state = Arc::new(Mutex::new(MockState {
+            version,
             submitted: Vec::new(),
             next_message_id: 1,
             next_sequence: 1,
@@ -430,20 +450,27 @@ fn dispatch(
 ) -> Option<(Pdu, CommandStatus)> {
     let response = match pdu {
         // ── bind ──────────────────────────────────────────────────────────
-        Pdu::BindTransmitter(_) | Pdu::BindReceiver(_) | Pdu::BindTransceiver(_) => {
+        Pdu::BindTransmitter(ref b) | Pdu::BindReceiver(ref b) | Pdu::BindTransceiver(ref b) => {
             if bind_kind.is_some() {
                 return Some(nack(CommandStatus::ESME_RALYBND));
             }
+            let mut s = state.lock().unwrap();
+            let version = s.version.min(b.version());
+            let resp = bind_resp(version);
             let (kind, resp) = match pdu {
-                Pdu::BindTransmitter(_) => (BindKind::Tx, Pdu::BindTransmitterResp(bind_resp())),
-                Pdu::BindReceiver(_) => (BindKind::Rx, Pdu::BindReceiverResp(bind_resp())),
-                _ => (BindKind::Trx, Pdu::BindTransceiverResp(bind_resp())),
+                Pdu::BindTransmitter(_) => (BindKind::Tx, Pdu::BindTransmitterResp(resp)),
+                Pdu::BindReceiver(_) => (BindKind::Rx, Pdu::BindReceiverResp(resp)),
+                _ if version.supports_transceiver() => {
+                    (BindKind::Trx, Pdu::BindTransceiverResp(resp))
+                }
+                _ => return Some(nack(CommandStatus::ESME_RINVCMDID)),
             };
             *bind_kind = Some(kind);
-            state.lock().unwrap().sessions.insert(
+            s.sessions.insert(
                 conn_id,
                 Session {
                     bind: kind,
+                    version,
                     tx: tx.clone(),
                 },
             );
@@ -461,7 +488,8 @@ fn dispatch(
                 return Some(nack(CommandStatus::ESME_RINVBNDSTS));
             }
             let mut s = state.lock().unwrap();
-            let message_id = s.next_message_id.to_string();
+            let version = s.sessions.get(&conn_id).map_or(s.version, |c| c.version);
+            let message_id = message_id(s.next_message_id, version);
             s.next_message_id += 1;
             s.submitted.push(SubmittedMessage {
                 message_id: message_id.clone(),
@@ -492,13 +520,40 @@ fn dispatch(
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-fn bind_resp() -> BindResp {
+fn bind_resp(version: SmppVersion) -> BindResp {
+    let mut tlvs = vec![];
+    if version.supports_tlvs() {
+        tlvs.push(Tlv {
+            tag: Tlv::SC_INTERFACE_VERSION,
+            value: vec![version.interface_version()],
+        });
+    }
     BindResp {
         system_id: "MockSMSC".to_owned(),
-        tlvs: vec![],
+        tlvs,
+    }
+}
+
+/// At most 8 characters on a 3.3 session (§3.4).
+fn message_id(n: u32, version: SmppVersion) -> String {
+    match version {
+        SmppVersion::V3_3 => (n % 100_000_000).to_string(),
+        _ => n.to_string(),
     }
 }
 
 fn nack(status: CommandStatus) -> (Pdu, CommandStatus) {
     (Pdu::GenericNack(HeaderOnlyBody), status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_id_length_limit() {
+        assert_eq!(message_id(99_999_999, SmppVersion::V3_3), "99999999");
+        assert_eq!(message_id(100_000_001, SmppVersion::V3_3), "1");
+        assert_eq!(message_id(100_000_001, SmppVersion::V3_4), "100000001");
+    }
 }

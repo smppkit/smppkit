@@ -27,3 +27,7 @@ required-features = ["testkit"]
 [[test]]
 name = "client"
 required-features = ["client", "testkit"]
+
+[[test]]
+name = "smpp33"
+required-features = ["client", "testkit"]

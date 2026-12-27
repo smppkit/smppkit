@@ -43,7 +43,7 @@ use tokio::time;
 
 use crate::codec::{
     BindBody, CommandId, CommandStatus, DecodeError, DeliverSmResp, EncodeError, HEADER_LEN,
-    HeaderOnlyBody, MAX_PDU_LEN, Pdu, SubmitSm, SubmitSmResp,
+    HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, SubmitSmResp,
 };
 
 // ── constants ─────────────────────────────────────────────────────────────────
@@ -74,6 +74,15 @@ pub enum ClientError {
     Timeout,
     /// The connection was closed before a response arrived.
     Closed,
+    /// The message has a TLV, but the session does not support them. Nothing
+    /// was sent. See [`Session::version`].
+    TlvNotSupported {
+        /// Tag of the first TLV in the message.
+        tag: u16,
+    },
+    /// `bind_transceiver` does not exist in SMPP 3.3. Use one transmitter and
+    /// one receiver session.
+    TransceiverNotSupported,
 }
 
 impl fmt::Display for ClientError {
@@ -86,6 +95,13 @@ impl fmt::Display for ClientError {
             Self::Rejected(s) => write!(f, "submit rejected: command_status=0x{:08x}", s.0),
             Self::Timeout => write!(f, "request timed out"),
             Self::Closed => write!(f, "connection closed"),
+            Self::TlvNotSupported { tag } => write!(
+                f,
+                "TLV 0x{tag:04X} cannot be sent: the SMSC did not announce SMPP 3.4"
+            ),
+            Self::TransceiverNotSupported => {
+                write!(f, "bind_transceiver does not exist in SMPP 3.3")
+            }
         }
     }
 }
@@ -129,30 +145,49 @@ struct Inner {
 /// pipes) work without extra wiring.
 pub struct Client<T> {
     stream: T,
+    version: SmppVersion,
 }
 
 impl Client<TcpStream> {
     /// Open a TCP connection to `addr`. Does not send any SMPP PDUs yet.
     pub async fn connect<A: tokio::net::ToSocketAddrs>(addr: A) -> Result<Self, ClientError> {
-        let stream = TcpStream::connect(addr).await?;
-        Ok(Self { stream })
+        Ok(Self::new(TcpStream::connect(addr).await?))
     }
 }
 
 impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
     /// Wrap an existing stream. Useful for testing with in-memory transports.
     pub fn new(stream: T) -> Self {
-        Self { stream }
+        Self {
+            stream,
+            version: SmppVersion::default(),
+        }
+    }
+
+    /// Choose the SMPP version to announce in the bind request. Default:
+    /// [`SmppVersion::V3_4`].
+    ///
+    /// Only needed for an SMSC that refuses 3.4 binds: a 3.3 SMSC that accepts
+    /// them is detected from its response, see [`Session::version`].
+    pub fn version(mut self, version: SmppVersion) -> Self {
+        self.version = version;
+        self
     }
 
     /// Bind as a transceiver (TX+RX, §4.1.5). Most applications should use
     /// this.
+    ///
+    /// Returns [`ClientError::TransceiverNotSupported`] with
+    /// [`SmppVersion::V3_3`].
     pub async fn bind_transceiver(
         self,
         system_id: &str,
         password: &str,
     ) -> Result<Session, ClientError> {
-        bind(self.stream, CommandId::BindTransceiver, system_id, password).await
+        if !self.version.supports_transceiver() {
+            return Err(ClientError::TransceiverNotSupported);
+        }
+        bind(self, CommandId::BindTransceiver, system_id, password).await
     }
 
     /// Bind as a transmitter (TX only, §4.1.1).
@@ -161,7 +196,7 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
         system_id: &str,
         password: &str,
     ) -> Result<Session, ClientError> {
-        bind(self.stream, CommandId::BindTransmitter, system_id, password).await
+        bind(self, CommandId::BindTransmitter, system_id, password).await
     }
 
     /// Bind as a receiver (RX only, §4.1.2).
@@ -170,7 +205,7 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
         system_id: &str,
         password: &str,
     ) -> Result<Session, ClientError> {
-        bind(self.stream, CommandId::BindReceiver, system_id, password).await
+        bind(self, CommandId::BindReceiver, system_id, password).await
     }
 }
 
@@ -185,6 +220,7 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
 /// - an **enquire_link task** that sends a keepalive every 30 seconds.
 pub struct Session {
     inner: Arc<Inner>,
+    version: SmppVersion,
     /// `Some` until [`Session::delivers`] is called.
     deliver_rx: Option<mpsc::Receiver<SubmitSm>>,
     _io_task: JoinHandle<()>,
@@ -192,12 +228,29 @@ pub struct Session {
 }
 
 impl Session {
+    /// SMPP version of this session: the lower of the one announced in the bind
+    /// request and the one announced by the SMSC.
+    ///
+    /// An SMSC that does not send `sc_interface_version` is assumed not to
+    /// support TLVs, so the session is [`SmppVersion::V3_3`] (§3.4). On such a
+    /// session, [`Session::submit`] refuses messages with TLVs. TLVs received
+    /// anyway do not cause an error: they stay readable in the message.
+    pub fn version(&self) -> SmppVersion {
+        self.version
+    }
+
     /// Submit a message and wait for `submit_sm_resp`.
     ///
     /// At most 10 requests run concurrently; this call
     /// blocks until a slot is available. Returns an error if the SMSC rejects
     /// the message or the per-request timeout fires.
     pub async fn submit(&self, sm: SubmitSm) -> Result<SubmitSmResp, ClientError> {
+        if let Some(tlv) = sm.tlvs.first() {
+            if !self.version.supports_tlvs() {
+                return Err(ClientError::TlvNotSupported { tag: tlv.tag });
+            }
+        }
+
         let permit = Arc::clone(&self.inner.window)
             .acquire_owned()
             .await
@@ -293,19 +346,19 @@ impl DeliverReceiver {
 // ── bind helper ───────────────────────────────────────────────────────────────
 
 async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
-    stream: T,
+    client: Client<T>,
     cmd: CommandId,
     system_id: &str,
     password: &str,
 ) -> Result<Session, ClientError> {
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (mut reader, mut writer) = tokio::io::split(client.stream);
 
     // ── send bind request (sequence_number = 1) ───────────────────────────────
     let body = BindBody {
         system_id: system_id.to_owned(),
         password: password.to_owned(),
         system_type: String::new(),
-        interface_version: 0x34,
+        interface_version: client.version.interface_version(),
         addr_ton: 0,
         addr_npi: 0,
         address_range: String::new(),
@@ -323,10 +376,16 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
     writer.write_all(&buf).await?;
 
     // ── read bind response ────────────────────────────────────────────────────
-    let (_pdu, _seq, status) = read_pdu(&mut reader).await?;
+    let (pdu, _seq, status) = read_pdu(&mut reader).await?;
     if !status.is_ok() {
         return Err(ClientError::BindFailed(status));
     }
+    let smsc_version = match &pdu {
+        Pdu::BindTransmitterResp(r) | Pdu::BindReceiverResp(r) | Pdu::BindTransceiverResp(r) => {
+            r.version()
+        }
+        _ => SmppVersion::V3_3,
+    };
 
     // ── start background tasks ────────────────────────────────────────────────
     let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -346,6 +405,7 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
 
     Ok(Session {
         inner,
+        version: client.version.min(smsc_version),
         deliver_rx: Some(deliver_rx),
         _io_task: io_task,
         _link_task: link_task,
