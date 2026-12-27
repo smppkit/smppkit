@@ -36,7 +36,6 @@ pub async fn run(
             addr_ton: 0,
             addr_npi: 0,
             address_range: String::new(),
-            tlvs: vec![],
         }),
         next_seq(&mut seq),
         CommandStatus::ESME_ROK,

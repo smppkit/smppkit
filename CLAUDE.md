@@ -14,7 +14,7 @@ smppkit is a simple, testable SMPP 3.4 client for Rust, with a built-in mock SMS
 
 - SMPP 3.4 only. Cite the spec section in doc comments when implementing a PDU or field, and check the number against the spec (`submit_sm` is §4.4, not §4.2).
 - Decoding never panics on untrusted bytes: no `unwrap`, indexing or slicing that can fail on input data. Return `DecodeError`.
-- A PDU body is fully consumed. For PDUs that accept optional parameters (see `.claude/smpp-pdu-reference.md`), bytes after the mandatory fields are TLV parameters (§3.2.4, §5.3) — parse them, never ignore them. For PDUs without optional parameters, trailing bytes are a decode error.
+- A PDU body is fully consumed. For PDUs that accept optional parameters (see `.claude/smpp-pdu-reference.md`), bytes after the mandatory fields are TLV parameters (§3.2.4, §5.3) — parse them, never ignore them. For PDUs without optional parameters, trailing bytes must still be well-formed TLVs, which are ignored (§3.3: a receiver ignores optional parameters it does not expect); anything else is a decode error. Header-only PDUs are the one exception: whatever follows the header is ignored.
 - Running out of bytes inside a body is a malformed PDU, not `Incomplete`. `Incomplete` is for framing only.
 - Errors name the field that failed.
 - Encoding validates input and returns `EncodeError`: spec max lengths, no NUL inside C-Octet Strings, `short_message` at most 254 bytes. Never use `as` to convert a length; use `try_from`.

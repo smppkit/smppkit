@@ -5,7 +5,7 @@
 //! command_id is emitted for each.
 
 use smppkit::codec::{
-    BindBody, BindResp, CommandId, CommandStatus, DecodeError, EncodeError, Header,
+    BindBody, BindResp, CommandId, CommandStatus, DecodeError, EncodeError, Header, Tlv,
 };
 
 // bind_transmitter: system_id="ESME1", password="secret", system_type="",
@@ -108,7 +108,6 @@ fn decodes_bind_body() {
     assert_eq!(b.addr_ton, 0);
     assert_eq!(b.addr_npi, 0);
     assert_eq!(b.address_range, "");
-    assert_eq!(b.tlvs, vec![]);
 }
 
 #[test]
@@ -197,7 +196,6 @@ fn encode_rejects_system_id_too_long() {
         addr_ton: 0,
         addr_npi: 0,
         address_range: String::new(),
-        tlvs: vec![],
     };
     let mut out = Vec::new();
     assert!(matches!(
@@ -219,7 +217,6 @@ fn encode_accepts_system_id_max_len() {
         addr_ton: 0,
         addr_npi: 0,
         address_range: String::new(),
-        tlvs: vec![],
     };
     let mut out = Vec::new();
     assert!(b.encode_transmitter(1, &mut out).is_ok());
@@ -237,4 +234,42 @@ fn truncate_bind_at_every_offset() {
             "expected error for prefix length {len}, got Ok"
         );
     }
+}
+
+/// Bind requests have no optional parameters: well-formed TLVs are ignored
+/// (§3.3), other trailing bytes are an error.
+#[test]
+fn bind_request_trailing_bytes() {
+    let mut body = BIND_TRANSMITTER[16..].to_vec();
+    let expected = BindBody::decode_body(&body).unwrap();
+
+    body.extend_from_slice(&[
+        0x02, 0x10, // tag    = sc_interface_version
+        0x00, 0x01, // length = 1
+        0x34, // value
+    ]);
+    assert_eq!(BindBody::decode_body(&body), Ok(expected));
+
+    body.pop();
+    assert_eq!(
+        BindBody::decode_body(&body),
+        Err(DecodeError::Tlv { tag: Some(0x0210) })
+    );
+}
+
+/// Bind responses do have one: it is kept.
+#[test]
+fn bind_resp_tlv_round_trip() {
+    let resp = BindResp {
+        system_id: "SMSC1".into(),
+        tlvs: vec![Tlv {
+            tag: 0x0210, // sc_interface_version (§5.3.2.25)
+            value: vec![0x34],
+        }],
+    };
+    let mut out = Vec::new();
+    resp.encode_transceiver_resp(1, CommandStatus::ESME_ROK, &mut out)
+        .unwrap();
+    assert_eq!(out[22..], [0x02, 0x10, 0x00, 0x01, 0x34]);
+    assert_eq!(BindResp::decode_body(&out[16..]), Ok(resp));
 }

@@ -27,6 +27,9 @@ use super::{
 // ── request ──────────────────────────────────────────────────────────────────
 
 /// Body shared by all three bind request PDUs (§4.1.1 Table 4-1).
+///
+/// Bind requests have no optional parameters in SMPP 3.4. TLVs sent by a peer
+/// anyway are ignored on decode (§3.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindBody {
     /// ESME identifier (§5.2.1). Max 15 chars.
@@ -43,8 +46,6 @@ pub struct BindBody {
     pub addr_npi: u8,
     /// ESME address range (§5.2.7). Max 40 chars.
     pub address_range: String,
-    /// Optional TLV parameters (§5.3).
-    pub tlvs: Vec<Tlv>,
 }
 
 impl BindBody {
@@ -60,7 +61,7 @@ impl BindBody {
         let addr_ton = r.read_u8("addr_ton")?;
         let addr_npi = r.read_u8("addr_npi")?;
         let address_range = r.read_cstr("address_range")?;
-        let tlvs = r.read_tlvs()?;
+        r.ignore_unexpected_tlvs()?;
         Ok(Self {
             system_id,
             password,
@@ -69,7 +70,6 @@ impl BindBody {
             addr_ton,
             addr_npi,
             address_range,
-            tlvs,
         })
     }
 
@@ -129,9 +129,6 @@ impl BindBody {
         body.push(self.addr_npi);
         body.extend_from_slice(self.address_range.as_bytes());
         body.push(0);
-        for tlv in &self.tlvs {
-            tlv.encode(&mut body)?;
-        }
 
         Header {
             command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
@@ -152,7 +149,7 @@ impl BindBody {
 pub struct BindResp {
     /// SMSC identifier echoed back to the ESME (§5.2.1). Max 15 chars.
     pub system_id: String,
-    /// Optional TLV parameters (§5.3).
+    /// Optional TLV parameters: `sc_interface_version` (§5.3.2.25).
     pub tlvs: Vec<Tlv>,
 }
 

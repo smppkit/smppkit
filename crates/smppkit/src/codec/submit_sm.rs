@@ -187,7 +187,9 @@ impl SubmitSm {
 
 /// `submit_sm_resp` PDU body — SMSC response to a `submit_sm`.
 ///
-/// Reference: SMPP 3.4 spec §4.4.2.
+/// Reference: SMPP 3.4 spec §4.4.2. This PDU has no optional parameters in
+/// 3.4. TLVs sent by a peer anyway (SMPP 5.0 allows them) are ignored on
+/// decode (§3.3).
 ///
 /// # Session constraints (§2.1)
 ///
@@ -195,10 +197,8 @@ impl SubmitSm {
 /// originate this PDU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmitSmResp {
-    /// SMSC-assigned message identifier. Empty on error responses (§5.2.4).
+    /// SMSC-assigned message identifier. Empty on error responses (§5.2.23).
     pub message_id: String,
-    /// Optional TLV parameters (§5.3).
-    pub tlvs: Vec<Tlv>,
 }
 
 impl SubmitSmResp {
@@ -211,13 +211,12 @@ impl SubmitSmResp {
         if body.is_empty() {
             return Ok(Self {
                 message_id: String::new(),
-                tlvs: vec![],
             });
         }
         let mut r = Reader::new(body);
         let message_id = r.read_cstr("message_id")?;
-        let tlvs = r.read_tlvs()?;
-        Ok(Self { message_id, tlvs })
+        r.ignore_unexpected_tlvs()?;
+        Ok(Self { message_id })
     }
 
     /// Serialises the full PDU (header + body) into `out`.
@@ -237,9 +236,6 @@ impl SubmitSmResp {
         let mut body = Vec::new();
         body.extend_from_slice(self.message_id.as_bytes());
         body.push(0);
-        for tlv in &self.tlvs {
-            tlv.encode(&mut body)?;
-        }
 
         Header {
             command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
@@ -278,6 +274,7 @@ impl DeliverSmResp {
         }
         let mut r = Reader::new(body);
         let message_id = r.read_cstr("message_id")?;
+        r.ignore_unexpected_tlvs()?;
         Ok(Self { message_id })
     }
 

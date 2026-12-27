@@ -25,6 +25,9 @@ Encode → toujours 16 octets. Decode → octets en trop silencieusement ignoré
 
 ### Corps sans TLV
 
+Encode → jamais de TLV. Decode → les TLV bien formés sont ignorés (§3.3, un
+SMSC v5.0 peut en envoyer) ; tout autre octet en trop est une erreur.
+
 | PDU | Section |
 |---|---|
 | `bind_transmitter` | §4.1.1 |
@@ -61,10 +64,3 @@ SMPP v5.0 ajoute des TLV à `submit_sm_resp`, `submit_multi_resp`,
 `deliver_sm_resp`, `replace_sm` et les PDU `broadcast_*`. Les PDU
 "header seul" restent sans TLV en v5.0. Cette bibliothèque cible v3.4
 uniquement.
-
-## Écarts connus dans le code (à corriger)
-
-- `bind.rs` — `BindBody` expose `pub tlvs: Vec<Tlv>` alors que les requêtes
-  bind sont "corps sans TLV" en v3.4.
-- `submit_sm.rs` — `SubmitSmResp` expose `pub tlvs: Vec<Tlv>` alors que
-  `submit_sm_resp` est "corps sans TLV" en v3.4.
