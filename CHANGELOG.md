@@ -2,11 +2,6 @@
 
 ## Unreleased
 
-- `.gitignore` covers `.env.*` files and `*.pcap` network captures (#64).
-- TLS (feature `tls`, on rustls): `Client::connect_tls` and `TlsConfig`, with the system CAs or a private one, and client certificates (#43).
-- `MockSmsc::start_tls_on` and `MockEvent::TlsFailed` to test over TLS (#43).
-- `smppkit send --tls`, with `--ca`, `--cert` and `--key`. `smppkit mock` accepts TLS with `--cert` and `--key` (#43).
-- The client flushes the stream after each PDU. Before, a TLS or buffered stream passed to `Client::new` could hold a PDU back (#43).
 - `Client::assume_smsc_version` allows TLVs with an SMSC that supports them but does not announce its version (#68).
 
 ## 0.1.0 - 2026-12-27
@@ -20,6 +15,7 @@ First release.
 - A received message is acknowledged only when the application can read it; otherwise the SMSC is asked to send it again later. Requests fail at once when the connection is closed (#36).
 - Settings: `system_type`, address range, window, `enquire_link` interval, timeouts (#37).
 - SMPP 3.3 compatibility mode, detected at bind time (#38).
+- TLS (feature `tls`, on rustls): `Client::connect_tls` and `TlsConfig`, with the system CAs or a private one, and client certificates (#43).
 
 ### Messages
 
@@ -36,11 +32,17 @@ First release.
 
 - `MockSmsc` accepts several sessions, records messages, sends receipts, and can act as a 3.3 SMSC (#13, #29, #38).
 - `MockSmsc::events` reports everything that happens on the wire (#40).
+- `MockSmsc::start_tls_on` and `MockEvent::TlsFailed` to test over TLS (#43).
 
 ### Command line (`smppkit-cli`, not on crates.io)
 
 - `smppkit mock` runs the mock SMSC, `smppkit send` sends a message and waits for its receipts (#17, #40).
+- `smppkit send --tls`, with `--ca`, `--cert` and `--key`. `smppkit mock` accepts TLS with `--cert` and `--key` (#43).
 
 ### Documentation
 
 - README, API docs and examples, all in English (#42, #62).
+
+### Repository
+
+- `.gitignore` covers `.env.*` files and `*.pcap` network captures (#64).
