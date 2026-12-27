@@ -320,26 +320,10 @@ impl MockSmsc {
             .into_bytes();
             short_message.extend(msg.short_message.iter().take(20));
 
-            let deliver = SubmitSm {
-                service_type: String::new(),
-                source_addr_ton: 1,
-                source_addr_npi: 1,
-                source_addr: msg.destination_addr,
-                dest_addr_ton: 1,
-                dest_addr_npi: 1,
-                destination_addr: msg.source_addr,
-                esm_class: 0x04, // delivery receipt (§5.2.12)
-                protocol_id: 0,
-                priority_flag: 0,
-                schedule_delivery_time: String::new(),
-                validity_period: String::new(),
-                registered_delivery: 0,
-                replace_if_present_flag: 0,
-                data_coding: 0,
-                sm_default_msg_id: 0,
-                short_message,
-                tlvs: vec![],
-            };
+            let mut deliver = SubmitSm::new(msg.destination_addr, msg.source_addr, short_message)
+                .source_ton_npi(1, 1)
+                .dest_ton_npi(1, 1);
+            deliver.esm_class = 0x04; // delivery receipt (§5.2.12)
             (deliver, seq, tx)
         };
         deliver

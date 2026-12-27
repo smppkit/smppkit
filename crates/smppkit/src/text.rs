@@ -10,11 +10,7 @@
 //! ```
 //! use smppkit::codec::SubmitSm;
 //!
-//! let template = SubmitSm {
-//!     source_addr: "12345".into(),
-//!     destination_addr: "33600000000".into(),
-//!     ..Default::default()
-//! };
+//! let template = SubmitSm::new("12345", "33600000000", "");
 //! // Pick a new reference for each long message sent to the same phone.
 //! let parts = template.split_text("Ça marche, même en français", 1)?;
 //! assert_eq!(parts.len(), 1);
