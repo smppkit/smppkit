@@ -92,6 +92,15 @@ assert_eq!(smsc.submitted().len(), 1);
 smsc.deliver_receipt("1").await?;
 ```
 
+The mock can also misbehave, to test how your application copes:
+
+```rust
+smsc.on_submit().nth(2).reply(CommandStatus::ESME_RTHROTTLED);
+smsc.on_submit().nth(3).delay(Duration::from_secs(5)).reply(CommandStatus::ESME_ROK);
+smsc.on_submit().nth(4).disconnect();
+smsc.on_enquire_link().no_reply();
+```
+
 By hand, with the command-line tool, in two terminals:
 
 ```sh

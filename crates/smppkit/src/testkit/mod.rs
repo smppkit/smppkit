@@ -5,6 +5,10 @@
 //! inspect the session. [`MockSmsc::events`] reports everything that happens on
 //! the wire, for logging or finer assertions.
 //!
+//! To test how the application reacts to failures, script the answers with
+//! [`MockSmsc::on_submit`], [`MockSmsc::on_bind`], [`MockSmsc::on_enquire_link`]
+//! and [`MockSmsc::on_unbind`]: error status, delay, no answer, disconnection.
+//!
 #![cfg_attr(feature = "client", doc = "```")]
 #![cfg_attr(not(feature = "client"), doc = "```ignore")]
 //! use smppkit::client::Client;
@@ -30,6 +34,8 @@
 //! # }
 //! ```
 
+mod script;
+
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
@@ -39,6 +45,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio::time::sleep;
 #[cfg(feature = "tls")]
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
@@ -46,6 +54,9 @@ use crate::codec::{
     BindResp, CommandStatus, DecodeError, EncodeError, HEADER_LEN, HeaderOnlyBody, MAX_PDU_LEN,
     Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
+
+pub use script::MockRule;
+use script::{Action, Script};
 
 // ── public types ──────────────────────────────────────────────────────────────
 
@@ -200,12 +211,19 @@ struct Outgoing {
     status: CommandStatus,
 }
 
+/// What the writer task of a connection has to do.
+enum WriteCommand {
+    Send(Outgoing),
+    /// Close the connection.
+    Close,
+}
+
 struct Session {
     bind: BindKind,
     /// Lower of the versions of the ESME and of the mock (§3.4).
     version: SmppVersion,
     /// PDUs to write to the ESME.
-    tx: mpsc::Sender<Outgoing>,
+    tx: mpsc::Sender<WriteCommand>,
     /// Sequence numbers of the `deliver_sm` waiting for their response.
     unanswered: HashSet<u32>,
 }
@@ -221,6 +239,7 @@ struct MockState {
     sessions: BTreeMap<u64, Session>,
     next_conn_id: u64,
     listeners: Vec<mpsc::UnboundedSender<MockEvent>>,
+    script: Script,
 }
 
 impl MockState {
@@ -240,8 +259,9 @@ impl MockState {
 /// - TRX sessions may both send `submit_sm` and receive `deliver_sm`.
 ///
 /// Automatically answers `submit_sm` with an incrementing `message_id` and
-/// answers `enquire_link`. Use [`MockSmsc::deliver_receipt`] to push a
-/// `deliver_sm` delivery receipt to the bound ESME.
+/// answers `enquire_link`, unless scripted otherwise, see [`MockRule`]. Use
+/// [`MockSmsc::deliver_receipt`] to push a `deliver_sm` delivery receipt to the
+/// bound ESME.
 pub struct MockSmsc {
     addr: SocketAddr,
     state: Arc<Mutex<MockState>>,
@@ -305,6 +325,7 @@ impl MockSmsc {
             sessions: BTreeMap::new(),
             next_conn_id: 0,
             listeners: Vec::new(),
+            script: Script::default(),
         }));
         let bg_state = Arc::clone(&state);
         tokio::spawn(async move {
@@ -340,7 +361,8 @@ impl MockSmsc {
         MockEvents { rx }
     }
 
-    /// Returns all `submit_sm` PDUs received so far.
+    /// Returns all messages accepted so far. A `submit_sm` refused with an error
+    /// status is not one of them.
     pub fn submitted(&self) -> Vec<SubmittedMessage> {
         self.state.lock().unwrap().submitted.clone()
     }
@@ -398,11 +420,11 @@ impl MockSmsc {
         if let Some(session) = self.state.lock().unwrap().sessions.get_mut(&conn_id) {
             session.unanswered.insert(seq);
         }
-        tx.send(Outgoing {
+        tx.send(WriteCommand::Send(Outgoing {
             pdu: Pdu::DeliverSm(deliver),
             sequence_number: seq,
             status: CommandStatus::ESME_ROK,
-        })
+        }))
         .await
         .map_err(|_| MockError::SendFailed)
     }
@@ -451,21 +473,44 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Send + 'static>(
     conn_id: u64,
 ) {
     let (rd, wr) = tokio::io::split(stream);
-    let mut rd = BufReader::new(rd);
-    let (tx, rx) = mpsc::channel::<Outgoing>(16);
+    let (tx, rx) = mpsc::channel(16);
 
     // Writer task — drains the channel and sends PDUs to the ESME.
-    let writer = tokio::spawn(write_loop(wr, rx, peer, Arc::clone(state)));
+    let mut writer = tokio::spawn(write_loop(wr, rx, peer, Arc::clone(state)));
 
+    let writer_ended = tokio::select! {
+        () = read_loop(BufReader::new(rd), tx, peer, state, conn_id) => false,
+        // The script closed the connection, or it is broken.
+        _ = &mut writer => true,
+    };
+
+    // Remove only this connection's session, then let the writer flush.
+    state.lock().unwrap().sessions.remove(&conn_id);
+    if !writer_ended {
+        let _ = writer.await;
+    }
+}
+
+/// Reads PDUs and answers them, until the ESME unbinds or disconnects.
+async fn read_loop<R: AsyncRead + Unpin>(
+    mut rd: R,
+    tx: mpsc::Sender<WriteCommand>,
+    peer: SocketAddr,
+    state: &Mutex<MockState>,
+    conn_id: u64,
+) {
     let mut bind_kind: Option<BindKind> = None;
+    // Answers that the script delays. Dropped with the connection.
+    let mut delayed = JoinSet::new();
 
     while let Some(frame) = read_frame(&mut rd).await {
+        while delayed.try_join_next().is_some() {}
         let (pdu, sequence_number, status) = match Pdu::decode(&frame) {
             Ok(r) => r,
             Err(error) => {
                 let event = MockEvent::DecodeFailed { peer, error };
                 state.lock().unwrap().emit(event);
-                break;
+                return;
             }
         };
         state.lock().unwrap().emit(MockEvent::Received {
@@ -474,43 +519,76 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Send + 'static>(
             sequence_number,
             status,
         });
+        let send = |(pdu, status)| {
+            WriteCommand::Send(Outgoing {
+                pdu,
+                sequence_number,
+                status,
+            })
+        };
 
-        let close = matches!(pdu, Pdu::Unbind(_)) && bind_kind.is_some();
-        let unexpected = matches!(pdu, Pdu::DeliverSmResp(_))
-            && !state
+        if matches!(pdu, Pdu::DeliverSmResp(_)) {
+            let expected = state
                 .lock()
                 .unwrap()
                 .sessions
                 .get_mut(&conn_id)
                 .is_some_and(|s| s.unanswered.remove(&sequence_number));
-        let response = if unexpected {
-            state.lock().unwrap().emit(MockEvent::UnexpectedResponse {
-                peer,
-                sequence_number,
-            });
-            Some(nack(CommandStatus::ESME_RSYSERR))
-        } else {
-            dispatch(pdu, &mut bind_kind, state, &tx, conn_id)
-        };
-        if let Some((pdu, status)) = response {
-            let outgoing = Outgoing {
-                pdu,
-                sequence_number,
-                status,
-            };
-            if tx.send(outgoing).await.is_err() {
-                break;
+            if !expected {
+                state.lock().unwrap().emit(MockEvent::UnexpectedResponse {
+                    peer,
+                    sequence_number,
+                });
+                let nack = send(nack(CommandStatus::ESME_RSYSERR));
+                if tx.send(nack).await.is_err() {
+                    return;
+                }
             }
+            continue;
         }
-        if close {
-            break;
+
+        let version = state.lock().unwrap().version;
+        if let Some(refused) = check_session_rules(&pdu, bind_kind, version) {
+            if tx.send(send(refused)).await.is_err() {
+                return;
+            }
+            continue;
+        }
+
+        let step = state.lock().unwrap().script.step_for(&pdu);
+        let is_unbind = matches!(pdu, Pdu::Unbind(_));
+        // A bind or an unbind takes effect when it is answered, and nothing can
+        // be handled before that.
+        let in_order = is_unbind || bind_kind.is_none();
+        if in_order && !step.delay.is_zero() {
+            sleep(step.delay).await;
+        }
+        let command = match step.action {
+            Action::Reply(status) if !status.is_ok() => Some(send(refusal(&pdu, status))),
+            action => {
+                let response = accept(pdu, &mut bind_kind, state, &tx, conn_id);
+                match action {
+                    Action::Reply(status) => Some(send((response, status))),
+                    Action::NoReply => None,
+                    Action::Disconnect => Some(WriteCommand::Close),
+                }
+            }
+        };
+        let Some(command) = command else { continue };
+        if in_order || step.delay.is_zero() {
+            let close = matches!(command, WriteCommand::Close) || is_unbind && bind_kind.is_none();
+            if tx.send(command).await.is_err() || close {
+                return;
+            }
+        } else {
+            let tx = tx.clone();
+            delayed.spawn(async move {
+                sleep(step.delay).await;
+                // Fails if the connection is closed: nothing left to answer.
+                let _ = tx.send(command).await;
+            });
         }
     }
-
-    // Remove only this connection's session, then let the writer flush.
-    state.lock().unwrap().sessions.remove(&conn_id);
-    drop(tx);
-    let _ = writer.await;
 }
 
 /// Reads one full PDU. Returns `None` when the connection is closed or the
@@ -531,11 +609,11 @@ async fn read_frame<R: AsyncReadExt + Unpin>(rd: &mut R) -> Option<Vec<u8>> {
 
 async fn write_loop<W: AsyncWrite + Unpin>(
     mut wr: W,
-    mut rx: mpsc::Receiver<Outgoing>,
+    mut rx: mpsc::Receiver<WriteCommand>,
     peer: SocketAddr,
     state: Arc<Mutex<MockState>>,
 ) {
-    while let Some(out) = rx.recv().await {
+    while let Some(WriteCommand::Send(out)) = rx.recv().await {
         let mut bytes = Vec::new();
         out.pdu
             .encode(out.sequence_number, out.status, &mut bytes)
@@ -555,30 +633,50 @@ async fn write_loop<W: AsyncWrite + Unpin>(
 
 // ── PDU dispatch ──────────────────────────────────────────────────────────────
 
-/// Applies the session rules (§2.1) and returns the response, if any.
-fn dispatch(
+/// Returns the answer to a request that the session rules (§2.1) forbid, or that
+/// the mock does not know.
+fn check_session_rules(
+    pdu: &Pdu,
+    bind_kind: Option<BindKind>,
+    mock_version: SmppVersion,
+) -> Option<(Pdu, CommandStatus)> {
+    let status = match (pdu, bind_kind) {
+        (Pdu::BindTransmitter(_) | Pdu::BindReceiver(_) | Pdu::BindTransceiver(_), Some(_)) => {
+            CommandStatus::ESME_RALYBND
+        }
+        (Pdu::BindTransceiver(b), None)
+            if !mock_version.min(b.version()).supports_transceiver() =>
+        {
+            return Some(nack(CommandStatus::ESME_RINVCMDID));
+        }
+        (Pdu::BindTransmitter(_) | Pdu::BindReceiver(_) | Pdu::BindTransceiver(_), None) => {
+            return None;
+        }
+        (Pdu::SubmitSm(_), Some(kind)) if kind.can_submit() => return None,
+        (Pdu::EnquireLink(_) | Pdu::Unbind(_), Some(_)) => return None,
+        _ => CommandStatus::ESME_RINVBNDSTS,
+    };
+    Some(refusal(pdu, status))
+}
+
+/// Applies a request that passed [`check_session_rules`], and returns its
+/// response.
+fn accept(
     pdu: Pdu,
     bind_kind: &mut Option<BindKind>,
     state: &Mutex<MockState>,
-    tx: &mpsc::Sender<Outgoing>,
+    tx: &mpsc::Sender<WriteCommand>,
     conn_id: u64,
-) -> Option<(Pdu, CommandStatus)> {
-    let response = match pdu {
-        // ── bind ──────────────────────────────────────────────────────────
+) -> Pdu {
+    let mut s = state.lock().unwrap();
+    match pdu {
         Pdu::BindTransmitter(ref b) | Pdu::BindReceiver(ref b) | Pdu::BindTransceiver(ref b) => {
-            if bind_kind.is_some() {
-                return Some(refusal(&pdu, CommandStatus::ESME_RALYBND));
-            }
-            let mut s = state.lock().unwrap();
             let version = s.version.min(b.version());
             let resp = bind_resp(version);
             let (kind, resp) = match pdu {
                 Pdu::BindTransmitter(_) => (BindKind::Tx, Pdu::BindTransmitterResp(resp)),
                 Pdu::BindReceiver(_) => (BindKind::Rx, Pdu::BindReceiverResp(resp)),
-                _ if version.supports_transceiver() => {
-                    (BindKind::Trx, Pdu::BindTransceiverResp(resp))
-                }
-                _ => return Some(nack(CommandStatus::ESME_RINVCMDID)),
+                _ => (BindKind::Trx, Pdu::BindTransceiverResp(resp)),
             };
             *bind_kind = Some(kind);
             s.sessions.insert(
@@ -592,18 +690,7 @@ fn dispatch(
             );
             resp
         }
-
-        // ── anything else needs a bound session ───────────────────────────
-        _ if bind_kind.is_none() && !matches!(pdu, Pdu::DeliverSmResp(_)) => {
-            return Some(refusal(&pdu, CommandStatus::ESME_RINVBNDSTS));
-        }
-        Pdu::SubmitSm(_) if !bind_kind.is_some_and(BindKind::can_submit) => {
-            return Some(refusal(&pdu, CommandStatus::ESME_RINVBNDSTS));
-        }
-
-        // ── submit_sm ─────────────────────────────────────────────────────
         Pdu::SubmitSm(sm) => {
-            let mut s = state.lock().unwrap();
             let version = s.sessions.get(&conn_id).map_or(s.version, |c| c.version);
             let message_id = message_id(s.next_message_id, version);
             s.next_message_id += 1;
@@ -618,23 +705,14 @@ fn dispatch(
             });
             Pdu::SubmitSmResp(SubmitSmResp { message_id })
         }
-
-        // ── enquire_link ──────────────────────────────────────────────────
-        Pdu::EnquireLink(_) => Pdu::EnquireLinkResp(HeaderOnlyBody),
-
-        // ── unbind ────────────────────────────────────────────────────────
         Pdu::Unbind(_) => {
             *bind_kind = None;
-            state.lock().unwrap().sessions.remove(&conn_id);
+            s.sessions.remove(&conn_id);
             Pdu::UnbindResp(HeaderOnlyBody)
         }
-
-        // ── deliver_sm_resp (from ESME) ───────────────────────────────────
-        Pdu::DeliverSmResp(_) => return None,
-
-        _ => return Some(nack(CommandStatus::ESME_RINVCMDID)),
-    };
-    Some((response, CommandStatus::ESME_ROK))
+        // The session rules let nothing else through.
+        _ => Pdu::EnquireLinkResp(HeaderOnlyBody),
+    }
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
