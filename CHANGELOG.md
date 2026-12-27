@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `MockSmsc` refuses a request with its own response type, for example `submit_sm_resp` on a receiver session. Before, it sent `generic_nack` (#67).
+
 ## 0.1.0 - 2026-12-27
 
 First release.
