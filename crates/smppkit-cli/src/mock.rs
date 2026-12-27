@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-use smppkit::codec::{CommandStatus, Pdu, SubmitSm};
+use smppkit::codec::{Pdu, SubmitSm};
 use smppkit::testkit::{MockEvent, MockSmsc};
 use smppkit::text::Encoding;
 use smppkit::tokio_rustls::rustls::ServerConfig;
@@ -158,7 +158,7 @@ fn message_text(sm: &SubmitSm) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smppkit::codec::{BindBody, SubmitSmResp};
+    use smppkit::codec::{BindBody, CommandStatus, SubmitSmResp};
 
     #[test]
     fn message_text_is_readable() {
