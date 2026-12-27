@@ -6,8 +6,9 @@ smppkit is a simple, testable SMPP 3.4 client for Rust, with a built-in mock SMS
 
 - `crates/smppkit`: the library.
   - `src/codec/`: I/O-free PDU encoding and decoding. No tokio, no I/O here.
-  - `client` feature (planned): async ESME client on tokio.
-  - `testkit` feature (planned): mock SMSC for tests.
+  - `src/receipt.rs`, `src/text.rs`: delivery receipts, text encoding and splitting. I/O-free too.
+  - `client` feature: async ESME client on tokio.
+  - `testkit` feature: mock SMSC for tests.
 - `crates/smppkit-cli`: the `smppkit` binary (`mock`, `send`), not published.
 
 ## Codec rules

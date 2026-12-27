@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Packaging: license files in the crate, examples `send`, `receive` and `test_with_mock`, quick start in the README, version `0.1.0` (#42).
 - Codec: `SubmitSm::new` and builder methods for the common fields (#8).
 - Text: `SubmitSm::split_text` and `text::split` encode to GSM 03.38 or UCS-2, picked automatically, and split long messages with a UDH; `Encoding::decode` reads both. The CLI uses them: `send` no longer sends accents as raw UTF-8 nor cuts at 254 bytes, and waits for one receipt per part (#16).
 - Delivery receipts: `SubmitSm::delivery_receipt` and `DeliveryReceipt::parse_text`, lenient with SMSC variants; the `receipted_message_id` and `message_state` TLVs win over the text. `MockSmsc` receipts carry dates and text (#15).
