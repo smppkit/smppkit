@@ -18,6 +18,13 @@ impl Tlv {
     /// Tag of `sc_interface_version`: SMPP version supported by the SMSC
     /// (§5.3.2.25).
     pub const SC_INTERFACE_VERSION: u16 = 0x0210;
+    /// Tag of `receipted_message_id`: message a receipt is about (§5.3.2.12).
+    pub const RECEIPTED_MESSAGE_ID: u16 = 0x001E;
+    /// Tag of `message_payload`: message text too long for `short_message`
+    /// (§5.3.2.32).
+    pub const MESSAGE_PAYLOAD: u16 = 0x0424;
+    /// Tag of `message_state`: final state of a message (§5.3.2.35).
+    pub const MESSAGE_STATE: u16 = 0x0427;
 
     /// Decodes one TLV record from the start of `buf`.
     ///
