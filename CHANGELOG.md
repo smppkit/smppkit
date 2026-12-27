@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `.gitignore` covers `.env.*` files and `*.pcap` network captures (#64).
+
 ## 0.1.0 - 2026-12-27
 
 First release.
