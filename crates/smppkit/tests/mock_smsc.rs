@@ -4,8 +4,8 @@
 //! verifies the mock's behaviour: bind acceptance, submit_sm recording,
 //! deliver_sm delivery, and session-rule enforcement.
 
-use smppkit::codec::{BindBody, CommandStatus, HeaderOnlyBody, Pdu, SubmitSm};
-use smppkit::testkit::MockSmsc;
+use smppkit::codec::{BindBody, CommandStatus, DecodeError, HeaderOnlyBody, Pdu, SubmitSm};
+use smppkit::testkit::{MockEvent, MockSmsc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -563,4 +563,105 @@ async fn deliver_receipt_rejected_on_tx_session() {
         result,
         Err(smppkit::testkit::MockError::NoActiveSession)
     ));
+}
+
+// ── events and listen address ─────────────────────────────────────────────────
+
+/// Every step of a session is reported, in order.
+#[tokio::test]
+async fn events_report_the_whole_session() {
+    let smsc = MockSmsc::start().await;
+    let mut events = smsc.events();
+    let mut s = connect(smsc.port()).await;
+    let peer = s.local_addr().unwrap();
+    let ok = CommandStatus::ESME_ROK;
+
+    send_pdu(&mut s, Pdu::BindTransmitter(bind_body()), 7, ok).await;
+    let (bind_resp, _, _) = recv_pdu(&mut s).await;
+    send_pdu(&mut s, Pdu::Unbind(HeaderOnlyBody), 8, ok).await;
+    recv_pdu(&mut s).await;
+
+    let received = |pdu, sequence_number| MockEvent::Received {
+        peer,
+        pdu,
+        sequence_number,
+        status: ok,
+    };
+    let sent = |pdu, sequence_number| MockEvent::Sent {
+        peer,
+        pdu,
+        sequence_number,
+        status: ok,
+    };
+    for expected in [
+        MockEvent::Connected { peer },
+        received(Pdu::BindTransmitter(bind_body()), 7),
+        sent(bind_resp, 7),
+        received(Pdu::Unbind(HeaderOnlyBody), 8),
+        sent(Pdu::UnbindResp(HeaderOnlyBody), 8),
+        MockEvent::Disconnected { peer },
+    ] {
+        assert_eq!(events.recv().await, Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn malformed_pdu_is_reported_then_disconnected() {
+    let smsc = MockSmsc::start().await;
+    let mut events = smsc.events();
+    let mut s = connect(smsc.port()).await;
+    let peer = s.local_addr().unwrap();
+
+    // bind_transmitter whose one-byte body has no NUL terminator.
+    #[rustfmt::skip]
+    s.write_all(&[
+        0x00, 0x00, 0x00, 0x11, // command_length  = 17
+        0x00, 0x00, 0x00, 0x02, // command_id      = bind_transmitter
+        0x00, 0x00, 0x00, 0x00, // command_status  = ESME_ROK
+        0x00, 0x00, 0x00, 0x01, // sequence_number = 1
+        0x41,                   // system_id       = "A", unterminated
+    ])
+    .await
+    .unwrap();
+
+    assert_eq!(events.recv().await, Some(MockEvent::Connected { peer }));
+    assert_eq!(
+        events.recv().await,
+        Some(MockEvent::DecodeFailed {
+            peer,
+            error: DecodeError::MissingNul { field: "system_id" },
+        })
+    );
+    assert_eq!(events.recv().await, Some(MockEvent::Disconnected { peer }));
+}
+
+#[tokio::test]
+async fn start_on_uses_the_given_address() {
+    let first = MockSmsc::start_on("127.0.0.1:0").await.unwrap();
+    assert_eq!(first.addr().port(), first.port());
+    // The port is taken: an error, not a panic.
+    assert!(MockSmsc::start_on(first.addr()).await.is_err());
+}
+
+/// With several receivers bound, the oldest connection gets the receipt.
+#[tokio::test]
+async fn receipt_goes_to_the_oldest_receiver() {
+    let smsc = MockSmsc::start().await;
+    let ok = CommandStatus::ESME_ROK;
+    let mut sessions = Vec::new();
+    for _ in 0..8 {
+        let mut s = connect(smsc.port()).await;
+        send_pdu(&mut s, Pdu::BindTransceiver(bind_body()), 1, ok).await;
+        recv_pdu(&mut s).await;
+        sessions.push(s);
+    }
+    let oldest = &mut sessions[0];
+    send_pdu(oldest, Pdu::SubmitSm(submit_body("1", "2", b"x")), 2, ok).await;
+    recv_pdu(oldest).await;
+
+    smsc.deliver_receipt("1").await.unwrap();
+    let (pdu, _, _) = tokio::time::timeout(std::time::Duration::from_secs(5), recv_pdu(oldest))
+        .await
+        .expect("the oldest session should get the receipt");
+    assert!(matches!(pdu, Pdu::DeliverSm(_)));
 }
