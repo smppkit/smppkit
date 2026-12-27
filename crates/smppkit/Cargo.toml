@@ -10,6 +10,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = ["client"]
 # Async ESME client (tokio). Without it, only the I/O-free codec is built.
@@ -31,3 +34,16 @@ required-features = ["client", "testkit"]
 [[test]]
 name = "smpp33"
 required-features = ["client", "testkit"]
+
+[[example]]
+name = "send"
+required-features = ["client"]
+
+[[example]]
+name = "receive"
+required-features = ["client"]
+
+[[example]]
+name = "test_with_mock"
+required-features = ["client", "testkit"]
+test = true
