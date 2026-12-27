@@ -5,7 +5,7 @@ use std::time::Duration;
 use smppkit::client::{Client, ClientError, Session};
 use smppkit::codec::{
     BindBody, BindResp, CommandId, CommandStatus, Header, HeaderOnlyBody, Pdu, SmppVersion,
-    SubmitSm, SubmitSmResp,
+    SubmitSm, SubmitSmResp, Tlv,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, DuplexStream};
 
@@ -421,4 +421,67 @@ async fn buffered_stream_is_flushed() {
         smsc.send(Pdu::SubmitSmResp(resp), seq, OK).await;
     });
     assert_eq!(result.unwrap().message_id, "1");
+}
+
+/// Without `sc_interface_version`, the assumed version applies. A version that
+/// the SMSC announces wins, and so does a 3.3 bind.
+#[tokio::test]
+async fn assumed_smsc_version() {
+    use SmppVersion::{V3_3, V3_4};
+    for (ours, assumed, announced, expected) in [
+        (V3_4, None, None, V3_3),
+        (V3_4, Some(V3_3), None, V3_3),
+        (V3_4, Some(V3_4), None, V3_4),
+        (V3_4, Some(V3_4), Some(0x33), V3_3),
+        (V3_4, Some(V3_3), Some(0x34), V3_4),
+        (V3_3, Some(V3_4), None, V3_3),
+    ] {
+        let (client, smsc) = tokio::io::duplex(64 * 1024);
+        let mut smsc = Smsc(smsc);
+        let mut client = Client::new(client).version(ours);
+        if let Some(version) = assumed {
+            client = client.assume_smsc_version(version);
+        }
+        let resp = BindResp {
+            system_id: "smsc".into(),
+            tlvs: announced
+                .map(|v| Tlv {
+                    tag: Tlv::SC_INTERFACE_VERSION,
+                    value: vec![v],
+                })
+                .into_iter()
+                .collect(),
+        };
+        let (session, ()) = tokio::join!(
+            async { client.bind_transmitter("esme", "pw").await.unwrap() },
+            async {
+                let (_, seq, _) = smsc.recv().await;
+                smsc.send(Pdu::BindTransmitterResp(resp), seq, OK).await;
+            }
+        );
+        let case = format!("{ours:?} {assumed:?} {announced:?}");
+        assert_eq!(session.version(), expected, "{case}");
+
+        let message = SubmitSm::new("12345", "33600000000", "").tlv(0x0424, b"hello");
+        if expected == V3_3 {
+            assert!(
+                matches!(
+                    session.submit(message).await,
+                    Err(ClientError::TlvNotSupported { tag: 0x0424 })
+                ),
+                "{case}"
+            );
+            continue;
+        }
+        // The TLV really goes out on the wire.
+        let (result, ()) = tokio::join!(session.submit(message.clone()), async {
+            let (pdu, seq, _) = smsc.recv().await;
+            assert_eq!(pdu, Pdu::SubmitSm(message), "{case}");
+            let resp = SubmitSmResp {
+                message_id: "1".into(),
+            };
+            smsc.send(Pdu::SubmitSmResp(resp), seq, OK).await;
+        });
+        result.unwrap();
+    }
 }

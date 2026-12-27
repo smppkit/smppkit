@@ -86,7 +86,7 @@ pub enum ClientError {
     /// The connection was closed before a response arrived.
     Closed,
     /// The message has a TLV, but the session does not support them. Nothing
-    /// was sent. See [`Session::version`].
+    /// was sent. See [`Session::version`] and [`Client::assume_smsc_version`].
     TlvNotSupported {
         /// Tag of the first TLV in the message.
         tag: u16,
@@ -141,6 +141,8 @@ type Response = (Pdu, CommandStatus);
 /// Session settings, set with the methods of [`Client`].
 struct Config {
     version: SmppVersion,
+    /// Version of an SMSC that does not announce one.
+    assumed_smsc_version: SmppVersion,
     system_type: String,
     addr_ton: u8,
     addr_npi: u8,
@@ -155,6 +157,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             version: SmppVersion::default(),
+            assumed_smsc_version: SmppVersion::V3_3,
             system_type: String::new(),
             addr_ton: 0,
             addr_npi: 0,
@@ -304,6 +307,18 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
         self
     }
 
+    /// Set the SMPP version to assume when the SMSC does not announce one in its
+    /// bind response. Default: [`SmppVersion::V3_3`], as the spec asks (§3.4),
+    /// so TLVs are refused.
+    ///
+    /// Some 3.4 SMSCs do not announce their version. If yours accepts TLVs, set
+    /// [`SmppVersion::V3_4`] to send them. A version that the SMSC announces
+    /// always wins over this setting.
+    pub fn assume_smsc_version(mut self, version: SmppVersion) -> Self {
+        self.config.assumed_smsc_version = version;
+        self
+    }
+
     /// Set `system_type` (§5.2.3), which some SMSCs require. Default: empty.
     /// Max 12 characters, checked at bind time.
     pub fn system_type(mut self, system_type: impl Into<String>) -> Self {
@@ -419,9 +434,10 @@ impl Session {
     /// request and the one announced by the SMSC.
     ///
     /// An SMSC that does not send `sc_interface_version` is assumed not to
-    /// support TLVs, so the session is [`SmppVersion::V3_3`] (§3.4). On such a
-    /// session, [`Session::submit`] refuses messages with TLVs. TLVs received
-    /// anyway do not cause an error: they stay readable in the message.
+    /// support TLVs, so the session is [`SmppVersion::V3_3`] (§3.4), unless
+    /// [`Client::assume_smsc_version`] says otherwise. On a 3.3 session,
+    /// [`Session::submit`] refuses messages with TLVs. TLVs received anyway do
+    /// not cause an error: they stay readable in the message.
     pub fn version(&self) -> SmppVersion {
         self.version
     }
@@ -590,7 +606,10 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
 
     Ok(Session {
         inner,
-        version: config.version.min(resp.version()),
+        version: config.version.min(
+            resp.announced_version()
+                .unwrap_or(config.assumed_smsc_version),
+        ),
         deliver_rx: DeliverReceiver {
             rx: Arc::new(tokio::sync::Mutex::new(deliver_rx)),
         },
