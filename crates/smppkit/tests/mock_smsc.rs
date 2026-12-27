@@ -139,7 +139,7 @@ async fn double_bind_rejected() {
     )
     .await;
     let (pdu, _seq, status) = recv_pdu(&mut s).await;
-    assert!(matches!(pdu, Pdu::GenericNack(_)));
+    assert!(matches!(pdu, Pdu::BindTransmitterResp(_)));
     assert_eq!(status, CommandStatus::ESME_RALYBND);
 }
 
@@ -239,8 +239,9 @@ async fn rx_session_rejects_submit_sm() {
     )
     .await;
     let (pdu, _seq, status) = recv_pdu(&mut s).await;
-    assert!(matches!(pdu, Pdu::GenericNack(_)));
+    assert!(matches!(pdu, Pdu::SubmitSmResp(_)));
     assert_eq!(status, CommandStatus::ESME_RINVBNDSTS);
+    assert!(smsc.submitted().is_empty());
 }
 
 #[tokio::test]
@@ -256,8 +257,52 @@ async fn unbound_submit_sm_rejected() {
     )
     .await;
     let (pdu, _seq, status) = recv_pdu(&mut s).await;
-    assert!(matches!(pdu, Pdu::GenericNack(_)));
+    assert!(matches!(pdu, Pdu::SubmitSmResp(_)));
     assert_eq!(status, CommandStatus::ESME_RINVBNDSTS);
+    assert!(smsc.submitted().is_empty());
+}
+
+/// A refused request gets its own response. Only an unknown command gets a
+/// `generic_nack` (§4.3).
+#[tokio::test]
+async fn refused_requests_get_their_own_response() {
+    let smsc = MockSmsc::start().await;
+    let mut s = connect(smsc.port()).await;
+    let ok = CommandStatus::ESME_ROK;
+    let not_bound = CommandStatus::ESME_RINVBNDSTS;
+
+    // Before the bind.
+    send_pdu(&mut s, Pdu::EnquireLink(HeaderOnlyBody), 1, ok).await;
+    let answer = recv_pdu(&mut s).await;
+    assert_eq!(answer, (Pdu::EnquireLinkResp(HeaderOnlyBody), 1, not_bound));
+    send_pdu(&mut s, Pdu::Unbind(HeaderOnlyBody), 2, ok).await;
+    let answer = recv_pdu(&mut s).await;
+    assert_eq!(answer, (Pdu::UnbindResp(HeaderOnlyBody), 2, not_bound));
+
+    #[rustfmt::skip]
+    s.write_all(&[
+        0x00, 0x00, 0x00, 0x10, // command_length  = 16
+        0x00, 0x00, 0x00, 0x99, // command_id      = not in the spec
+        0x00, 0x00, 0x00, 0x00, // command_status  = ESME_ROK
+        0x00, 0x00, 0x00, 0x03, // sequence_number = 3
+    ])
+    .await
+    .unwrap();
+    let nack = Pdu::GenericNack(HeaderOnlyBody);
+    let answer = recv_pdu(&mut s).await;
+    assert_eq!(answer, (nack, 3, CommandStatus::ESME_RINVCMDID));
+
+    // Already bound: each kind of bind gets its own response.
+    send_pdu(&mut s, Pdu::BindReceiver(bind_body()), 4, ok).await;
+    assert_eq!(recv_pdu(&mut s).await.2, ok);
+    send_pdu(&mut s, Pdu::BindReceiver(bind_body()), 5, ok).await;
+    let (pdu, _, status) = recv_pdu(&mut s).await;
+    assert!(matches!(pdu, Pdu::BindReceiverResp(_)));
+    assert_eq!(status, CommandStatus::ESME_RALYBND);
+    send_pdu(&mut s, Pdu::BindTransceiver(bind_body()), 6, ok).await;
+    let (pdu, _, status) = recv_pdu(&mut s).await;
+    assert!(matches!(pdu, Pdu::BindTransceiverResp(_)));
+    assert_eq!(status, CommandStatus::ESME_RALYBND);
 }
 
 // ── enquire_link ──────────────────────────────────────────────────────────────

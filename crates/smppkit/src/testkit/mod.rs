@@ -567,7 +567,7 @@ fn dispatch(
         // ── bind ──────────────────────────────────────────────────────────
         Pdu::BindTransmitter(ref b) | Pdu::BindReceiver(ref b) | Pdu::BindTransceiver(ref b) => {
             if bind_kind.is_some() {
-                return Some(nack(CommandStatus::ESME_RALYBND));
+                return Some(refusal(&pdu, CommandStatus::ESME_RALYBND));
             }
             let mut s = state.lock().unwrap();
             let version = s.version.min(b.version());
@@ -595,14 +595,14 @@ fn dispatch(
 
         // ── anything else needs a bound session ───────────────────────────
         _ if bind_kind.is_none() && !matches!(pdu, Pdu::DeliverSmResp(_)) => {
-            return Some(nack(CommandStatus::ESME_RINVBNDSTS));
+            return Some(refusal(&pdu, CommandStatus::ESME_RINVBNDSTS));
+        }
+        Pdu::SubmitSm(_) if !bind_kind.is_some_and(BindKind::can_submit) => {
+            return Some(refusal(&pdu, CommandStatus::ESME_RINVBNDSTS));
         }
 
         // ── submit_sm ─────────────────────────────────────────────────────
         Pdu::SubmitSm(sm) => {
-            if !bind_kind.is_some_and(BindKind::can_submit) {
-                return Some(nack(CommandStatus::ESME_RINVBNDSTS));
-            }
             let mut s = state.lock().unwrap();
             let version = s.sessions.get(&conn_id).map_or(s.version, |c| c.version);
             let message_id = message_id(s.next_message_id, version);
@@ -659,6 +659,27 @@ fn message_id(n: u32, version: SmppVersion) -> String {
         SmppVersion::V3_3 => (n % 100_000_000).to_string(),
         _ => n.to_string(),
     }
+}
+
+/// Refuses a request with its own response PDU. `generic_nack` is only for a
+/// command that the mock does not know (§4.3).
+fn refusal(request: &Pdu, status: CommandStatus) -> (Pdu, CommandStatus) {
+    let bind_resp = BindResp {
+        system_id: String::new(),
+        tlvs: vec![],
+    };
+    let response = match request {
+        Pdu::BindTransmitter(_) => Pdu::BindTransmitterResp(bind_resp),
+        Pdu::BindReceiver(_) => Pdu::BindReceiverResp(bind_resp),
+        Pdu::BindTransceiver(_) => Pdu::BindTransceiverResp(bind_resp),
+        Pdu::SubmitSm(_) => Pdu::SubmitSmResp(SubmitSmResp {
+            message_id: String::new(),
+        }),
+        Pdu::EnquireLink(_) => Pdu::EnquireLinkResp(HeaderOnlyBody),
+        Pdu::Unbind(_) => Pdu::UnbindResp(HeaderOnlyBody),
+        _ => return nack(CommandStatus::ESME_RINVCMDID),
+    };
+    (response, status)
 }
 
 fn nack(status: CommandStatus) -> (Pdu, CommandStatus) {
