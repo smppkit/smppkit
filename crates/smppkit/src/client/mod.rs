@@ -14,11 +14,9 @@
 //!
 //! let mut delivers = session.delivers();
 //!
-//! let resp = session.submit(SubmitSm {
-//!     destination_addr: "447700900000".into(),
-//!     short_message: b"Hello".to_vec(),
-//!     ..Default::default()
-//! }).await?;
+//! let message = SubmitSm::new("12345", "447700900000", b"Hello").registered_delivery(1);
+//! let resp = session.submit(message).await?;
+//! println!("message_id: {}", resp.message_id);
 //!
 //! if let Some(sm) = delivers.recv().await {
 //!     println!("receipt: {:?}", sm.delivery_receipt());

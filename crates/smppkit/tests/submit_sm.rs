@@ -285,3 +285,68 @@ fn submit_sm_resp_truncated_tlv_errors() {
         );
     }
 }
+
+// ── builder ───────────────────────────────────────────────────────────────────
+
+/// The builder gives the same message as the fields written by hand.
+#[test]
+fn builder_sets_the_right_fields() {
+    let built = SubmitSm::new("12345", "33600000000", b"hello")
+        .source_ton_npi(3, 4)
+        .dest_ton_npi(1, 2)
+        .registered_delivery(1)
+        .service_type("CMT")
+        .validity_period("000001000000000R")
+        .tlv(0x0204, [0x00, 0x01])
+        .tlv(0x0424, "x");
+    let by_hand = SubmitSm {
+        service_type: "CMT".into(),
+        source_addr_ton: 3,
+        source_addr_npi: 4,
+        source_addr: "12345".into(),
+        dest_addr_ton: 1,
+        dest_addr_npi: 2,
+        destination_addr: "33600000000".into(),
+        validity_period: "000001000000000R".into(),
+        registered_delivery: 1,
+        short_message: b"hello".to_vec(),
+        tlvs: vec![
+            Tlv {
+                tag: 0x0204,
+                value: vec![0x00, 0x01],
+            },
+            Tlv {
+                tag: 0x0424,
+                value: b"x".to_vec(),
+            },
+        ],
+        ..Default::default()
+    };
+    assert_eq!(built, by_hand);
+}
+
+/// `new` leaves everything else at zero or empty, and encodes as is.
+#[test]
+fn new_message_wire_bytes() {
+    let mut out = Vec::new();
+    SubmitSm::new("1", "2", b"hi").encode(1, &mut out).unwrap();
+    #[rustfmt::skip]
+    assert_eq!(out[16..], [
+        0x00,             // service_type            = ""
+        0x00, 0x00,       // source_addr_ton, npi    = 0
+        0x31, 0x00,       // source_addr             = "1"
+        0x00, 0x00,       // dest_addr_ton, npi      = 0
+        0x32, 0x00,       // destination_addr        = "2"
+        0x00,             // esm_class               = 0
+        0x00,             // protocol_id             = 0
+        0x00,             // priority_flag           = 0
+        0x00,             // schedule_delivery_time  = ""
+        0x00,             // validity_period         = ""
+        0x00,             // registered_delivery     = 0
+        0x00,             // replace_if_present_flag = 0
+        0x00,             // data_coding             = 0
+        0x00,             // sm_default_msg_id       = 0
+        0x02,             // sm_length               = 2
+        0x68, 0x69,       // short_message           = "hi"
+    ]);
+}

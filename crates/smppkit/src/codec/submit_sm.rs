@@ -16,6 +16,23 @@ use super::{
 /// distinguishes them. Use [`SubmitSm::encode`] for `submit_sm` and
 /// [`SubmitSm::encode_deliver_sm`] for `deliver_sm`.
 ///
+/// # Building a message
+///
+/// [`SubmitSm::new`] covers the common case; every other field is zero or empty
+/// until set, either with a method or directly.
+///
+/// ```
+/// use smppkit::codec::SubmitSm;
+///
+/// let sm = SubmitSm::new("12345", "33600000000", b"hello")
+///     .source_ton_npi(3, 0) // short code
+///     .dest_ton_npi(1, 1) // international number
+///     .registered_delivery(1); // ask for a delivery receipt
+/// ```
+///
+/// For text with accents or longer than one SMS, see
+/// [`SubmitSm::split_text`].
+///
 /// # Session constraints (§2.1)
 ///
 /// `submit_sm` may only be sent by a **transmitter** or **transceiver** ESME.
@@ -29,7 +46,7 @@ pub struct SubmitSm {
     pub source_addr_ton: u8,
     /// NPI for the source address (§5.2.6).
     pub source_addr_npi: u8,
-    /// Source address (§5.2.12). Max 20 chars.
+    /// Source address (§5.2.8). Max 20 chars.
     pub source_addr: String,
     /// TON for the destination address (§5.2.5).
     pub dest_addr_ton: u8,
@@ -55,13 +72,78 @@ pub struct SubmitSm {
     pub data_coding: u8,
     /// Pre-defined message number. `0` means not used (§5.2.20).
     pub sm_default_msg_id: u8,
-    /// Content of the short message (§5.2.21). Max 254 bytes.
+    /// Content of the short message (§5.2.22). Max 254 bytes.
     pub short_message: Vec<u8>,
     /// Optional TLV parameters (§5.3).
     pub tlvs: Vec<Tlv>,
 }
 
 impl SubmitSm {
+    /// Creates a message from `source_addr` to `destination_addr`.
+    ///
+    /// Nothing is checked here: invalid values are reported on encode.
+    pub fn new(
+        source_addr: impl Into<String>,
+        destination_addr: impl Into<String>,
+        short_message: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self {
+            source_addr: source_addr.into(),
+            destination_addr: destination_addr.into(),
+            short_message: short_message.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the type and numbering plan of the source address (§5.2.5, §5.2.6).
+    #[must_use]
+    pub fn source_ton_npi(mut self, ton: u8, npi: u8) -> Self {
+        self.source_addr_ton = ton;
+        self.source_addr_npi = npi;
+        self
+    }
+
+    /// Sets the type and numbering plan of the destination address (§5.2.5,
+    /// §5.2.6).
+    #[must_use]
+    pub fn dest_ton_npi(mut self, ton: u8, npi: u8) -> Self {
+        self.dest_addr_ton = ton;
+        self.dest_addr_npi = npi;
+        self
+    }
+
+    /// Sets `registered_delivery` (§5.2.17). `1` asks for a delivery receipt,
+    /// whatever the outcome.
+    #[must_use]
+    pub fn registered_delivery(mut self, value: u8) -> Self {
+        self.registered_delivery = value;
+        self
+    }
+
+    /// Sets `service_type` (§5.2.11).
+    #[must_use]
+    pub fn service_type(mut self, value: impl Into<String>) -> Self {
+        self.service_type = value.into();
+        self
+    }
+
+    /// Sets `validity_period` (§5.2.16).
+    #[must_use]
+    pub fn validity_period(mut self, value: impl Into<String>) -> Self {
+        self.validity_period = value.into();
+        self
+    }
+
+    /// Adds an optional parameter (§5.3).
+    #[must_use]
+    pub fn tlv(mut self, tag: u16, value: impl Into<Vec<u8>>) -> Self {
+        self.tlvs.push(Tlv {
+            tag,
+            value: value.into(),
+        });
+        self
+    }
+
     /// Decodes the PDU body (the bytes after the 16-byte header).
     ///
     /// Valid for both `submit_sm` and `deliver_sm`. Never panics on untrusted input.

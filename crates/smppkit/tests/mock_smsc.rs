@@ -24,26 +24,10 @@ fn bind_body() -> BindBody {
 }
 
 fn submit_body(src: &str, dst: &str, msg: &[u8]) -> SubmitSm {
-    SubmitSm {
-        service_type: String::new(),
-        source_addr_ton: 1,
-        source_addr_npi: 1,
-        source_addr: src.to_owned(),
-        dest_addr_ton: 1,
-        dest_addr_npi: 1,
-        destination_addr: dst.to_owned(),
-        esm_class: 0,
-        protocol_id: 0,
-        priority_flag: 0,
-        schedule_delivery_time: String::new(),
-        validity_period: String::new(),
-        registered_delivery: 1,
-        replace_if_present_flag: 0,
-        data_coding: 0,
-        sm_default_msg_id: 0,
-        short_message: msg.to_vec(),
-        tlvs: vec![],
-    }
+    SubmitSm::new(src, dst, msg)
+        .source_ton_npi(1, 1)
+        .dest_ton_npi(1, 1)
+        .registered_delivery(1)
 }
 
 async fn connect(port: u16) -> TcpStream {

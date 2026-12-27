@@ -58,17 +58,11 @@ pub async fn run(
     }
 
     // ── submit, then wait for one receipt per part ───────────────────────────
-    let message = SubmitSm {
-        source_addr_ton: 1,
-        source_addr_npi: 1,
-        source_addr: from.to_owned(),
-        dest_addr_ton: 1,
-        dest_addr_npi: 1,
-        destination_addr: to.to_owned(),
-        registered_delivery: 1, // request delivery receipt
-        ..Default::default()
-    };
-    let parts = message.split_text(text, message_reference())?;
+    let parts = SubmitSm::new(from, to, "")
+        .source_ton_npi(1, 1)
+        .dest_ton_npi(1, 1)
+        .registered_delivery(1) // request delivery receipt
+        .split_text(text, message_reference())?;
     let total = parts.len();
     if total > 1 {
         println!("long message: {total} parts");
