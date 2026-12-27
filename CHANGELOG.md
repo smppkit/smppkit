@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `MockSmsc` refuses a request with its own response type, for example `submit_sm_resp` on a receiver session. Before, it sent `generic_nack` (#67).
 - `.gitignore` covers `.env.*` files and `*.pcap` network captures (#64).
 - TLS (feature `tls`, on rustls): `Client::connect_tls` and `TlsConfig`, with the system CAs or a private one, and client certificates (#43).
 - `MockSmsc::start_tls_on` and `MockEvent::TlsFailed` to test over TLS (#43).
