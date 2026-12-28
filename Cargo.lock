@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "smppkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rcgen",
  "rustls-native-certs",
@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "smppkit-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "serde",

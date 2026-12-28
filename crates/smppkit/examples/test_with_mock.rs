@@ -8,7 +8,7 @@
 //!
 //! ```toml
 //! [dev-dependencies]
-//! smppkit = { version = "0.1", features = ["testkit"] }
+//! smppkit = { version = "0.2", features = ["testkit"] }
 //! ```
 
 use std::net::SocketAddr;

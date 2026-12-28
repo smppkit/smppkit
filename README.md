@@ -21,7 +21,7 @@ it without a real SMSC.
 
 ```toml
 [dependencies]
-smppkit = "0.1"
+smppkit = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -62,8 +62,7 @@ A PDU is limited to 4096 bytes, far above the size of an SMS. To exchange large
 
 ## Reconnection and rate limit
 
-Not published yet: it comes with 0.2.0. `Client::reconnecting` connects and binds
-again when the connection is lost:
+`Client::reconnecting` connects and binds again when the connection is lost:
 
 ```rust
 let session = Client::reconnecting(|| Client::connect("smsc.example.com:2775"))
@@ -81,8 +80,7 @@ let session = Client::reconnecting(|| Client::connect("smsc.example.com:2775"))
 
 ## SMPP 5.0
 
-Not published yet: it comes with 0.2.0. The client asks for SMPP 3.4 unless you say
-otherwise:
+The client asks for SMPP 3.4 unless you say otherwise:
 
 ```rust
 let session = Client::connect("127.0.0.1:2775")
@@ -118,7 +116,7 @@ a busy SMSC, and `MockSmsc::start_v34()` an older one.
 With the `tls` feature, on [rustls](https://github.com/rustls/rustls):
 
 ```toml
-smppkit = { version = "0.1", features = ["tls"] }
+smppkit = { version = "0.2", features = ["tls"] }
 ```
 
 ```rust
@@ -140,7 +138,7 @@ In your tests, with the `testkit` feature:
 
 ```toml
 [dev-dependencies]
-smppkit = { version = "0.1", features = ["testkit"] }
+smppkit = { version = "0.2", features = ["testkit"] }
 ```
 
 ```rust
@@ -211,8 +209,8 @@ To replay failures with an application in any language, give the mock a script:
 
 ## Write an SMSC
 
-With the `server` feature, not published yet: it comes with 0.2.0. Implement
-`Handler` to accept binds and messages, the server does the rest:
+With the `server` feature, implement `Handler` to accept binds and messages. The
+server does the rest:
 
 ```rust
 use smppkit::codec::{CommandStatus, SubmitSm};
@@ -274,7 +272,8 @@ A feature only adds things: it never turns another one on, nor changes its behav
 
 ## Status
 
-Young project: the API can still change between 0.x versions.
+Young project: the API can still change between 0.x versions. To update from 0.1.0,
+see [the migration guide](https://github.com/smppkit/smppkit/blob/main/CHANGELOG.md#migrating-from-010).
 
 Besides its own test suite, smppkit was tested in December 2026 against other SMPP
 implementations:
