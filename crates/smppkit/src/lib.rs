@@ -77,6 +77,9 @@ pub mod receipt;
 pub mod text;
 
 #[cfg(feature = "client")]
+mod session;
+
+#[cfg(feature = "client")]
 pub mod client;
 
 #[cfg(feature = "testkit")]
