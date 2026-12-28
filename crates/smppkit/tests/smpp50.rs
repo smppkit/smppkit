@@ -429,3 +429,85 @@ async fn mock_refuses_a_broadcast_without_its_tlvs() {
     };
     session.broadcast(immediate).await.unwrap();
 }
+
+fn replacement(message_id: &str) -> BroadcastSm {
+    BroadcastSm {
+        message_id: message_id.into(),
+        replace_if_present_flag: 1,
+        ..broadcast().text("Storm is over")
+    }
+}
+
+/// By `message_id` or by reference (SMPP 5.0 §4.4.4), several times.
+#[tokio::test]
+async fn replace_a_broadcast() {
+    let smsc = MockSmsc::start().await;
+    let session = bound(&smsc, "esme", SmppVersion::V5_0).await;
+    let tag = Tlv::USER_MESSAGE_REFERENCE;
+    let first = broadcast().tlv(tag, [0, 7]);
+    let id = session.broadcast(first.clone()).await.unwrap().message_id;
+    session.broadcast(broadcast()).await.unwrap();
+
+    let by_id = replacement(&id);
+    let resp = session.broadcast(by_id.clone()).await.unwrap();
+    assert_eq!(resp.message_id, id);
+    // `by_id` has no reference: the one of the first message still works.
+    let by_reference = replacement("").text("All clear").tlv(tag, [0, 7]);
+    let resp = session.broadcast(by_reference.clone()).await.unwrap();
+    assert_eq!(resp.message_id, id);
+
+    let broadcasts = smsc.broadcasts();
+    assert_eq!(broadcasts.len(), 2);
+    assert_eq!(broadcasts[0].message_id, id);
+    assert_eq!(broadcasts[0].broadcast, by_reference);
+    assert_eq!(broadcasts[0].replaced, [first, by_id]);
+    assert_eq!(broadcasts[1].broadcast, broadcast());
+    assert!(broadcasts[1].replaced.is_empty());
+    let status = session.query_broadcast(query(&id)).await.unwrap();
+    assert_eq!(status.state(), Some(MessageState::Enroute));
+}
+
+/// A replacement that fails is not a new broadcast (SMPP 5.0 §4.4.4).
+#[tokio::test]
+async fn refused_replacements() {
+    let smsc = MockSmsc::start().await;
+    let session = bound(&smsc, "esme", SmppVersion::V5_0).await;
+    let other = bound(&smsc, "other", SmppVersion::V5_0).await;
+    let tag = Tlv::USER_MESSAGE_REFERENCE;
+    let first = broadcast().tlv(tag, [0, 7]);
+    let id = session.broadcast(first.clone()).await.unwrap().message_id;
+    let cancelled = session.broadcast(broadcast()).await.unwrap().message_id;
+    session.cancel_broadcast(cancel(&cancelled)).await.unwrap();
+
+    let other_source = BroadcastSm {
+        source_addr: "99999".into(),
+        ..replacement(&id)
+    };
+    for (session, message) in [
+        (&session, replacement("99")),
+        (&session, replacement("")),
+        (&session, replacement("").tlv(tag, [0, 8])),
+        // Both names at once.
+        (&session, replacement(&id).tlv(tag, [0, 7])),
+        (&session, replacement(&cancelled)),
+        (&session, other_source),
+        (&other, replacement(&id)),
+    ] {
+        let result = session.broadcast(message).await;
+        assert!(is_rejected(result, CommandStatus::ESME_RBCASTFAIL));
+    }
+    let broadcasts = smsc.broadcasts();
+    assert_eq!(broadcasts.len(), 2);
+    assert_eq!(broadcasts[0].broadcast, first);
+    assert!(broadcasts.iter().all(|b| b.replaced.is_empty()));
+
+    // Without the flag, or with a reserved value, it is a new broadcast.
+    for flag in [0, 2] {
+        let message = BroadcastSm {
+            replace_if_present_flag: flag,
+            ..replacement(&id)
+        };
+        assert_ne!(session.broadcast(message).await.unwrap().message_id, id);
+    }
+    assert_eq!(smsc.broadcasts().len(), 4);
+}
