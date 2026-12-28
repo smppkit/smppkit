@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use super::{DecodeError, EncodeError};
+use super::{DecodeError, EncodeError, SmppVersion};
 
 /// A TLV optional parameter (§5.3).
 ///
@@ -135,6 +135,78 @@ impl fmt::Display for DisplayTag {
         match Tlv::tag_name(self.0) {
             Some(name) => write!(f, " ({name})"),
             None => Ok(()),
+        }
+    }
+}
+
+/// The `sar_*` TLVs (§5.3.2.22 to §5.3.2.24): place of a part in a long message.
+///
+/// Read them with [`SubmitSm::sar`](super::SubmitSm::sar). To send them:
+///
+/// ```
+/// use smppkit::codec::{Sar, SubmitSm};
+///
+/// let sar = Sar { msg_ref_num: 7, total_segments: 2, segment_seqnum: 1 };
+/// let mut sm = SubmitSm::new("12345", "33600000000", b"first part, ");
+/// sm.tlvs.extend(sar.to_tlvs());
+/// assert_eq!(sm.sar(), Some(sar));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Sar {
+    /// Reference shared by all the parts of the message.
+    pub msg_ref_num: u16,
+    /// Number of parts of the message.
+    pub total_segments: u8,
+    /// Number of this part, from 1.
+    pub segment_seqnum: u8,
+}
+
+impl Sar {
+    /// The three TLVs to add to the message.
+    pub fn to_tlvs(self) -> [Tlv; 3] {
+        [
+            Tlv {
+                tag: Tlv::SAR_MSG_REF_NUM,
+                value: self.msg_ref_num.to_be_bytes().to_vec(),
+            },
+            Tlv {
+                tag: Tlv::SAR_TOTAL_SEGMENTS,
+                value: vec![self.total_segments],
+            },
+            Tlv {
+                tag: Tlv::SAR_SEGMENT_SEQNUM,
+                value: vec![self.segment_seqnum],
+            },
+        ]
+    }
+}
+
+/// Values of the common tags. For the others, set `tag` and `value`.
+impl Tlv {
+    /// `message_payload` (§5.3.2.32): the content of a message, instead of
+    /// `short_message`.
+    pub fn message_payload(content: impl Into<Vec<u8>>) -> Self {
+        Self {
+            tag: Self::MESSAGE_PAYLOAD,
+            value: content.into(),
+        }
+    }
+
+    /// `receipted_message_id` (§5.3.2.12): the message that a receipt is about.
+    /// Adds the final NUL.
+    pub fn receipted_message_id(message_id: &str) -> Self {
+        Self {
+            tag: Self::RECEIPTED_MESSAGE_ID,
+            value: [message_id.as_bytes(), b"\0"].concat(),
+        }
+    }
+
+    /// `sc_interface_version` (§5.3.2.25): the version that an SMSC supports, in
+    /// its bind response.
+    pub fn sc_interface_version(version: SmppVersion) -> Self {
+        Self {
+            tag: Self::SC_INTERFACE_VERSION,
+            value: vec![version.interface_version()],
         }
     }
 }

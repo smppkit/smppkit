@@ -1,6 +1,6 @@
 //! Delivery receipt parsing, on the text and TLV variants SMSCs send.
 
-use smppkit::codec::{SubmitSm, Tlv};
+use smppkit::codec::{EsmClass, SubmitSm, Tlv};
 use smppkit::receipt::{DeliveryReceipt, MessageState};
 
 const TEXT: &[u8] = b"id:0123456789 sub:001 dlvrd:001 submit date:2612271502 \
@@ -8,7 +8,7 @@ done date:2612271503 stat:DELIVRD err:000 text:Hello id:9 stat:EXPIRED";
 
 fn deliver(esm_class: u8, text: &[u8], tlvs: Vec<Tlv>) -> SubmitSm {
     SubmitSm {
-        esm_class,
+        esm_class: EsmClass(esm_class),
         short_message: text.to_vec(),
         tlvs,
         ..Default::default()
@@ -157,7 +157,7 @@ fn written_receipt() {
     assert_eq!(receipt.to_text(), TEXT);
 
     let sm = receipt.to_deliver_sm(&message);
-    assert_eq!(sm.esm_class, 0x04);
+    assert_eq!(sm.esm_class, EsmClass(0x04));
     assert_eq!((sm.source_addr_ton, sm.source_addr_npi), (1, 1));
     assert_eq!(sm.source_addr, "33600000000");
     assert_eq!((sm.dest_addr_ton, sm.dest_addr_npi), (5, 0));

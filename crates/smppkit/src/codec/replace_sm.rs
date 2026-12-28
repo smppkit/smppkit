@@ -2,7 +2,7 @@
 //! [`HeaderOnlyBody`](super::HeaderOnlyBody).
 
 use super::{
-    CommandId, CommandStatus, DecodeError, EncodeError,
+    CommandId, CommandStatus, DecodeError, EncodeError, RegisteredDelivery,
     buf::{Reader, write_cstr, write_short_message},
     header::write_pdu,
 };
@@ -30,7 +30,7 @@ pub struct ReplaceSm {
     /// New validity period (§5.2.16). Empty keeps the original one.
     pub validity_period: String,
     /// Delivery receipt and acknowledgement request flags (§5.2.17).
-    pub registered_delivery: u8,
+    pub registered_delivery: RegisteredDelivery,
     /// Pre-defined message number. `0` means not used (§5.2.20).
     pub sm_default_msg_id: u8,
     /// New content of the message (§5.2.22). Max 254 bytes.
@@ -50,7 +50,7 @@ impl ReplaceSm {
             source_addr: r.read_cstr("source_addr")?,
             schedule_delivery_time: r.read_cstr("schedule_delivery_time")?,
             validity_period: r.read_cstr("validity_period")?,
-            registered_delivery: r.read_u8("registered_delivery")?,
+            registered_delivery: RegisteredDelivery(r.read_u8("registered_delivery")?),
             sm_default_msg_id: r.read_u8("sm_default_msg_id")?,
             short_message: r.read_short_message()?,
         };
@@ -73,7 +73,7 @@ impl ReplaceSm {
             16,
         )?;
         write_cstr(&mut body, "validity_period", &self.validity_period, 16)?;
-        body.extend([self.registered_delivery, self.sm_default_msg_id]);
+        body.extend([self.registered_delivery.0, self.sm_default_msg_id]);
         write_short_message(&mut body, &self.short_message)?;
         write_pdu(
             out,

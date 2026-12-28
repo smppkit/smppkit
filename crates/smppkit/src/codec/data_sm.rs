@@ -1,7 +1,8 @@
 //! `data_sm` (§4.7.1) and `data_sm_resp` (§4.7.2).
 
 use super::{
-    CommandId, CommandStatus, DecodeError, EncodeError, SubmitSm, Tlv,
+    CommandId, CommandStatus, DataCoding, DecodeError, EncodeError, EsmClass, RegisteredDelivery,
+    SubmitSm, Tlv,
     buf::{Reader, write_cstr},
     header::write_pdu,
 };
@@ -35,11 +36,11 @@ pub struct DataSm {
     /// Destination address (§5.2.9). Max 64 chars, more than in `submit_sm`.
     pub destination_addr: String,
     /// Encoding/delivery characteristics of the message (§5.2.12).
-    pub esm_class: u8,
+    pub esm_class: EsmClass,
     /// Delivery receipt and acknowledgement request flags (§5.2.17).
-    pub registered_delivery: u8,
+    pub registered_delivery: RegisteredDelivery,
     /// Data coding scheme (§5.2.19).
-    pub data_coding: u8,
+    pub data_coding: DataCoding,
     /// Optional TLV parameters (§5.3), including the content.
     pub tlvs: Vec<Tlv>,
 }
@@ -57,10 +58,7 @@ impl DataSm {
         Self {
             source_addr: source_addr.into(),
             destination_addr: destination_addr.into(),
-            tlvs: vec![Tlv {
-                tag: Tlv::MESSAGE_PAYLOAD,
-                value: payload.into(),
-            }],
+            tlvs: vec![Tlv::message_payload(payload)],
             ..Self::default()
         }
     }
@@ -78,9 +76,9 @@ impl DataSm {
             dest_addr_ton: r.read_u8("dest_addr_ton")?,
             dest_addr_npi: r.read_u8("dest_addr_npi")?,
             destination_addr: r.read_cstr("destination_addr")?,
-            esm_class: r.read_u8("esm_class")?,
-            registered_delivery: r.read_u8("registered_delivery")?,
-            data_coding: r.read_u8("data_coding")?,
+            esm_class: EsmClass(r.read_u8("esm_class")?),
+            registered_delivery: RegisteredDelivery(r.read_u8("registered_delivery")?),
+            data_coding: DataCoding(r.read_u8("data_coding")?),
             tlvs: r.read_tlvs()?,
         })
     }
@@ -95,7 +93,11 @@ impl DataSm {
         write_cstr(&mut body, "source_addr", &self.source_addr, 64)?;
         body.extend([self.dest_addr_ton, self.dest_addr_npi]);
         write_cstr(&mut body, "destination_addr", &self.destination_addr, 64)?;
-        body.extend([self.esm_class, self.registered_delivery, self.data_coding]);
+        body.extend([
+            self.esm_class.0,
+            self.registered_delivery.0,
+            self.data_coding.0,
+        ]);
         for tlv in &self.tlvs {
             tlv.encode(&mut body)?;
         }

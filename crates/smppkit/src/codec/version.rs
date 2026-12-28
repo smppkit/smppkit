@@ -56,11 +56,12 @@ impl BindResp {
     /// Without that TLV, the ESME should assume that the SMSC does not support
     /// optional parameters (§3.4): this returns [`SmppVersion::V3_3`].
     pub fn version(&self) -> SmppVersion {
-        self.announced_version().unwrap_or(SmppVersion::V3_3)
+        self.sc_interface_version().unwrap_or(SmppVersion::V3_3)
     }
 
-    /// Same, or `None` without a usable `sc_interface_version` TLV.
-    pub(crate) fn announced_version(&self) -> Option<SmppVersion> {
+    /// Value of the `sc_interface_version` TLV (§5.3.2.25), or `None` if it is
+    /// missing or empty. Unlike [`BindResp::version`], it assumes nothing.
+    pub fn sc_interface_version(&self) -> Option<SmppVersion> {
         self.tlvs
             .iter()
             .find(|t| t.tag == Tlv::SC_INTERFACE_VERSION)
@@ -97,5 +98,11 @@ mod tests {
         assert_eq!(resp(vec![tlv(&[])]).version(), SmppVersion::V3_3);
         assert_eq!(resp(vec![tlv(&[0x33])]).version(), SmppVersion::V3_3);
         assert_eq!(resp(vec![tlv(&[0x34])]).version(), SmppVersion::V3_4);
+
+        assert_eq!(resp(vec![]).sc_interface_version(), None);
+        for version in [SmppVersion::V3_3, SmppVersion::V3_4] {
+            let resp = resp(vec![Tlv::sc_interface_version(version)]);
+            assert_eq!(resp.sc_interface_version(), Some(version));
+        }
     }
 }

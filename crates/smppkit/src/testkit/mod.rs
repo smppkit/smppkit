@@ -52,8 +52,8 @@ use tokio::time::sleep;
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
 use crate::codec::{
-    BindResp, CommandStatus, DataSm, DataSmResp, DecodeError, EncodeError, HeaderOnlyBody,
-    MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
+    BindResp, CommandStatus, DataCoding, DataSm, DataSmResp, DecodeError, EncodeError, EsmClass,
+    HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
 use crate::privacy::mask_receipt_text;
 use crate::receipt::format_date;
@@ -86,11 +86,11 @@ pub struct SubmittedMessage {
     pub dest_addr_npi: u8,
     /// Destination address.
     pub destination_addr: String,
-    /// `esm_class` of the message. With `0x40`, `short_message` starts
-    /// with a user data header.
-    pub esm_class: u8,
+    /// `esm_class` of the message. With [`EsmClass::UDHI`],
+    /// `short_message` starts with a user data header.
+    pub esm_class: EsmClass,
     /// `data_coding` of the message: encoding of `short_message`.
-    pub data_coding: u8,
+    pub data_coding: DataCoding,
     /// Content: `short_message` of a `submit_sm`, `message_payload` TLV of a
     /// `data_sm`.
     pub short_message: Vec<u8>,
@@ -504,7 +504,7 @@ impl MockSmsc {
         )
         .source_ton_npi(msg.dest_addr_ton, msg.dest_addr_npi)
         .dest_ton_npi(msg.source_addr_ton, msg.source_addr_npi);
-        deliver.esm_class = 0x04; // delivery receipt (§5.2.12)
+        deliver.esm_class = EsmClass::DELIVERY_RECEIPT;
         let receipt = if msg.data_sm {
             Pdu::DataSm(data_sm_receipt(message_id, deliver))
         } else {
@@ -806,10 +806,7 @@ fn accept(
 fn bind_resp(version: SmppVersion) -> BindResp {
     let mut tlvs = vec![];
     if version.supports_tlvs() {
-        tlvs.push(Tlv {
-            tag: Tlv::SC_INTERFACE_VERSION,
-            value: vec![version.interface_version()],
-        });
+        tlvs.push(Tlv::sc_interface_version(version));
     }
     BindResp {
         system_id: "MockSMSC".to_owned(),
@@ -826,18 +823,12 @@ fn data_sm_receipt(message_id: &str, deliver: SubmitSm) -> DataSm {
         dest_addr_npi: deliver.dest_addr_npi,
         esm_class: deliver.esm_class,
         tlvs: vec![
-            Tlv {
-                tag: Tlv::RECEIPTED_MESSAGE_ID,
-                value: [message_id.as_bytes(), b"\0"].concat(),
-            },
+            Tlv::receipted_message_id(message_id),
             Tlv {
                 tag: Tlv::MESSAGE_STATE,
                 value: vec![2], // DELIVERED (§5.2.28)
             },
-            Tlv {
-                tag: Tlv::MESSAGE_PAYLOAD,
-                value: deliver.short_message,
-            },
+            Tlv::message_payload(deliver.short_message),
         ],
         ..DataSm::new(deliver.source_addr, deliver.destination_addr, "")
     }

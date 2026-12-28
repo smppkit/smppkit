@@ -15,6 +15,9 @@
 - `Client::messages_per_second` limits the rate of the client, without bursts (#47).
 - After `ESME_RTHROTTLED`, the client stops sending messages for one second. `Client::throttle_pause` changes or removes this pause (#47).
 - **Breaking**: `ClientError` is `#[non_exhaustive]`: a `match` needs a `_` arm (#47).
+- **Breaking**: `esm_class`, `registered_delivery` and `data_coding` have a type instead of `u8`: `EsmClass`, `RegisteredDelivery` and `DataCoding`, with a constant for each value of the spec, such as `EsmClass::UDHI`. Any other value is kept: `DataCoding(0xF0)`. To update your code, wrap a number in the type, or read it with `.0`. `SubmitSm::registered_delivery(1)` still works. This also changes `TextPart`, `testkit::SubmittedMessage`, `Encoding::data_coding` and `Encoding::from_data_coding` (#45).
+- Common TLVs are typed: `SubmitSm::sar`, `receipted_message_id` and `message_state`, and `BindResp::sc_interface_version` read them, `Sar::to_tlvs`, `Tlv::message_payload`, `receipted_message_id`, `message_state` and `sc_interface_version` create them. `SubmitSm::tlv_value` gives the raw value of any tag (#45).
+- `MessageState::from_code` and `MessageState::code` convert a state from and to its number (#45).
 - `DeliveryReceipt::new`, `to_text` and `to_deliver_sm` create a receipt, and `receipt::format_date` its dates (#101).
 - `Pdu::command_id` gives the `command_id` of any PDU (#100).
 - Internal: the decoder is fuzzed, every week in CI and by hand with `cargo fuzz` (#12).

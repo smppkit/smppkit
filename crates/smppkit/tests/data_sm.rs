@@ -3,7 +3,10 @@
 mod common;
 
 use common::{check_text_limit, check_wire, with_body};
-use smppkit::codec::{CommandStatus, DataSm, DataSmResp, EncodeError, Pdu, SubmitSm, Tlv};
+use smppkit::codec::{
+    CommandStatus, DataCoding, DataSm, DataSmResp, EncodeError, EsmClass, Pdu, RegisteredDelivery,
+    SubmitSm, Tlv,
+};
 
 #[rustfmt::skip]
 const DATA_SM: &[u8] = &[
@@ -57,9 +60,9 @@ fn data_sm_wire() {
         dest_addr_ton: 1,
         dest_addr_npi: 2,
         destination_addr: "456".into(),
-        esm_class: 0x40,
-        registered_delivery: 5,
-        data_coding: 8,
+        esm_class: EsmClass(0x40),
+        registered_delivery: RegisteredDelivery(5),
+        data_coding: DataCoding(8),
         tlvs: vec![
             tlv(Tlv::MESSAGE_PAYLOAD, b"hi"),
             tlv(Tlv::MORE_MESSAGES_TO_SEND, b""),
@@ -143,9 +146,9 @@ fn converts_to_submit_sm() {
             dest_addr_ton: 1,
             dest_addr_npi: 2,
             destination_addr: "456".into(),
-            esm_class: 0x40,
-            registered_delivery: 5,
-            data_coding: 8,
+            esm_class: EsmClass(0x40),
+            registered_delivery: RegisteredDelivery(5),
+            data_coding: DataCoding(8),
             tlvs: vec![
                 tlv(Tlv::MESSAGE_PAYLOAD, b"hi"),
                 tlv(Tlv::MORE_MESSAGES_TO_SEND, b""),

@@ -53,7 +53,7 @@ impl Handler for MySmsc {
             message.content().len(),
             message.destination_addr
         );
-        if message.registered_delivery != 0 {
+        if message.registered_delivery.wants_receipt() {
             let _ = self.submitted.send(Submitted {
                 system_id: session.system_id().to_owned(),
                 message_id: id.to_string(),

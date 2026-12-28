@@ -54,7 +54,7 @@
 #![cfg_attr(feature = "client", doc = "```no_run")]
 #![cfg_attr(not(feature = "client"), doc = "```ignore")]
 //! use smppkit::client::Client;
-//! use smppkit::codec::SubmitSm;
+//! use smppkit::codec::{RegisteredDelivery, SubmitSm};
 //!
 //! # #[tokio::main] async fn main() -> Result<(), smppkit::client::ClientError> {
 //! let session = Client::connect("127.0.0.1:2775")
@@ -63,7 +63,8 @@
 //!     .await?;
 //! let delivers = session.delivers();
 //!
-//! let message = SubmitSm::new("12345", "33600000000", b"Hello").registered_delivery(1);
+//! let message = SubmitSm::new("12345", "33600000000", b"Hello")
+//!     .registered_delivery(RegisteredDelivery::RECEIPT);
 //! let response = session.submit(message).await?;
 //! println!("submitted: {}", response.message_id);
 //!

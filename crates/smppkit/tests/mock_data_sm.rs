@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use smppkit::client::{Client, ClientError, Session};
 use smppkit::codec::{
-    BindBody, CommandStatus, DataSm, DataSmResp, DeliverSmResp, Pdu, SmppVersion, SubmitSm, Tlv,
+    BindBody, CommandStatus, DataSm, DataSmResp, DeliverSmResp, EsmClass, Pdu, RegisteredDelivery,
+    SmppVersion, SubmitSm, Tlv,
 };
 use smppkit::receipt::MessageState;
 use smppkit::testkit::{MockError, MockEvent, MockEvents, MockSmsc};
@@ -18,7 +19,7 @@ fn data(text: &str) -> DataSm {
         source_addr_ton: 5,
         dest_addr_ton: 1,
         dest_addr_npi: 1,
-        registered_delivery: 1,
+        registered_delivery: RegisteredDelivery(1),
         ..DataSm::new("MyShop", "33600000000", text)
     }
 }
@@ -76,7 +77,7 @@ async fn a_data_sm_gets_its_receipt_in_a_data_sm() {
     let Pdu::DataSm(sent) = next_receipt(&mut events).await else {
         panic!("expected a data_sm");
     };
-    assert_eq!(sent.esm_class, 0x04);
+    assert_eq!(sent.esm_class, EsmClass(0x04));
     assert_eq!(
         (sent.source_addr_ton, sent.source_addr_npi, sent.source_addr),
         (1, 1, "33600000000".into())

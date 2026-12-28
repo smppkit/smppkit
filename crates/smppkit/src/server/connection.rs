@@ -178,10 +178,7 @@ where
                 if let Ok((slot, window)) = result {
                     system_id.clone_from(&config.system_id);
                     if request.version.supports_tlvs() {
-                        tlvs.push(Tlv {
-                            tag: Tlv::SC_INTERFACE_VERSION,
-                            value: vec![SmppVersion::V3_4.interface_version()],
-                        });
+                        tlvs.push(Tlv::sc_interface_version(SmppVersion::V3_4));
                     }
                     bound = Some(Bound {
                         info: SessionInfo {

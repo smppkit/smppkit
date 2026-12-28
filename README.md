@@ -27,7 +27,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ```rust
 use smppkit::client::Client;
-use smppkit::codec::SubmitSm;
+use smppkit::codec::{RegisteredDelivery, SubmitSm};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -38,7 +38,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let delivers = session.delivers();
 
     // One part per SMS, in the right encoding.
-    let message = SubmitSm::new("12345", "33600000000", "").registered_delivery(1);
+    let message = SubmitSm::new("12345", "33600000000", "")
+        .registered_delivery(RegisteredDelivery::RECEIPT);
     for part in message.split_text("It works, even with emoji 🎉", 1)? {
         let response = session.submit(part).await?;
         println!("submitted: {}", response.message_id);

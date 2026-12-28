@@ -1,6 +1,6 @@
 //! Text encoding and long message splitting.
 
-use smppkit::codec::SubmitSm;
+use smppkit::codec::{DataCoding, EsmClass, RegisteredDelivery, SubmitSm};
 use smppkit::text::{Encoding, TextError, split};
 
 /// Joins the parts back, checking every header on the way.
@@ -10,10 +10,10 @@ fn join(text: &str) -> (usize, String) {
     let mut out = String::new();
     for (i, part) in parts.iter().enumerate() {
         let body = if total == 1 {
-            assert_eq!(part.esm_class, 0);
+            assert_eq!(part.esm_class, EsmClass(0));
             &part.short_message[..]
         } else {
-            assert_eq!(part.esm_class, 0x40);
+            assert_eq!(part.esm_class, EsmClass(0x40));
             let header = [0x05, 0x00, 0x03, 0xAB, total as u8, i as u8 + 1];
             assert_eq!(part.short_message[..6], header);
             &part.short_message[6..]
@@ -32,7 +32,7 @@ fn join(text: &str) -> (usize, String) {
 fn gsm_wire_bytes() {
     let parts = split("é@à €[", 0).unwrap();
     assert_eq!(parts.len(), 1);
-    assert_eq!(parts[0].data_coding, 0x00);
+    assert_eq!(parts[0].data_coding, DataCoding(0x00));
     #[rustfmt::skip]
     assert_eq!(parts[0].short_message, [
         0x05,       // é
@@ -47,7 +47,7 @@ fn gsm_wire_bytes() {
 #[test]
 fn ucs2_wire_bytes() {
     let parts = split("ê😀", 0).unwrap();
-    assert_eq!(parts[0].data_coding, 0x08);
+    assert_eq!(parts[0].data_coding, DataCoding(0x08));
     #[rustfmt::skip]
     assert_eq!(parts[0].short_message, [
         0x00, 0xEA,             // ê
@@ -123,20 +123,26 @@ fn decode_never_fails() {
 fn split_text_keeps_the_other_fields() {
     let template = SubmitSm {
         destination_addr: "33600000000".into(),
-        registered_delivery: 1,
-        esm_class: 0x03,
+        registered_delivery: RegisteredDelivery(1),
+        esm_class: EsmClass(0x03),
         ..Default::default()
     };
     let one = template.split_text("hi", 7).unwrap();
     assert_eq!(one.len(), 1);
-    assert_eq!((one[0].esm_class, one[0].data_coding), (0x03, 0x00));
+    assert_eq!(
+        (one[0].esm_class, one[0].data_coding),
+        (EsmClass(0x03), DataCoding(0x00))
+    );
 
     let two = template.split_text(&"ê".repeat(80), 7).unwrap();
     assert_eq!(two.len(), 2);
     for part in &two {
-        assert_eq!((part.esm_class, part.data_coding), (0x43, 0x08));
+        assert_eq!(
+            (part.esm_class, part.data_coding),
+            (EsmClass(0x43), DataCoding(0x08))
+        );
         assert_eq!(part.destination_addr, "33600000000");
-        assert_eq!(part.registered_delivery, 1);
+        assert_eq!(part.registered_delivery, RegisteredDelivery(1));
         part.encode(1, &mut Vec::new()).unwrap();
     }
 }

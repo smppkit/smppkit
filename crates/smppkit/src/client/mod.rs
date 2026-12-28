@@ -9,7 +9,7 @@
 //!
 //! ```no_run
 //! use smppkit::client::Client;
-//! use smppkit::codec::SubmitSm;
+//! use smppkit::codec::{RegisteredDelivery, SubmitSm};
 //!
 //! # #[tokio::main] async fn main() -> Result<(), smppkit::client::ClientError> {
 //! let session = Client::connect("127.0.0.1:2775")
@@ -19,7 +19,8 @@
 //!
 //! let delivers = session.delivers();
 //!
-//! let message = SubmitSm::new("12345", "447700900000", b"Hello").registered_delivery(1);
+//! let message = SubmitSm::new("12345", "447700900000", b"Hello")
+//!     .registered_delivery(RegisteredDelivery::RECEIPT);
 //! let resp = session.submit(message).await?;
 //! println!("message_id: {}", resp.message_id);
 //!
@@ -678,17 +679,17 @@ impl Session {
     /// SMSCs better. The content of a `data_sm` is a TLV, so a session that does
     /// not support them refuses it: see [`Client::assume_smsc_version`].
     ///
-    /// Set `registered_delivery` to 1 to ask for a receipt. It comes from
+    /// Set `registered_delivery` to ask for a receipt. It comes from
     /// [`Session::delivers`], whether the SMSC sends it as a `data_sm` or as a
     /// `deliver_sm`.
     ///
     /// ```no_run
     /// # use smppkit::client::{ClientError, Session};
-    /// use smppkit::codec::DataSm;
+    /// use smppkit::codec::{DataSm, RegisteredDelivery};
     ///
     /// # async fn example(session: Session) -> Result<(), ClientError> {
     /// let message = DataSm {
-    ///     registered_delivery: 1,
+    ///     registered_delivery: RegisteredDelivery::RECEIPT,
     ///     ..DataSm::new("12345", "33600000000", b"Hello")
     /// };
     /// let resp = session.submit_data(message).await?;
@@ -850,7 +851,7 @@ impl Bind {
 
         let (link, queue) = Link::new(LinkSettings {
             version: config.version.min(
-                resp.announced_version()
+                resp.sc_interface_version()
                     .unwrap_or(config.assumed_smsc_version),
             ),
             max_pdu_len: config.max_pdu_len,
