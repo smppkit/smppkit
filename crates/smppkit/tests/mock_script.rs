@@ -273,3 +273,20 @@ async fn unbind_failures() {
     }
     assert_eq!(answers, [CommandStatus::ESME_RSYSERR, OK]);
 }
+
+#[tokio::test]
+async fn receipt_text_is_masked_on_demand() {
+    let smsc = MockSmsc::start().await;
+    let session = session(&smsc).await;
+    let delivers = session.delivers();
+    let id = session.submit(message("secret")).await.unwrap().message_id;
+
+    for (mask, text) in [(false, "secret"), (true, "XXXXX"), (false, "secret")] {
+        smsc.mask_receipt_text(mask);
+        smsc.deliver_receipt(&id).await.unwrap();
+        let receipt = delivers.recv().await.unwrap().delivery_receipt().unwrap();
+        assert_eq!(receipt.message_id, id);
+        assert_eq!(receipt.text.as_deref(), Some(text.as_bytes()));
+    }
+    assert_eq!(smsc.submitted()[0].short_message, b"secret");
+}

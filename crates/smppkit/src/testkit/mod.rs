@@ -55,6 +55,8 @@ use crate::codec::{
     Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
 
+use crate::privacy::mask_receipt_text;
+
 pub use script::MockRule;
 use script::{Action, Script};
 
@@ -240,6 +242,7 @@ struct MockState {
     next_conn_id: u64,
     listeners: Vec<mpsc::UnboundedSender<MockEvent>>,
     script: Script,
+    mask_receipt_text: bool,
 }
 
 impl MockState {
@@ -326,6 +329,7 @@ impl MockSmsc {
             next_conn_id: 0,
             listeners: Vec::new(),
             script: Script::default(),
+            mask_receipt_text: false,
         }));
         let bg_state = Arc::clone(&state);
         tokio::spawn(async move {
@@ -365,6 +369,14 @@ impl MockSmsc {
     /// status is not one of them.
     pub fn submitted(&self) -> Vec<SubmittedMessage> {
         self.state.lock().unwrap().submitted.clone()
+    }
+
+    /// With `true`, the next receipts carry `text:XXXXX` instead of the start of
+    /// the message, like those of an SMSC that hides contents.
+    ///
+    /// [`submitted`](Self::submitted) still gives the messages in full.
+    pub fn mask_receipt_text(&self, mask: bool) {
+        self.state.lock().unwrap().mask_receipt_text = mask;
     }
 
     /// Sends a `deliver_sm` delivery receipt to the bound ESME for the given
@@ -407,6 +419,9 @@ impl MockSmsc {
             )
             .into_bytes();
             short_message.extend(msg.short_message.iter().take(20));
+            if state.mask_receipt_text {
+                short_message = mask_receipt_text(&short_message);
+            }
 
             let mut deliver = SubmitSm::new(msg.destination_addr, msg.source_addr, short_message)
                 .source_ton_npi(1, 1)

@@ -1,4 +1,4 @@
-use smppkit::privacy::mask_number;
+use smppkit::privacy::{mask_number, mask_receipt_text};
 
 #[test]
 fn end_of_the_number_is_masked() {
@@ -35,4 +35,20 @@ fn numbers_with_letters_are_masked() {
         mask_number("33612345678/TYPE=PLMN", 5),
         "336123XXXXX/TYPE=PLMN"
     );
+}
+
+#[test]
+fn receipt_text_is_masked() {
+    let cases: [(&[u8], &[u8]); 6] = [
+        (b"id:1 err:000 text:Hello", b"id:1 err:000 text:XXXXX"),
+        // The text runs to the end, whatever it contains, in any encoding.
+        (b"id:1 Text:a id:2 text:b", b"id:1 Text:XXXXX"),
+        (b"id:1 text:\xE9\x00", b"id:1 text:XXXXX"),
+        (b"id:1 text:", b"id:1 text:"),
+        (b"id:1 stat:DELIVRD", b"id:1 stat:DELIVRD"),
+        (b"", b""),
+    ];
+    for (receipt, expected) in cases {
+        assert_eq!(mask_receipt_text(receipt), expected, "{receipt:?}");
+    }
 }

@@ -1,8 +1,8 @@
 //! `smppkit` command-line tester.
 //!
 //! - `smppkit mock [--host H] [--port P]`: run a logging mock SMSC. With
-//!   `--cert` and `--key`, over TLS. With `--mask-numbers`, the end of phone
-//!   numbers is hidden in the log.
+//!   `--cert` and `--key`, over TLS. `--mask-numbers` and `--mask-text`
+//!   hide phone numbers and message texts.
 //! - `smppkit send --host H --system-id ID --password PW --to TO --text MSG`:
 //!   bind, submit, and wait for the delivery receipt. With `--tls`, over TLS.
 
@@ -44,7 +44,6 @@ enum Cmd {
         #[arg(long, requires = "cert")]
         ca: Option<PathBuf>,
         /// Hide the last N digits of phone numbers in the log (5 without N).
-        /// Message texts are still shown.
         #[arg(
             long,
             value_name = "N",
@@ -53,6 +52,9 @@ enum Cmd {
             default_missing_value = "5"
         )]
         mask_numbers: Option<usize>,
+        /// Hide message texts in the log, and in the receipts sent to the ESME.
+        #[arg(long)]
+        mask_text: bool,
     },
     /// Bind to an SMSC, submit one message, and wait for the delivery receipt.
     Send {
@@ -109,12 +111,17 @@ async fn run(command: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             key,
             ca,
             mask_numbers,
+            mask_text,
         } => {
             let config = match cert.zip(key) {
                 Some((cert, key)) => Some(tls::server_config(&cert, &key, ca.as_deref())?),
                 None => None,
             };
-            mock::run(&host, port, config, mask_numbers.unwrap_or(0)).await
+            let mask = mock::Mask {
+                digits: mask_numbers.unwrap_or(0),
+                text: mask_text,
+            };
+            mock::run(&host, port, config, mask).await
         }
         Cmd::Send {
             host,

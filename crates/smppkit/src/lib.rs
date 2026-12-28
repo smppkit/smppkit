@@ -16,7 +16,7 @@
     not(feature = "tls"),
     doc = "| Connect over TLS | `Client::connect_tls`, with the `tls` feature |"
 )]
-//! | Hide phone numbers in your logs | [`privacy`] |
+//! | Hide phone numbers and texts in your logs | [`privacy`] |
 //! | Test your application without an SMSC | `testkit` |
 //! | Encode or decode PDUs yourself | [`codec`] |
 //!
