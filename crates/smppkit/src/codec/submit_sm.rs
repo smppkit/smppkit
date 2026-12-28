@@ -47,7 +47,10 @@ pub struct SubmitSm {
     pub source_addr_ton: u8,
     /// NPI for the source address (§5.2.6).
     pub source_addr_npi: u8,
-    /// Source address (§5.2.8). Max 20 chars.
+    /// Source address (§5.2.8). Max 20 bytes.
+    ///
+    /// A received address that is not valid UTF-8 is read as Latin-1. Encoding
+    /// always writes UTF-8, so an accent then takes two bytes.
     pub source_addr: String,
     /// TON for the destination address (§5.2.5).
     pub dest_addr_ton: u8,

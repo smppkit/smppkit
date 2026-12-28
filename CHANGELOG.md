@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `privacy::mask_number` replaces the end of a phone number with `X`, for logs. `smppkit mock --mask-numbers` does it in its log (#78).
+- `privacy::mask_receipt_text` replaces the `text:` field of a receipt with `XXXXX`. `MockSmsc::mask_receipt_text` does it in the receipts of the mock, and `smppkit mock --mask-text` in its log too (#78).
 - Every SMPP 3.4 error code and TLV tag has a named constant, and `CommandStatus::name` and `Tlv::tag_name` give the name of a raw value. `CommandStatus::from_name` does the reverse, so `smppkit mock --script` accepts every name. Error messages and the `smppkit` logs show it: `command_status=0x00000058 (ESME_RTHROTTLED)` (#45).
 - `smppkit mock --script FILE` scripts the answers of the mock from a JSON file (#40).
 - `reassembly::Reassembler` joins the parts of long incoming messages, from a UDH (8 or 16-bit reference) or the `sar_*` TLVs, in any order, with a timeout and a memory limit (#46).
@@ -11,6 +13,7 @@
 - `MockSmsc::deliver_receipt` sends the receipt to the `system_id` that submitted the message. It waits for the next bind if this ESME is disconnected (`MockEvent::ReceiptQueued`), and is sent again until acknowledged. `MockError::NoActiveSession` and `SendFailed` are gone, `SubmittedMessage` has a `system_id` (#75).
 - A client session sends and accepts PDUs of at most 4096 bytes, instead of 64 KiB: `Client::max_pdu_len` changes the limit. A longer request from the SMSC is refused with `generic_nack` and the session stays open (#82).
 - No PDU over 64 KiB can be encoded, for example with a huge `message_payload`. `EncodeError::PduTooLong` has a `max` field (#82).
+- A text field that is not valid UTF-8, such as a sender with an accent in Latin-1, is read as Latin-1. Before, the message was refused and the client closed the session. `DecodeError::InvalidUtf8` is gone (#77).
 
 ## 0.1.0 - 2026-12-27
 
