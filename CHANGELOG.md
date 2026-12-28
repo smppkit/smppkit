@@ -4,6 +4,7 @@
 
 - `privacy::mask_number` replaces the end of a phone number with `X`, for logs. `smppkit mock --mask-numbers` does it in its log (#78).
 - `privacy::mask_receipt_text` replaces the `text:` field of a receipt with `XXXXX`. `MockSmsc::mask_receipt_text` does it in the receipts of the mock, and `smppkit mock --mask-text` in its log too (#78).
+- Every SMPP 3.4 error code and TLV tag has a named constant, and `CommandStatus::name` and `Tlv::tag_name` give the name of a raw value. `CommandStatus::from_name` does the reverse, so `smppkit mock --script` accepts every name. Error messages and the `smppkit` logs show it: `command_status=0x00000058 (ESME_RTHROTTLED)` (#45).
 - `smppkit mock --script FILE` scripts the answers of the mock from a JSON file (#40).
 - `reassembly::Reassembler` joins the parts of long incoming messages, from a UDH (8 or 16-bit reference) or the `sar_*` TLVs, in any order, with a timeout and a memory limit (#46).
 - `Client::assume_smsc_version` allows TLVs with an SMSC that supports them but does not announce its version (#68).

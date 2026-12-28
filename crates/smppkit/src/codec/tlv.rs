@@ -1,5 +1,7 @@
 //! TLV (Tag-Length-Value) optional parameters (§5.3, §3.2.4).
 
+use std::fmt;
+
 use super::{DecodeError, EncodeError};
 
 /// A TLV optional parameter (§5.3).
@@ -14,26 +16,130 @@ pub struct Tlv {
     pub value: Vec<u8>,
 }
 
-impl Tlv {
-    /// Tag of `sc_interface_version`: SMPP version supported by the SMSC
-    /// (§5.3.2.25).
-    pub const SC_INTERFACE_VERSION: u16 = 0x0210;
-    /// Tag of `receipted_message_id`: message a receipt is about (§5.3.2.12).
-    pub const RECEIPTED_MESSAGE_ID: u16 = 0x001E;
-    /// Tag of `sar_msg_ref_num`: reference shared by the parts of a long message
-    /// (§5.3.2.22).
-    pub const SAR_MSG_REF_NUM: u16 = 0x020C;
-    /// Tag of `sar_total_segments`: number of parts of a long message
-    /// (§5.3.2.23).
-    pub const SAR_TOTAL_SEGMENTS: u16 = 0x020E;
-    /// Tag of `sar_segment_seqnum`: number of this part, from 1 (§5.3.2.24).
-    pub const SAR_SEGMENT_SEQNUM: u16 = 0x020F;
-    /// Tag of `message_payload`: message text too long for `short_message`
-    /// (§5.3.2.32).
-    pub const MESSAGE_PAYLOAD: u16 = 0x0424;
-    /// Tag of `message_state`: final state of a message (§5.3.2.35).
-    pub const MESSAGE_STATE: u16 = 0x0427;
+/// Defines the tag constants and [`Tlv::tag_name`] from one list, so that they
+/// cannot diverge.
+macro_rules! tags {
+    ($($(#[$doc:meta])* $name:ident = $value:literal, $spec_name:literal;)*) => {
+        impl Tlv {
+            $($(#[$doc])* pub const $name: u16 = $value;)*
 
+            /// Name of a tag in the SMPP 3.4 spec, for example `message_payload`, or
+            /// `None` for a tag it does not define (SMPP 5.0 or vendor-specific).
+            pub fn tag_name(tag: u16) -> Option<&'static str> {
+                match tag {
+                    $($value => Some($spec_name),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+tags! {
+    /// Tag of `dest_addr_subunit`: subunit of the destination device (§5.3.2.1).
+    DEST_ADDR_SUBUNIT = 0x0005, "dest_addr_subunit";
+    /// Tag of `source_addr_subunit`: subunit of the source device (§5.3.2.2).
+    SOURCE_ADDR_SUBUNIT = 0x000D, "source_addr_subunit";
+    /// Tag of `dest_network_type`: network type of the destination (§5.3.2.3).
+    DEST_NETWORK_TYPE = 0x0006, "dest_network_type";
+    /// Tag of `source_network_type`: network type of the source (§5.3.2.4).
+    SOURCE_NETWORK_TYPE = 0x000E, "source_network_type";
+    /// Tag of `dest_bearer_type`: bearer type of the destination (§5.3.2.5).
+    DEST_BEARER_TYPE = 0x0007, "dest_bearer_type";
+    /// Tag of `source_bearer_type`: bearer type of the source (§5.3.2.6).
+    SOURCE_BEARER_TYPE = 0x000F, "source_bearer_type";
+    /// Tag of `dest_telematics_id`: telematics identifier of the destination (§5.3.2.7).
+    DEST_TELEMATICS_ID = 0x0008, "dest_telematics_id";
+    /// Tag of `source_telematics_id`: telematics identifier of the source (§5.3.2.8).
+    SOURCE_TELEMATICS_ID = 0x0010, "source_telematics_id";
+    /// Tag of `qos_time_to_live`: how long to keep the message, in seconds (§5.3.2.9).
+    QOS_TIME_TO_LIVE = 0x0017, "qos_time_to_live";
+    /// Tag of `payload_type`: type of the payload, for example WCMP (§5.3.2.10).
+    PAYLOAD_TYPE = 0x0019, "payload_type";
+    /// Tag of `additional_status_info_text`: text explaining the status of a response (§5.3.2.11).
+    ADDITIONAL_STATUS_INFO_TEXT = 0x001D, "additional_status_info_text";
+    /// Tag of `receipted_message_id`: message a receipt is about (§5.3.2.12).
+    RECEIPTED_MESSAGE_ID = 0x001E, "receipted_message_id";
+    /// Tag of `ms_msg_wait_facilities`: message waiting indicator on the phone (§5.3.2.13).
+    MS_MSG_WAIT_FACILITIES = 0x0030, "ms_msg_wait_facilities";
+    /// Tag of `privacy_indicator`: privacy level of the message (§5.3.2.14).
+    PRIVACY_INDICATOR = 0x0201, "privacy_indicator";
+    /// Tag of `source_subaddress`: subaddress of the source (§5.3.2.15).
+    SOURCE_SUBADDRESS = 0x0202, "source_subaddress";
+    /// Tag of `dest_subaddress`: subaddress of the destination (§5.3.2.16).
+    DEST_SUBADDRESS = 0x0203, "dest_subaddress";
+    /// Tag of `user_message_reference`: reference chosen by the ESME (§5.3.2.17).
+    USER_MESSAGE_REFERENCE = 0x0204, "user_message_reference";
+    /// Tag of `user_response_code`: response code set by the user (§5.3.2.18).
+    USER_RESPONSE_CODE = 0x0205, "user_response_code";
+    /// Tag of `language_indicator`: language of the message (§5.3.2.19).
+    LANGUAGE_INDICATOR = 0x020D, "language_indicator";
+    /// Tag of `source_port`: application port of the source (§5.3.2.20).
+    SOURCE_PORT = 0x020A, "source_port";
+    /// Tag of `destination_port`: application port of the destination (§5.3.2.21).
+    DESTINATION_PORT = 0x020B, "destination_port";
+    /// Tag of `sar_msg_ref_num`: reference shared by the parts of a long message (§5.3.2.22).
+    SAR_MSG_REF_NUM = 0x020C, "sar_msg_ref_num";
+    /// Tag of `sar_total_segments`: number of parts of a long message (§5.3.2.23).
+    SAR_TOTAL_SEGMENTS = 0x020E, "sar_total_segments";
+    /// Tag of `sar_segment_seqnum`: number of this part, from 1 (§5.3.2.24).
+    SAR_SEGMENT_SEQNUM = 0x020F, "sar_segment_seqnum";
+    /// Tag of `sc_interface_version`: SMPP version supported by the SMSC (§5.3.2.25).
+    SC_INTERFACE_VERSION = 0x0210, "sc_interface_version";
+    /// Tag of `display_time`: how the phone displays the message (§5.3.2.26).
+    DISPLAY_TIME = 0x1201, "display_time";
+    /// Tag of `ms_validity`: validity of the message on the phone (§5.3.2.27).
+    MS_VALIDITY = 0x1204, "ms_validity";
+    /// Tag of `dpf_result`: whether the delivery pending flag was set (§5.3.2.28).
+    DPF_RESULT = 0x0420, "dpf_result";
+    /// Tag of `set_dpf`: asks to set the delivery pending flag (§5.3.2.29).
+    SET_DPF = 0x0421, "set_dpf";
+    /// Tag of `ms_availability_status`: availability of the phone (§5.3.2.30).
+    MS_AVAILABILITY_STATUS = 0x0422, "ms_availability_status";
+    /// Tag of `network_error_code`: error code from the network (§5.3.2.31).
+    NETWORK_ERROR_CODE = 0x0423, "network_error_code";
+    /// Tag of `message_payload`: message text too long for `short_message` (§5.3.2.32).
+    MESSAGE_PAYLOAD = 0x0424, "message_payload";
+    /// Tag of `delivery_failure_reason`: why the delivery failed (§5.3.2.33).
+    DELIVERY_FAILURE_REASON = 0x0425, "delivery_failure_reason";
+    /// Tag of `more_messages_to_send`: more messages follow for the same destination (§5.3.2.34).
+    MORE_MESSAGES_TO_SEND = 0x0426, "more_messages_to_send";
+    /// Tag of `message_state`: final state of a message (§5.3.2.35).
+    MESSAGE_STATE = 0x0427, "message_state";
+    /// Tag of `callback_num`: number to call back (§5.3.2.36).
+    CALLBACK_NUM = 0x0381, "callback_num";
+    /// Tag of `callback_num_pres_ind`: presentation and screening of the callback number (§5.3.2.37).
+    CALLBACK_NUM_PRES_IND = 0x0302, "callback_num_pres_ind";
+    /// Tag of `callback_num_atag`: text shown with the callback number (§5.3.2.38).
+    CALLBACK_NUM_ATAG = 0x0303, "callback_num_atag";
+    /// Tag of `number_of_messages`: number of messages in the mailbox (§5.3.2.39).
+    NUMBER_OF_MESSAGES = 0x0304, "number_of_messages";
+    /// Tag of `sms_signal`: alert signal of the phone (§5.3.2.40).
+    SMS_SIGNAL = 0x1203, "sms_signal";
+    /// Tag of `alert_on_message_delivery`: asks the phone to alert the user (§5.3.2.41).
+    ALERT_ON_MESSAGE_DELIVERY = 0x130C, "alert_on_message_delivery";
+    /// Tag of `its_reply_type`: how the user replies in an interactive session (§5.3.2.42).
+    ITS_REPLY_TYPE = 0x1380, "its_reply_type";
+    /// Tag of `its_session_info`: session information of an interactive session (§5.3.2.43).
+    ITS_SESSION_INFO = 0x1383, "its_session_info";
+    /// Tag of `ussd_service_op`: USSD service operation (§5.3.2.44).
+    USSD_SERVICE_OP = 0x0501, "ussd_service_op";
+}
+
+/// Displays a tag with its name when it has one: `0x0424 (message_payload)`.
+pub(crate) struct DisplayTag(pub(crate) u16);
+
+impl fmt::Display for DisplayTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "0x{:04X}", self.0)?;
+        match Tlv::tag_name(self.0) {
+            Some(name) => write!(f, " ({name})"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Tlv {
     /// Decodes one TLV record from the start of `buf`.
     ///
     /// Returns `(tlv, remaining)` where `remaining` is the slice after the
@@ -87,7 +193,7 @@ impl Tlv {
 mod tests {
     use super::*;
 
-    // tag=0x020B (receipted_message_id), length=3, value=[0x41, 0x42, 0x43] ("ABC")
+    // tag=0x020B (destination_port), length=3, value=[0x41, 0x42, 0x43] ("ABC")
     const WIRE: &[u8] = &[
         0x02, 0x0B, // tag
         0x00, 0x03, // length
@@ -192,7 +298,10 @@ mod tests {
     #[test]
     fn error_message_names_the_tag() {
         let err = Tlv::decode_all(&WIRE[..5]).unwrap_err();
-        assert_eq!(err.to_string(), "TLV 0x020B is truncated");
+        assert_eq!(
+            err.to_string(),
+            "TLV 0x020B (destination_port) is truncated"
+        );
     }
 
     #[test]
@@ -202,5 +311,24 @@ mod tests {
             // decode_one on a truncated second TLV propagates the error
             let _ = Tlv::decode_all(&wire[..len]);
         }
+    }
+
+    #[test]
+    fn tag_names() {
+        for (tag, name) in [
+            (0x0005, "dest_addr_subunit"),
+            (0x0424, "message_payload"),
+            (0x1383, "its_session_info"),
+        ] {
+            assert_eq!(Tlv::tag_name(tag), Some(name));
+        }
+        // SMPP 5.0 (congestion_state), then vendor-specific (0x1400 to 0x3FFF).
+        assert_eq!(Tlv::tag_name(0x0428), None);
+        assert_eq!(Tlv::tag_name(0x1400), None);
+    }
+
+    #[test]
+    fn unnamed_tag_is_displayed_as_a_number() {
+        assert_eq!(DisplayTag(0x1400).to_string(), "0x1400");
     }
 }
