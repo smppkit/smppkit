@@ -115,6 +115,10 @@ smppkit send --host 127.0.0.1 --system-id esme --password secret --to 3360000000
 
 Type `receipt 1` in the first one to send the delivery receipt.
 
+To share its log without personal data, use `smppkit mock --mask-numbers --mask-text`:
+`33612345678` becomes `336123XXXXX`, and texts become `XXXXX`, also in the `text:`
+field of the receipts it sends. For your own logs, see `smppkit::privacy`.
+
 To replay failures with an application in any language, give the mock a script:
 `smppkit mock --script failures.json`.
 

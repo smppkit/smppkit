@@ -13,16 +13,28 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use smppkit::codec::{Pdu, SubmitSm};
+use smppkit::privacy::{mask_number, mask_receipt_text};
+use smppkit::receipt::DeliveryReceipt;
 use smppkit::testkit::{MockEvent, MockSmsc};
 use smppkit::text::Encoding;
 use smppkit::tokio_rustls::rustls::ServerConfig;
 
 use crate::script::Script;
 
+/// What to hide in the log.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Mask {
+    /// How many digits at the end of phone numbers.
+    pub digits: usize,
+    /// Message texts, also in the receipts sent to the ESME.
+    pub text: bool,
+}
+
 pub async fn run(
     host: &str,
     port: u16,
     tls: Option<Arc<ServerConfig>>,
+    mask: Mask,
     script: Option<Script>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let addr = format!("{host}:{port}");
@@ -30,6 +42,7 @@ pub async fn run(
         Some(config) => (MockSmsc::start_tls_on(addr, config).await?, " (TLS)"),
         None => (MockSmsc::start_on(addr).await?, ""),
     };
+    smsc.mask_receipt_text(mask.text);
     if let Some(script) = &script {
         script.apply(&smsc);
     }
@@ -48,7 +61,7 @@ pub async fn run(
                 Ok(Some(line)) => handle_stdin(&line, &smsc).await,
                 _ => return Ok(()), // stdin closed
             },
-            Some(event) = events.recv() => println!("{}", describe(&event)),
+            Some(event) = events.recv() => println!("{}", describe(&event, mask)),
         }
     }
 }
@@ -77,14 +90,16 @@ async fn handle_stdin(line: &str, smsc: &MockSmsc) {
 
 /// One log line per event (two for an accepted `submit_sm`). Never prints
 /// passwords.
-fn describe(event: &MockEvent) -> String {
+fn describe(event: &MockEvent, mask: Mask) -> String {
     match event {
         MockEvent::Connected { peer } => format!("[{peer}] connected"),
-        MockEvent::Received { peer, pdu, .. } => format!("[{peer}] ← {}", describe_pdu(pdu)),
+        MockEvent::Received { peer, pdu, .. } => {
+            format!("[{peer}] ← {}", describe_pdu(pdu, mask))
+        }
         MockEvent::Sent {
             peer, pdu, status, ..
         } => {
-            let mut line = format!("[{peer}] → {}", describe_pdu(pdu));
+            let mut line = format!("[{peer}] → {}", describe_pdu(pdu, mask));
             if !status.is_ok() {
                 line += &format!("  command_status={status}");
             } else if let Pdu::SubmitSmResp(r) = pdu {
@@ -110,7 +125,7 @@ fn describe(event: &MockEvent) -> String {
     }
 }
 
-fn describe_pdu(pdu: &Pdu) -> String {
+fn describe_pdu(pdu: &Pdu, mask: Mask) -> String {
     match pdu {
         Pdu::BindTransmitter(b) => format!("bind_transmitter  system_id={:?}", b.system_id),
         Pdu::BindReceiver(b) => format!("bind_receiver  system_id={:?}", b.system_id),
@@ -124,16 +139,24 @@ fn describe_pdu(pdu: &Pdu) -> String {
         }
         Pdu::SubmitSm(sm) => format!(
             "submit_sm  from={:?} to={:?} msg={:?}",
-            sm.source_addr,
-            sm.destination_addr,
-            message_text(sm)
+            mask_number(&sm.source_addr, mask.digits),
+            mask_number(&sm.destination_addr, mask.digits),
+            if mask.text {
+                "XXXXX".to_owned()
+            } else {
+                message_text(sm)
+            }
         ),
         Pdu::SubmitSmResp(r) => format!("submit_sm_resp  message_id={:?}", r.message_id),
         Pdu::DeliverSm(sm) => format!(
             "deliver_sm  from={:?} to={:?} msg={:?}",
-            sm.source_addr,
-            sm.destination_addr,
-            message_text(sm)
+            mask_number(&sm.source_addr, mask.digits),
+            mask_number(&sm.destination_addr, mask.digits),
+            if mask.text {
+                masked_deliver_text(sm)
+            } else {
+                message_text(sm)
+            }
         ),
         Pdu::DeliverSmResp(_) => "deliver_sm_resp".to_owned(),
         Pdu::Unbind(_) => "unbind".to_owned(),
@@ -155,6 +178,18 @@ fn message_text(sm: &SubmitSm) -> String {
     match Encoding::from_data_coding(sm.data_coding) {
         Some(encoding) => encoding.decode(bytes),
         None => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// Text of a `deliver_sm` to log when texts are hidden: a receipt keeps its other
+/// fields, anything else is hidden entirely.
+fn masked_deliver_text(sm: &SubmitSm) -> String {
+    let text = message_text(sm);
+    match DeliveryReceipt::parse_text(text.as_bytes()) {
+        Some(DeliveryReceipt { text: Some(_), .. }) => {
+            String::from_utf8_lossy(&mask_receipt_text(text.as_bytes())).into_owned()
+        }
+        _ => "XXXXX".to_owned(),
     }
 }
 
@@ -183,14 +218,15 @@ mod tests {
     #[test]
     fn receipt_hint_only_for_accepted_messages() {
         let sent = |message_id: &str, status| {
-            describe(&MockEvent::Sent {
+            let event = MockEvent::Sent {
                 peer: "127.0.0.1:1".parse().unwrap(),
                 pdu: Pdu::SubmitSmResp(SubmitSmResp {
                     message_id: message_id.into(),
                 }),
                 sequence_number: 1,
                 status,
-            })
+            };
+            describe(&event, Mask::default())
         };
         assert!(sent("7", CommandStatus::ESME_ROK).contains("receipt 7"));
         let refused = sent("", CommandStatus::ESME_RTHROTTLED);
@@ -214,8 +250,57 @@ mod tests {
             sequence_number: 1,
             status: CommandStatus::ESME_ROK,
         };
-        let line = describe(&event);
+        let line = describe(&event, Mask::default());
         assert!(line.contains("esme"), "{line}");
         assert!(!line.contains("s3cret"), "{line}");
+    }
+
+    #[test]
+    fn numbers_are_masked_on_demand() {
+        let sm = SubmitSm::new("12345678", "33612345678", b"hi");
+        for pdu in [Pdu::SubmitSm(sm.clone()), Pdu::DeliverSm(sm)] {
+            let event = MockEvent::Received {
+                peer: "127.0.0.1:1".parse().unwrap(),
+                pdu,
+                sequence_number: 1,
+                status: CommandStatus::ESME_ROK,
+            };
+            let line = describe(&event, Mask::default());
+            assert!(
+                line.contains(r#"from="12345678" to="33612345678" msg="hi""#),
+                "{line}"
+            );
+            let mask = Mask {
+                digits: 5,
+                text: false,
+            };
+            let line = describe(&event, mask);
+            assert!(
+                line.contains(r#"from="123XXXXX" to="336123XXXXX" msg="hi""#),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn texts_are_masked_on_demand() {
+        let mask = Mask {
+            digits: 0,
+            text: true,
+        };
+        let sm = |text: &str| SubmitSm::new("1", "2", text);
+        for (pdu, expected) in [
+            (Pdu::SubmitSm(sm("secret")), r#"msg="XXXXX""#),
+            (Pdu::SubmitSm(sm("id:1 text:secret")), r#"msg="XXXXX""#),
+            (Pdu::DeliverSm(sm("secret")), r#"msg="XXXXX""#),
+            (
+                Pdu::DeliverSm(sm("id:1 stat:DELIVRD text:secret")),
+                r#"msg="id:1 stat:DELIVRD text:XXXXX""#,
+            ),
+        ] {
+            let line = describe_pdu(&pdu, mask);
+            assert!(line.ends_with(expected), "{line}");
+            assert!(describe_pdu(&pdu, Mask::default()).contains("secret"));
+        }
     }
 }

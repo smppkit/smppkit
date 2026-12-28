@@ -3,6 +3,7 @@
 //! - `smppkit mock [--host H] [--port P]`: run a logging mock SMSC. With
 //!   `--cert` and `--key`, over TLS. With `--script FILE`, some answers are
 //!   errors, delays or disconnections.
+//!   `--mask-numbers` and `--mask-text` hide phone numbers and message texts.
 //! - `smppkit send --host H --system-id ID --password PW --to TO --text MSG`:
 //!   bind, submit, and wait for the delivery receipt. With `--tls`, over TLS.
 
@@ -44,6 +45,18 @@ enum Cmd {
         /// Require a client certificate issued by this CA (PEM file).
         #[arg(long, requires = "cert")]
         ca: Option<PathBuf>,
+        /// Hide the last N digits of phone numbers in the log (5 without N).
+        #[arg(
+            long,
+            value_name = "N",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "5"
+        )]
+        mask_numbers: Option<usize>,
+        /// Hide message texts in the log, and in the receipts sent to the ESME.
+        #[arg(long)]
+        mask_text: bool,
         /// Script the answers with this JSON file: errors, delays, disconnections.
         #[arg(long)]
         script: Option<PathBuf>,
@@ -102,6 +115,8 @@ async fn run(command: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             cert,
             key,
             ca,
+            mask_numbers,
+            mask_text,
             script,
         } => {
             // Read the files first: the mock does not start if one of them is wrong.
@@ -110,7 +125,11 @@ async fn run(command: Cmd) -> Result<(), Box<dyn std::error::Error>> {
                 Some((cert, key)) => Some(tls::server_config(&cert, &key, ca.as_deref())?),
                 None => None,
             };
-            mock::run(&host, port, config, script).await
+            let mask = mock::Mask {
+                digits: mask_numbers.unwrap_or(0),
+                text: mask_text,
+            };
+            mock::run(&host, port, config, mask, script).await
         }
         Cmd::Send {
             host,

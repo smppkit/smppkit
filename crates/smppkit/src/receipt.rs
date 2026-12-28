@@ -233,6 +233,13 @@ fn parse_fields(bytes: &[u8]) -> DeliveryReceipt {
     }
 }
 
+/// Splits a receipt after its `text:` key: what precedes, key included, and the
+/// text itself. `None` without that field.
+pub(crate) fn split_at_text(receipt: &[u8]) -> Option<(&[u8], &[u8])> {
+    let key = b"text:";
+    receipt.split_at_checked(find_key(receipt, key)? + key.len())
+}
+
 /// Position of the first `key`, in any case, at the start of a word.
 fn find_key(bytes: &[u8], key: &[u8]) -> Option<usize> {
     let mut previous = b' ';
