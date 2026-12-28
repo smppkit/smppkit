@@ -76,7 +76,7 @@ pub mod reassembly;
 pub mod receipt;
 pub mod text;
 
-#[cfg(feature = "client")]
+#[cfg(any(feature = "client", feature = "testkit"))]
 mod session;
 
 #[cfg(feature = "client")]
