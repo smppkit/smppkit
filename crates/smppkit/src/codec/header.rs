@@ -1,11 +1,32 @@
-use super::{CommandId, CommandStatus, DecodeError};
+use super::{CommandId, CommandStatus, DecodeError, EncodeError};
 
 /// Length of the SMPP PDU header in bytes.
 pub const HEADER_LEN: usize = 16;
 
-/// Largest PDU accepted by the decoder. The spec sets no limit; this guards
-/// against a peer announcing a huge `command_length`.
+/// Largest PDU that the codec encodes or decodes, header included. The spec sets
+/// no limit; this guards against a peer announcing a huge `command_length`.
+///
+/// The client has a lower limit by default, see [`DEFAULT_MAX_PDU_LEN`].
 pub const MAX_PDU_LEN: u32 = 64 * 1024;
+
+/// Largest PDU that a client session sends or accepts by default, header
+/// included. It bounds the memory that a peer can use.
+///
+/// A mobile network carries at most 140 bytes per message part, so an SMS is far
+/// below. Only a large `message_payload` TLV (§5.3.2.32) needs more.
+pub const DEFAULT_MAX_PDU_LEN: u32 = 4096;
+
+/// `command_length` of a PDU whose body has `body_len` bytes.
+pub(super) fn command_length(body_len: usize) -> Result<u32, EncodeError> {
+    let actual = body_len.saturating_add(HEADER_LEN);
+    u32::try_from(actual)
+        .ok()
+        .filter(|&n| n <= MAX_PDU_LEN)
+        .ok_or(EncodeError::PduTooLong {
+            max: MAX_PDU_LEN,
+            actual,
+        })
+}
 
 /// SMPP PDU header (spec section 3.2): four big-endian `u32` fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -33,7 +33,7 @@ mod version;
 
 pub use bind::{BindBody, BindResp};
 pub use error::{DecodeError, EncodeError};
-pub use header::{HEADER_LEN, Header, MAX_PDU_LEN};
+pub use header::{DEFAULT_MAX_PDU_LEN, HEADER_LEN, Header, MAX_PDU_LEN};
 pub use header_only::HeaderOnlyBody;
 pub use ids::{CommandId, CommandStatus};
 pub use pdu::Pdu;

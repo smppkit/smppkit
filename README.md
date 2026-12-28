@@ -55,6 +55,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 If your SMSC asks for a `system_type`, a window or other timeouts, set them before
 the bind: `.system_type("VMA").window(50)`.
 
+A PDU is limited to 4096 bytes, far above the size of an SMS. To exchange large
+`message_payload` TLVs, raise the limit: `.max_pdu_len(65_536)`.
+
 ## TLS
 
 With the `tls` feature, on [rustls](https://github.com/rustls/rustls):

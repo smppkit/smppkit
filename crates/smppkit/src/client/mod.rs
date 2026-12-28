@@ -50,8 +50,9 @@ use tokio::task::JoinHandle;
 use tokio::time;
 
 use crate::codec::{
-    BindBody, CommandId, CommandStatus, DecodeError, DeliverSmResp, EncodeError, HEADER_LEN,
-    HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, SubmitSmResp,
+    BindBody, CommandId, CommandStatus, DEFAULT_MAX_PDU_LEN, DecodeError, DeliverSmResp,
+    EncodeError, HEADER_LEN, Header, HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm,
+    SubmitSmResp,
 };
 
 // ── constants ─────────────────────────────────────────────────────────────────
@@ -149,6 +150,7 @@ struct Config {
     addr_npi: u8,
     address_range: String,
     window: usize,
+    max_pdu_len: u32,
     enquire_link_interval: Option<Duration>,
     request_timeout: Duration,
     bind_timeout: Duration,
@@ -164,6 +166,7 @@ impl Default for Config {
             addr_npi: 0,
             address_range: String::new(),
             window: 10,
+            max_pdu_len: DEFAULT_MAX_PDU_LEN,
             enquire_link_interval: Some(Duration::from_secs(30)),
             request_timeout: Duration::from_secs(30),
             bind_timeout: Duration::from_secs(30),
@@ -173,6 +176,7 @@ impl Default for Config {
 
 struct Inner {
     link: Mutex<Link>,
+    max_pdu_len: u32,
     request_timeout: Duration,
     /// Limits the number of concurrent in-flight requests. Closed with the
     /// session.
@@ -201,7 +205,7 @@ impl Inner {
         let seq = {
             let mut link = self.link();
             let seq = link.next_seq;
-            let frame = encode_pdu(pdu, seq, CommandStatus::ESME_ROK)?;
+            let frame = encode_pdu(pdu, seq, CommandStatus::ESME_ROK, self.max_pdu_len)?;
             let write_tx = link.write_tx.as_ref().ok_or(ClientError::Closed)?;
             write_tx.send(frame).map_err(|_| ClientError::Closed)?;
             link.pending.insert(seq, tx);
@@ -219,7 +223,8 @@ impl Inner {
 
     /// Answers the request `seq` of the SMSC.
     fn respond(&self, pdu: &Pdu, seq: u32, status: CommandStatus) {
-        if let (Ok(frame), Some(tx)) = (encode_pdu(pdu, seq, status), &self.link().write_tx) {
+        let frame = encode_pdu(pdu, seq, status, self.max_pdu_len);
+        if let (Ok(frame), Some(tx)) = (frame, &self.link().write_tx) {
             let _ = tx.send(frame);
         }
     }
@@ -342,6 +347,22 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
     /// as 1.
     pub fn window(mut self, window: usize) -> Self {
         self.config.window = window;
+        self
+    }
+
+    /// Set the largest PDU to send or accept, in bytes, header included.
+    /// Default: [`DEFAULT_MAX_PDU_LEN`], 4096 bytes, far above the size of an
+    /// SMS. A value above [`MAX_PDU_LEN`] counts as [`MAX_PDU_LEN`].
+    ///
+    /// Raise it to exchange large `message_payload` TLVs. A session can hold 64
+    /// unread messages of this size, see [`Session::delivers`].
+    ///
+    /// [`Session::submit`] refuses a longer message with
+    /// [`EncodeError::PduTooLong`]. A longer request from the SMSC is skipped
+    /// and answered with a `generic_nack` and `ESME_RINVCMDLEN` (§4.3), and the
+    /// session stays open. Above [`MAX_PDU_LEN`], the session closes.
+    pub fn max_pdu_len(mut self, max: u32) -> Self {
+        self.config.max_pdu_len = max.min(MAX_PDU_LEN);
         self
     }
 
@@ -555,16 +576,21 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
         CommandId::BindReceiver => Pdu::BindReceiver(body),
         _ => unreachable!(),
     };
-    let frame = encode_pdu(&bind_pdu, 1, CommandStatus::ESME_ROK)?;
+    let frame = encode_pdu(&bind_pdu, 1, CommandStatus::ESME_ROK, config.max_pdu_len)?;
 
     // ── exchange with the SMSC ────────────────────────────────────────────────
     let exchange = async {
         writer.write_all(&frame).await?;
         // A TLS or buffered stream may still hold the bytes.
         writer.flush().await?;
-        read_pdu(&mut reader).await
+        match read_pdu(&mut reader, config.max_pdu_len).await? {
+            Incoming::Pdu(pdu, _seq, status) => Ok((pdu, status)),
+            Incoming::TooLong(header) => Err(ClientError::Decode(DecodeError::InvalidLength(
+                header.command_length,
+            ))),
+        }
     };
-    let (pdu, _seq, status) = time::timeout(config.bind_timeout, exchange)
+    let (pdu, status) = time::timeout(config.bind_timeout, exchange)
         .await
         .map_err(|_| ClientError::Timeout)??;
     let resp = match (cmd, pdu) {
@@ -588,6 +614,7 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
             pending: HashMap::new(),
             next_seq: 2, // 1 was used for bind
         }),
+        max_pdu_len: config.max_pdu_len,
         request_timeout: config.request_timeout,
         window: Semaphore::new(config.window.clamp(1, Semaphore::MAX_PERMITS)),
     });
@@ -649,7 +676,20 @@ async fn read_loop<R: AsyncReadExt + Unpin>(
     deliver_tx: mpsc::Sender<SubmitSm>,
 ) {
     let ok = CommandStatus::ESME_ROK;
-    while let Ok((pdu, seq, status)) = read_pdu(&mut reader).await {
+    while let Ok(incoming) = read_pdu(&mut reader, inner.max_pdu_len).await {
+        let (pdu, seq, status) = match incoming {
+            Incoming::Pdu(pdu, seq, status) => (pdu, seq, status),
+            Incoming::TooLong(header) => {
+                if !header.command_id.is_response() {
+                    inner.respond(
+                        &Pdu::GenericNack(HeaderOnlyBody),
+                        header.sequence_number,
+                        CommandStatus::ESME_RINVCMDLEN,
+                    );
+                }
+                continue;
+            }
+        };
         match pdu {
             Pdu::DeliverSm(sm) => {
                 // Acknowledged only once the application can read it. Waiting
@@ -719,32 +759,63 @@ async fn link_loop(inner: &Inner, interval: Option<Duration>) {
 
 // ── framing helpers ───────────────────────────────────────────────────────────
 
+/// What [`read_pdu`] found on the stream.
+enum Incoming {
+    /// A PDU, its `sequence_number` and its `command_status`.
+    Pdu(Pdu, u32, CommandStatus),
+    /// A PDU over the limit of the session. Its body was skipped.
+    TooLong(Header),
+}
+
 async fn read_pdu<R: AsyncReadExt + Unpin>(
     reader: &mut R,
-) -> Result<(Pdu, u32, CommandStatus), ClientError> {
+    max_pdu_len: u32,
+) -> Result<Incoming, ClientError> {
     let mut hdr_buf = [0u8; HEADER_LEN];
     reader.read_exact(&mut hdr_buf).await?;
+    let header = Header::decode(&hdr_buf).map_err(ClientError::Decode)?;
+    let len = usize::try_from(header.command_length)
+        .map_err(|_| ClientError::Decode(DecodeError::InvalidLength(header.command_length)))?;
 
-    let command_length = u32::from_be_bytes([hdr_buf[0], hdr_buf[1], hdr_buf[2], hdr_buf[3]]);
-    let len = usize::try_from(command_length)
-        .ok()
-        .filter(|&n| n >= HEADER_LEN && n <= MAX_PDU_LEN as usize)
-        .ok_or(ClientError::Decode(
-            crate::codec::DecodeError::InvalidLength(command_length),
-        ))?;
+    if header.command_length > max_pdu_len {
+        skip(reader, len - HEADER_LEN).await?;
+        return Ok(Incoming::TooLong(header));
+    }
 
     let mut full = vec![0u8; len];
     full[..HEADER_LEN].copy_from_slice(&hdr_buf);
     reader.read_exact(&mut full[HEADER_LEN..]).await?;
 
-    Pdu::decode(&full).map_err(ClientError::Decode)
+    let (pdu, seq, status) = Pdu::decode(&full).map_err(ClientError::Decode)?;
+    Ok(Incoming::Pdu(pdu, seq, status))
 }
 
-fn encode_pdu(pdu: &Pdu, seq: u32, status: CommandStatus) -> Result<Vec<u8>, ClientError> {
+/// Reads `len` bytes and drops them, without holding them all in memory.
+async fn skip<R: AsyncReadExt + Unpin>(reader: &mut R, mut len: usize) -> std::io::Result<()> {
+    let mut chunk = [0u8; 512];
+    while len > 0 {
+        let n = len.min(chunk.len());
+        reader.read_exact(&mut chunk[..n]).await?;
+        len -= n;
+    }
+    Ok(())
+}
+
+fn encode_pdu(
+    pdu: &Pdu,
+    seq: u32,
+    status: CommandStatus,
+    max: u32,
+) -> Result<Vec<u8>, ClientError> {
     let mut buf = Vec::new();
     pdu.encode(seq, status, &mut buf)
         .map_err(ClientError::Encode)?;
-    Ok(buf)
+    let actual = buf.len();
+    if u32::try_from(actual).is_ok_and(|n| n <= max) {
+        Ok(buf)
+    } else {
+        Err(ClientError::Encode(EncodeError::PduTooLong { max, actual }))
+    }
 }
 
 #[cfg(test)]

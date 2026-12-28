@@ -2,7 +2,7 @@
 
 use super::{
     BindBody, BindResp, CommandId, CommandStatus, DecodeError, DeliverSmResp, EncodeError,
-    HEADER_LEN, Header, HeaderOnlyBody, MAX_PDU_LEN, SubmitSm, SubmitSmResp,
+    HEADER_LEN, Header, HeaderOnlyBody, SubmitSm, SubmitSmResp, header,
 };
 
 /// A fully-decoded SMPP 3.4 PDU — header dispatched to the right body type.
@@ -117,7 +117,8 @@ impl Pdu {
     ///
     /// # Errors
     ///
-    /// Returns [`EncodeError`] if any field fails validation.
+    /// Returns [`EncodeError`] if any field fails validation, or if the PDU is
+    /// longer than [`MAX_PDU_LEN`](super::MAX_PDU_LEN).
     pub fn encode(
         &self,
         sequence_number: u32,
@@ -148,15 +149,13 @@ impl Pdu {
             Self::EnquireLinkResp(p) => {
                 p.encode_enquire_link_resp(sequence_number, command_status, out)
             }
-            Self::Unknown { header, body } => {
-                let total = HEADER_LEN + body.len();
-                let command_length = u32::try_from(total)
-                    .ok()
-                    .filter(|&n| n <= MAX_PDU_LEN)
-                    .ok_or(EncodeError::PduTooLong { actual: total })?;
+            Self::Unknown {
+                header: Header { command_id, .. },
+                body,
+            } => {
                 Header {
-                    command_length,
-                    command_id: header.command_id,
+                    command_length: header::command_length(body.len())?,
+                    command_id: *command_id,
                     command_status,
                     sequence_number,
                 }

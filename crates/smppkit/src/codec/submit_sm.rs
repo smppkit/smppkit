@@ -6,6 +6,7 @@
 use super::{
     CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, Tlv,
     buf::{Reader, validate_cstr},
+    header::command_length,
 };
 
 // ── submit_sm / deliver_sm ────────────────────────────────────────────────────
@@ -254,7 +255,7 @@ impl SubmitSm {
         }
 
         Header {
-            command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
+            command_length: command_length(body.len())?,
             command_id,
             command_status: CommandStatus::ESME_ROK,
             sequence_number,
