@@ -106,21 +106,23 @@ pub struct SubmittedBroadcast {
     pub message_id: String,
     /// `system_id` of the ESME that submitted it, from its bind request.
     pub system_id: String,
-    /// The message, as received.
+    /// The message, as received. After a replacement, the new one.
     pub broadcast: BroadcastSm,
+    /// The messages that `broadcast` replaced, oldest first.
+    pub replaced: Vec<BroadcastSm>,
     /// Whether the ESME cancelled it.
     pub cancelled: bool,
 }
 
 impl SubmittedBroadcast {
-    /// Whether a query or a cancellation names this broadcast: same `message_id`, or
-    /// same `user_message_reference` without one, and same source
-    /// address.
+    /// Whether a request names this broadcast: same `message_id`, or same
+    /// `user_message_reference` without one, and same source address.
     fn matches(&self, message_id: &str, source: (u8, u8, &str), tlvs: &[Tlv]) -> bool {
-        let sm = &self.broadcast;
         let found = if message_id.is_empty() {
             let reference = tlvs.iter().find(|t| t.tag == Tlv::USER_MESSAGE_REFERENCE);
-            reference.is_some_and(|t| sm.tlv_value(t.tag) == Some(&t.value))
+            // A replacement by `message_id` has no reference: the first one stays valid.
+            let mut versions = self.replaced.iter().chain([&self.broadcast]);
+            reference.is_some_and(|t| versions.any(|sm| sm.tlv_value(t.tag) == Some(&t.value)))
         } else {
             self.message_id == message_id
         };
@@ -369,19 +371,38 @@ impl MockState {
         message_id
     }
 
-    /// Records a broadcast that is accepted, and returns its new `message_id`.
+    /// Records a new broadcast, and returns its `message_id`.
     fn record_broadcast(&mut self, conn_id: u64, broadcast: BroadcastSm) -> String {
         let (message_id, system_id) = (self.next_message_id(conn_id), self.system_id_of(conn_id));
         self.broadcasts.push(SubmittedBroadcast {
             message_id: message_id.clone(),
             system_id,
             broadcast,
+            replaced: Vec::new(),
             cancelled: false,
         });
         message_id
     }
 
-    /// The broadcast that a query or a cancellation names, if the same ESME sent it. The
+    /// Replaces the broadcast that `new` names, and returns its `message_id`, which does
+    /// not change. `None` if it cannot be replaced: nothing is recorded, unlike with a
+    /// `submit_sm` (SMPP 5.0 §4.4.4).
+    fn replace_broadcast(&mut self, conn_id: u64, new: BroadcastSm) -> Option<String> {
+        // One or the other, never both (SMPP 5.0 §4.4.1.1).
+        let has_reference = new.tlv_value(Tlv::USER_MESSAGE_REFERENCE).is_some();
+        if has_reference && !new.message_id.is_empty() {
+            return None;
+        }
+        let source = (new.source_addr_ton, new.source_addr_npi, &*new.source_addr);
+        let old = self
+            .find_broadcast(conn_id, &new.message_id, source, &new.tlvs)
+            .filter(|b| !b.cancelled)?;
+        old.replaced
+            .push(std::mem::replace(&mut old.broadcast, new));
+        Some(old.message_id.clone())
+    }
+
+    /// The broadcast that a request names, if the same ESME sent it. The
     /// latest one if a reference was used twice (SMPP 5.0 §4.6.1).
     fn find_broadcast(
         &mut self,
@@ -599,8 +620,12 @@ impl MockSmsc {
     /// of them is for all the broadcasts of its source address.
     ///
     /// A broadcast without one of its mandatory TLVs is refused with
-    /// `ESME_RMISSINGOPTPARAM`. `replace_if_present_flag` is ignored: a replacement is
-    /// one more broadcast.
+    /// `ESME_RMISSINGOPTPARAM`.
+    ///
+    /// With `replace_if_present_flag` 1, a broadcast replaces the one that it names, by
+    /// `message_id` or by `user_message_reference`, and keeps its `message_id`. If there
+    /// is none, if it is cancelled, or if both are given, the answer is
+    /// `ESME_RBCASTFAIL`.
     pub fn broadcasts(&self) -> Vec<SubmittedBroadcast> {
         self.state.lock().unwrap().broadcasts.clone()
     }
@@ -971,6 +996,17 @@ fn accept(
         }),
         Pdu::BroadcastSm(ref broadcast) if misses_a_tlv(broadcast) => {
             return refusal(&pdu, CommandStatus::ESME_RMISSINGOPTPARAM);
+        }
+        // The other values are reserved (SMPP 5.0 §4.7.22).
+        Pdu::BroadcastSm(broadcast) if broadcast.replace_if_present_flag == 1 => {
+            let Some(message_id) = s.replace_broadcast(conn_id, broadcast) else {
+                let response = Pdu::BroadcastSmResp(BroadcastSmResp::default());
+                return (response, CommandStatus::ESME_RBCASTFAIL);
+            };
+            Pdu::BroadcastSmResp(BroadcastSmResp {
+                message_id,
+                tlvs: vec![],
+            })
         }
         Pdu::BroadcastSm(broadcast) => Pdu::BroadcastSmResp(BroadcastSmResp {
             message_id: s.record_broadcast(conn_id, broadcast),
