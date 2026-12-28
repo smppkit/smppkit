@@ -4,30 +4,40 @@
 //! prints its events and forwards the stdin commands.
 //!
 //! Stdin commands:
-//! - `receipt <message_id>` — send a `deliver_sm` receipt to the active RX/TRX session.
+//! - `receipt <message_id>` — send a `deliver_sm` receipt to the ESME that submitted
+//!   the message, now or after its next bind.
 //! - `help`                 — list commands.
 
 use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-use smppkit::codec::{CommandStatus, Pdu, SubmitSm};
+use smppkit::codec::{Pdu, SubmitSm};
 use smppkit::testkit::{MockEvent, MockSmsc};
 use smppkit::text::Encoding;
 use smppkit::tokio_rustls::rustls::ServerConfig;
+
+use crate::script::Script;
 
 pub async fn run(
     host: &str,
     port: u16,
     tls: Option<Arc<ServerConfig>>,
+    script: Option<Script>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let addr = format!("{host}:{port}");
     let (smsc, security) = match tls {
         Some(config) => (MockSmsc::start_tls_on(addr, config).await?, " (TLS)"),
         None => (MockSmsc::start_on(addr).await?, ""),
     };
+    if let Some(script) = &script {
+        script.apply(&smsc);
+    }
     let mut events = smsc.events();
     println!("mock SMSC listening on {}{security}", smsc.addr());
+    if let Some(script) = &script {
+        println!("script: {} rule(s)", script.len());
+    }
     println!("stdin commands: receipt <message_id> | help");
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -57,9 +67,7 @@ async fn handle_stdin(line: &str, smsc: &MockSmsc) {
         }
         Some("help") | Some("?") => {
             println!("commands:");
-            println!(
-                "  receipt <message_id>  send a delivery receipt to the active RX/TRX session"
-            );
+            println!("  receipt <message_id>  send a delivery receipt, now or after the next bind");
             println!("  help                  show this message");
         }
         Some(cmd) => eprintln!("[mock] unknown command {cmd:?}  (try: help)"),
@@ -77,10 +85,9 @@ fn describe(event: &MockEvent) -> String {
             peer, pdu, status, ..
         } => {
             let mut line = format!("[{peer}] → {}", describe_pdu(pdu));
-            if *status != CommandStatus::ESME_ROK {
+            if !status.is_ok() {
                 line += &format!("  command_status={status}");
-            }
-            if let Pdu::SubmitSmResp(r) = pdu {
+            } else if let Pdu::SubmitSmResp(r) = pdu {
                 line += &format!(
                     "\n  hint: type  receipt {}  to send a delivery receipt",
                     r.message_id
@@ -93,6 +100,10 @@ fn describe(event: &MockEvent) -> String {
             peer,
             sequence_number,
         } => format!("[{peer}] unexpected deliver_sm_resp, sequence_number={sequence_number}"),
+        MockEvent::ReceiptQueued {
+            system_id,
+            message_id,
+        } => format!("receipt {message_id} waits for {system_id:?} to bind as RX or TRX"),
         MockEvent::TlsFailed { peer, error } => format!("[{peer}] TLS handshake failed: {error}"),
         MockEvent::Disconnected { peer } => format!("[{peer}] disconnected"),
         other => format!("{other:?}"),
@@ -150,7 +161,7 @@ fn message_text(sm: &SubmitSm) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smppkit::codec::BindBody;
+    use smppkit::codec::{BindBody, CommandStatus, SubmitSmResp};
 
     #[test]
     fn message_text_is_readable() {
@@ -166,6 +177,25 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(message_text(&broken), "");
+    }
+
+    /// No receipt can be sent for a message that was refused.
+    #[test]
+    fn receipt_hint_only_for_accepted_messages() {
+        let sent = |message_id: &str, status| {
+            describe(&MockEvent::Sent {
+                peer: "127.0.0.1:1".parse().unwrap(),
+                pdu: Pdu::SubmitSmResp(SubmitSmResp {
+                    message_id: message_id.into(),
+                }),
+                sequence_number: 1,
+                status,
+            })
+        };
+        assert!(sent("7", CommandStatus::ESME_ROK).contains("receipt 7"));
+        let refused = sent("", CommandStatus::ESME_RTHROTTLED);
+        assert!(refused.contains("command_status=0x00000058"), "{refused}");
+        assert!(!refused.contains("hint"), "{refused}");
     }
 
     #[test]

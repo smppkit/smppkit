@@ -104,8 +104,8 @@ impl CommandId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CommandStatus(pub u32);
 
-/// Defines the constants and [`CommandStatus::name`] from one list, so that they
-/// cannot diverge.
+/// Defines the constants, [`CommandStatus::name`] and [`CommandStatus::from_name`]
+/// from one list, so that they cannot diverge.
 macro_rules! command_status {
     ($($(#[$doc:meta])* $name:ident = $value:literal;)*) => {
         impl CommandStatus {
@@ -116,6 +116,15 @@ macro_rules! command_status {
             pub fn name(self) -> Option<&'static str> {
                 match self.0 {
                     $($value => Some(stringify!($name)),)*
+                    _ => None,
+                }
+            }
+
+            /// Status with this name in the spec, for example `ESME_RTHROTTLED`.
+            /// The reverse of [`CommandStatus::name`].
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $(stringify!($name) => Some(Self::$name),)*
                     _ => None,
                 }
             }
@@ -272,10 +281,12 @@ mod tests {
             (0x0000_00FF, "ESME_RUNKNOWNERR"),
         ] {
             assert_eq!(CommandStatus(raw).name(), Some(name));
+            assert_eq!(CommandStatus::from_name(name), Some(CommandStatus(raw)));
         }
         // Reserved in the spec, then vendor-specific (0x0400 to 0x04FF).
         assert_eq!(CommandStatus(0x0000_0009).name(), None);
         assert_eq!(CommandStatus(0x0000_0400).name(), None);
+        assert_eq!(CommandStatus::from_name("ESME_RTHROTLED"), None);
     }
 
     #[test]
