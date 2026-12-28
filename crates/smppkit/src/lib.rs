@@ -26,7 +26,9 @@
 //! - `testkit`: the mock SMSC, on tokio. Enable it in `[dev-dependencies]`.
 //! - `tls`: TLS for the client and the mock SMSC, on rustls. Does not turn them on.
 //!
-//! Without any of them, there is no dependency at all.
+//! A feature only adds things: it never turns another one on, nor changes its
+//! behavior. Without any of them, there is no dependency at all: only [`codec`],
+//! [`text`], [`receipt`], [`reassembly`] and [`privacy`].
 //!
 //! The client and the mock SMSC work over IPv4 and IPv6.
 //!

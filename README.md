@@ -159,14 +159,16 @@ To replay failures with an application in any language, give the mock a script:
 
 ## Features
 
-| Feature | Default | Content |
-|---|---|---|
-| `client` | yes | Async client, on tokio |
-| `testkit` | no | Mock SMSC for tests, on tokio |
-| `tls` | no | TLS for `client` and `testkit`, on rustls. Does not turn them on |
+One crate, split by features:
 
-The PDU codec, text encoding, reassembly and receipt parsing are always there. For
-those alone, without tokio: `default-features = false`.
+| You need | In `Cargo.toml` | Dependencies |
+|---|---|---|
+| The client | nothing to add: `client` is on by default | tokio |
+| The mock SMSC, for tests | `features = ["testkit"]` | tokio |
+| TLS for the client or the mock | `tls`, next to `client` or `testkit` | tokio, rustls |
+| Only the codec, text, receipts, reassembly and privacy | `default-features = false` | none |
+
+A feature only adds things: it never turns another one on, nor changes its behavior.
 
 ## Status
 

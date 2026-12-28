@@ -8,6 +8,7 @@
 - **Breaking**: the `tls` feature no longer turns `client` on. Only matters with `default-features = false, features = ["tls"]`: add `"client"` (#92).
 - The mock SMSC reports a PDU with an invalid `command_length` as `MockEvent::DecodeFailed`. Before, it closed the connection without a word (#92).
 - Internal: CI checks each feature on its own, and that the core has no dependency (#92).
+- The README and the API docs say which feature to pick (#92).
 
 ## 0.1.0 - 2026-12-28
 
