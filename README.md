@@ -161,8 +161,15 @@ those alone, without tokio: `default-features = false`.
 
 ## Status
 
-Young project: the API can still change between 0.x versions, and smppkit has only
-been tested against its own mock so far. Reports from real SMSCs are very welcome
+Young project: the API can still change between 0.x versions.
+
+Besides its own test suite, smppkit was tested in December 2026 against other SMPP
+implementations:
+
+- the client, against SMSCs built with [jSMPP](https://github.com/opentelecoms-org/jsmpp) and [Cloudhopper](https://github.com/fizzed/cloudhopper-smpp);
+- the mock SMSC, with jSMPP, Cloudhopper, [smpplib](https://github.com/python-smpplib/python-smpplib) and the [Kannel](https://www.kannel.org/) gateway as clients.
+
+It has not been tested with the SMSC of an operator yet. Reports are very welcome
 in the [issues](https://github.com/smppkit/smppkit/issues).
 
 Not supported yet: automatic reconnection, `data_sm`, `query_sm`,

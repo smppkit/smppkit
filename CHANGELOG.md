@@ -14,6 +14,7 @@
 - A client session sends and accepts PDUs of at most 4096 bytes, instead of 64 KiB: `Client::max_pdu_len` changes the limit. A longer request from the SMSC is refused with `generic_nack` and the session stays open (#82).
 - No PDU over 64 KiB can be encoded, for example with a huge `message_payload`. `EncodeError::PduTooLong` has a `max` field (#82).
 - A text field that is not valid UTF-8, such as a sender with an accent in Latin-1, is read as Latin-1. Before, the message was refused and the client closed the session. `DecodeError::InvalidUtf8` is gone (#77).
+- README: which other SMPP implementations smppkit was tested with.
 
 ## 0.1.0 - 2026-12-27
 
