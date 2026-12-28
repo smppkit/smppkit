@@ -111,6 +111,10 @@ smppkit send --host 127.0.0.1 --system-id esme --password secret --to 3360000000
 
 Type `receipt 1` in the first one to send the delivery receipt.
 
+To hide the end of phone numbers in its log, run `smppkit mock --mask-numbers`:
+`33612345678` becomes `336123XXXXX`. In your own logs, use
+`smppkit::privacy::mask_number`. What is sent to the SMSC does not change.
+
 ## Documentation
 
 - [API documentation](https://docs.rs/smppkit)

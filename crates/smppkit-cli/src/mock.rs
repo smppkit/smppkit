@@ -12,14 +12,18 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use smppkit::codec::{CommandStatus, Pdu, SubmitSm};
+use smppkit::privacy::mask_number;
 use smppkit::testkit::{MockEvent, MockSmsc};
 use smppkit::text::Encoding;
 use smppkit::tokio_rustls::rustls::ServerConfig;
 
+/// Runs the mock until stdin closes. `masked` is the number of digits to hide at
+/// the end of phone numbers, 0 for none.
 pub async fn run(
     host: &str,
     port: u16,
     tls: Option<Arc<ServerConfig>>,
+    masked: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let addr = format!("{host}:{port}");
     let (smsc, security) = match tls {
@@ -38,7 +42,7 @@ pub async fn run(
                 Ok(Some(line)) => handle_stdin(&line, &smsc).await,
                 _ => return Ok(()), // stdin closed
             },
-            Some(event) = events.recv() => println!("{}", describe(&event)),
+            Some(event) = events.recv() => println!("{}", describe(&event, masked)),
         }
     }
 }
@@ -68,15 +72,17 @@ async fn handle_stdin(line: &str, smsc: &MockSmsc) {
 }
 
 /// One log line per event (two for an accepted `submit_sm`). Never prints
-/// passwords.
-fn describe(event: &MockEvent) -> String {
+/// passwords. The last `masked` digits of phone numbers are hidden.
+fn describe(event: &MockEvent, masked: usize) -> String {
     match event {
         MockEvent::Connected { peer } => format!("[{peer}] connected"),
-        MockEvent::Received { peer, pdu, .. } => format!("[{peer}] ← {}", describe_pdu(pdu)),
+        MockEvent::Received { peer, pdu, .. } => {
+            format!("[{peer}] ← {}", describe_pdu(pdu, masked))
+        }
         MockEvent::Sent {
             peer, pdu, status, ..
         } => {
-            let mut line = format!("[{peer}] → {}", describe_pdu(pdu));
+            let mut line = format!("[{peer}] → {}", describe_pdu(pdu, masked));
             if *status != CommandStatus::ESME_ROK {
                 line += &format!("  command_status=0x{:08x}", status.0);
             }
@@ -99,7 +105,7 @@ fn describe(event: &MockEvent) -> String {
     }
 }
 
-fn describe_pdu(pdu: &Pdu) -> String {
+fn describe_pdu(pdu: &Pdu, masked: usize) -> String {
     match pdu {
         Pdu::BindTransmitter(b) => format!("bind_transmitter  system_id={:?}", b.system_id),
         Pdu::BindReceiver(b) => format!("bind_receiver  system_id={:?}", b.system_id),
@@ -113,15 +119,15 @@ fn describe_pdu(pdu: &Pdu) -> String {
         }
         Pdu::SubmitSm(sm) => format!(
             "submit_sm  from={:?} to={:?} msg={:?}",
-            sm.source_addr,
-            sm.destination_addr,
+            mask_number(&sm.source_addr, masked),
+            mask_number(&sm.destination_addr, masked),
             message_text(sm)
         ),
         Pdu::SubmitSmResp(r) => format!("submit_sm_resp  message_id={:?}", r.message_id),
         Pdu::DeliverSm(sm) => format!(
             "deliver_sm  from={:?} to={:?} msg={:?}",
-            sm.source_addr,
-            sm.destination_addr,
+            mask_number(&sm.source_addr, masked),
+            mask_number(&sm.destination_addr, masked),
             message_text(sm)
         ),
         Pdu::DeliverSmResp(_) => "deliver_sm_resp".to_owned(),
@@ -184,8 +190,31 @@ mod tests {
             sequence_number: 1,
             status: CommandStatus::ESME_ROK,
         };
-        let line = describe(&event);
+        let line = describe(&event, 0);
         assert!(line.contains("esme"), "{line}");
         assert!(!line.contains("s3cret"), "{line}");
+    }
+
+    #[test]
+    fn numbers_are_masked_on_demand() {
+        let sm = SubmitSm::new("12345678", "33612345678", b"hi");
+        for pdu in [Pdu::SubmitSm(sm.clone()), Pdu::DeliverSm(sm)] {
+            let event = MockEvent::Received {
+                peer: "127.0.0.1:1".parse().unwrap(),
+                pdu,
+                sequence_number: 1,
+                status: CommandStatus::ESME_ROK,
+            };
+            let line = describe(&event, 0);
+            assert!(
+                line.contains(r#"from="12345678" to="33612345678" msg="hi""#),
+                "{line}"
+            );
+            let line = describe(&event, 5);
+            assert!(
+                line.contains(r#"from="123XXXXX" to="336123XXXXX" msg="hi""#),
+                "{line}"
+            );
+        }
     }
 }
