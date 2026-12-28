@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        features: ["", "client", "server", "testkit", "client,tls", "testkit,tls"]
+        features: ["", "client", "server", "testkit", "client,tls", "server,tls", "testkit,tls"]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -24,9 +24,9 @@
 //! # Features
 //!
 //! - `client` (default): the async client, on tokio.
-//! - `server`: the async server, on tokio. In progress: no TLS yet.
+//! - `server`: the async server, on tokio.
 //! - `testkit`: the mock SMSC, on tokio. Enable it in `[dev-dependencies]`.
-//! - `tls`: TLS for the client and the mock SMSC, on rustls. Does not turn them on.
+//! - `tls`: TLS for the client, the server and the mock SMSC, on rustls. Does not turn them on.
 //!
 //! A feature only adds things: it never turns another one on, nor changes its
 //! behavior. Without any of them, there is no dependency at all: only [`codec`],

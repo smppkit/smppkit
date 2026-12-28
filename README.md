@@ -189,6 +189,9 @@ let key = (request.bind_type, request.peer_addr.ip(), request.version);
 Limits::new().max_sessions(4).count_by(key)
 ```
 
+With the `tls` feature too, `start_tls` takes a rustls `ServerConfig`. If it asks for
+client certificates, `request.client_certificate` holds the one of the client.
+
 A complete server, receipts included: the `smsc` example.
 
 ## Documentation
@@ -205,8 +208,8 @@ One crate, split by features:
 |---|---|---|
 | The client | nothing to add: `client` is on by default | tokio |
 | The mock SMSC, for tests | `features = ["testkit"]` | tokio |
-| An SMSC server (in progress: no TLS yet) | `features = ["server"]` | tokio |
-| TLS for the client or the mock | `tls`, next to `client` or `testkit` | tokio, rustls |
+| An SMSC server | `features = ["server"]` | tokio |
+| TLS for the client, the server or the mock | `tls`, next to `client`, `server` or `testkit` | tokio, rustls |
 | Only the codec, text, receipts, reassembly and privacy | `default-features = false` | none |
 
 A feature only adds things: it never turns another one on, nor changes its behavior.

@@ -4,7 +4,7 @@
 //! then give it to a [`Server`]. The server does the rest: sessions, window,
 //! `enquire_link`, errors.
 //!
-//! In progress: no TLS yet.
+//! With the `tls` feature, `Server::start_tls` accepts connections over TLS.
 //!
 //! To test an ESME, use the mock SMSC of the `testkit` feature instead.
 //!
@@ -124,7 +124,12 @@ use std::time::Duration;
 use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time;
+use tokio::time::{self, Instant};
+#[cfg(feature = "tls")]
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{ServerConfig, pki_types::CertificateDer},
+};
 
 use crate::codec::{
     BindBody, BindResp, CommandStatus, DEFAULT_MAX_PDU_LEN, DataSm, DisplayTag, EncodeError,
@@ -373,20 +378,53 @@ pub struct BindRequest {
     pub addr_npi: u8,
     /// Addresses served by the ESME (§5.2.7), often empty.
     pub address_range: String,
+    /// Certificate of the ESME, in DER, already verified. `None` without TLS, or
+    /// when the server does not ask for one, see [`Server::start_tls`].
+    #[cfg(feature = "tls")]
+    pub client_certificate: Option<CertificateDer<'static>>,
 }
 
-/// Both ends of a connection.
-#[derive(Clone, Copy)]
-struct Addrs {
+/// A new connection, before the bind.
+struct Accepted {
+    id: u64,
     peer: SocketAddr,
     local: SocketAddr,
+    at: Instant,
+    #[cfg(feature = "tls")]
+    client_certificate: Option<CertificateDer<'static>>,
+}
+
+impl Accepted {
+    fn new(id: u64, peer: SocketAddr, local: SocketAddr) -> Self {
+        Self {
+            id,
+            peer,
+            local,
+            at: Instant::now(),
+            #[cfg(feature = "tls")]
+            client_certificate: None,
+        }
+    }
+
+    /// How long it still has to bind.
+    fn time_to_bind(&self, config: &Config) -> Duration {
+        config.bind_timeout.saturating_sub(self.at.elapsed())
+    }
+}
+
+/// What the connections go through.
+#[derive(Clone)]
+enum Transport {
+    Tcp,
+    #[cfg(feature = "tls")]
+    Tls(TlsAcceptor),
 }
 
 impl BindRequest {
-    fn new(addrs: Addrs, bind_type: BindType, body: BindBody) -> Self {
+    fn new(accepted: &Accepted, bind_type: BindType, body: BindBody) -> Self {
         Self {
-            peer_addr: addrs.peer,
-            local_addr: addrs.local,
+            peer_addr: accepted.peer,
+            local_addr: accepted.local,
             bind_type,
             version: body.version(),
             system_id: body.system_id,
@@ -395,13 +433,16 @@ impl BindRequest {
             addr_ton: body.addr_ton,
             addr_npi: body.addr_npi,
             address_range: body.address_range,
+            #[cfg(feature = "tls")]
+            client_certificate: accepted.client_certificate.clone(),
         }
     }
 }
 
 impl fmt::Debug for BindRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BindRequest")
+        let mut debug = f.debug_struct("BindRequest");
+        debug
             .field("peer_addr", &self.peer_addr)
             .field("local_addr", &self.local_addr)
             .field("bind_type", &self.bind_type)
@@ -411,8 +452,10 @@ impl fmt::Debug for BindRequest {
             .field("version", &self.version)
             .field("addr_ton", &self.addr_ton)
             .field("addr_npi", &self.addr_npi)
-            .field("address_range", &self.address_range)
-            .finish()
+            .field("address_range", &self.address_range);
+        #[cfg(feature = "tls")]
+        debug.field("client_certificate", &self.client_certificate);
+        debug.finish()
     }
 }
 
@@ -699,7 +742,8 @@ impl<H: Handler> Server<H> {
         self
     }
 
-    /// Set how long a new connection has to bind, [`Handler::bind`] included.
+    /// Set how long a new connection has to bind, TLS handshake and
+    /// [`Handler::bind`] included.
     /// Default: 30 seconds. After that, it is closed.
     pub fn bind_timeout(mut self, timeout: Duration) -> Self {
         self.config.bind_timeout = timeout;
@@ -713,6 +757,57 @@ impl<H: Handler> Server<H> {
     /// Returns an error if the address cannot be used, or if
     /// [`Server::system_id`] is invalid.
     pub async fn start<A: ToSocketAddrs>(self, addr: A) -> io::Result<ServerHandle> {
+        self.start_with(addr, Transport::Tcp).await
+    }
+
+    /// Like [`Server::start`], over TLS.
+    ///
+    /// `config` holds the certificate of the server, and says if ESMEs need one too.
+    /// [`Handler::bind`] then gets it in [`BindRequest::client_certificate`]: check
+    /// there that it belongs to the account, or any ESME with a valid certificate can
+    /// bind as another one that it knows the password of.
+    ///
+    /// Build `config` with the rustls that this crate re-exports:
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    ///
+    /// use smppkit::server::{Handler, Server, ServerHandle};
+    /// use smppkit::tokio_rustls::rustls::pki_types::pem::PemObject;
+    /// use smppkit::tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    /// use smppkit::tokio_rustls::rustls::{RootCertStore, ServerConfig, server::WebPkiClientVerifier};
+    ///
+    /// # async fn run(my_smsc: impl Handler) -> Result<ServerHandle, Box<dyn std::error::Error>> {
+    /// // Only to ask ESMEs for a certificate. Otherwise: `.with_no_client_auth()`.
+    /// let mut roots = RootCertStore::empty();
+    /// roots.add(CertificateDer::from_pem_file("clients-ca.pem")?)?;
+    /// let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+    ///
+    /// let chain = CertificateDer::pem_file_iter("server.pem")?.collect::<Result<_, _>>()?;
+    /// let config = ServerConfig::builder()
+    ///     .with_client_cert_verifier(verifier)
+    ///     .with_single_cert(chain, PrivateKeyDer::from_pem_file("server.key")?)?;
+    /// let server = Server::new(my_smsc).start_tls("0.0.0.0:3550", Arc::new(config)).await?;
+    /// # Ok(server)
+    /// # }
+    /// ```
+    ///
+    /// A connection whose handshake fails is closed, and the [`Handler`] does not see
+    /// it. The handshake counts in [`Server::bind_timeout`].
+    #[cfg(feature = "tls")]
+    pub async fn start_tls<A: ToSocketAddrs>(
+        self,
+        addr: A,
+        config: Arc<ServerConfig>,
+    ) -> io::Result<ServerHandle> {
+        self.start_with(addr, Transport::Tls(config.into())).await
+    }
+
+    async fn start_with<A: ToSocketAddrs>(
+        self,
+        addr: A,
+        transport: Transport,
+    ) -> io::Result<ServerHandle> {
         let Self { handler, config } = self;
         let resp = BindResp {
             system_id: config.system_id.clone(),
@@ -728,6 +823,7 @@ impl<H: Handler> Server<H> {
         let (stopped_tx, stopped) = watch::channel(None);
         let task = tokio::spawn(accept_loop(
             listener,
+            transport,
             Arc::new(handler),
             Arc::new(config),
             Arc::clone(&sessions),
@@ -861,6 +957,7 @@ impl Drop for ServerHandle {
 /// Ends with [`ServerHandle::shutdown`]. When aborted, its connections are too.
 async fn accept_loop<H: Handler>(
     listener: TcpListener,
+    transport: Transport,
     handler: Arc<H>,
     config: Arc<Config>,
     sessions: Arc<Sessions>,
@@ -891,9 +988,9 @@ async fn accept_loop<H: Handler>(
         // speed, so an error does not matter.
         let _ = stream.set_nodelay(true);
         connections.spawn(connection::serve(
+            transport.clone(),
             stream,
-            Addrs { peer, local },
-            next_id,
+            Accepted::new(next_id, peer, local),
             Arc::clone(&handler),
             Arc::clone(&config),
             Arc::clone(&sessions),

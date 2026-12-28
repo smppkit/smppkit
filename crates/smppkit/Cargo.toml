@@ -22,7 +22,8 @@ client = ["dep:tokio"]
 server = ["dep:tokio"]
 # Mock SMSC for tests, on tokio.
 testkit = ["dep:tokio"]
-# TLS for the client (with `client`) and the mock SMSC (with `testkit`). On rustls.
+# TLS for the client (with `client`), the server (with `server`) and the mock SMSC
+# (with `testkit`). On rustls.
 tls = ["dep:tokio-rustls", "dep:rustls-native-certs"]
 
 [dependencies]
@@ -60,6 +61,10 @@ required-features = ["client", "testkit"]
 [[test]]
 name = "tls"
 required-features = ["client", "tls", "testkit"]
+
+[[test]]
+name = "server_tls"
+required-features = ["client", "server", "tls"]
 
 [[test]]
 name = "server"
