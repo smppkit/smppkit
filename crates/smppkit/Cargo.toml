@@ -1,7 +1,7 @@
 [package]
 name = "smppkit"
 description = "Simple, testable SMPP client for Rust (3.4 and 5.0), with a built-in mock SMSC"
-keywords = ["smpp", "sms", "telecom", "smsc", "mock"]
+keywords = ["smpp", "sms", "telecom", "esme", "smsc"]
 categories = ["network-programming", "asynchronous", "encoding", "development-tools::testing"]
 documentation = "https://docs.rs/smppkit"
 readme = "../../README.md"
