@@ -14,7 +14,7 @@
 use std::net::SocketAddr;
 
 use smppkit::client::{Client, ClientError};
-use smppkit::codec::SubmitSm;
+use smppkit::codec::{SubmitSm, npi, ton};
 use smppkit::testkit::MockSmsc;
 
 /// The application code under test.
@@ -25,7 +25,7 @@ async fn send_code(smsc: SocketAddr, phone: &str, code: u32) -> Result<String, C
         .await?;
     let text = format!("Your code is {code}");
     let response = session
-        .submit(SubmitSm::new("MyApp", phone, text).source_ton_npi(5, 0))
+        .submit(SubmitSm::new("MyApp", phone, text).source_ton_npi(ton::ALPHANUMERIC, npi::UNKNOWN))
         .await?;
     session.unbind().await?;
     Ok(response.message_id)

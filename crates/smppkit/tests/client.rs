@@ -1,7 +1,7 @@
 //! Integration tests for the async ESME client against `MockSmsc`.
 
 use smppkit::client::{Client, ClientError};
-use smppkit::codec::{CommandStatus, SubmitSm, SubmitSmResp, Tlv};
+use smppkit::codec::{CommandStatus, SubmitSm, SubmitSmResp, Tlv, npi, ton};
 use smppkit::receipt::MessageState;
 use smppkit::testkit::MockSmsc;
 
@@ -136,4 +136,28 @@ fn errors_name_the_status_and_the_tag() {
         .to_string(),
         "TLV 0x0424 (message_payload) cannot be sent: the SMSC did not announce SMPP 3.4"
     );
+}
+
+/// The addresses of a receipt are swapped, with their TON and NPI.
+#[tokio::test]
+async fn receipt_keeps_ton_and_npi() {
+    let smsc = MockSmsc::start().await;
+    let session = Client::connect(smsc.addr())
+        .await
+        .unwrap()
+        .bind_transceiver("test", "pass")
+        .await
+        .unwrap();
+    let delivers = session.delivers();
+    let sm = SubmitSm::new("MyShop", "0612345678", b"hi")
+        .source_ton_npi(ton::ALPHANUMERIC, npi::UNKNOWN)
+        .dest_ton_npi(ton::NATIONAL, npi::ISDN);
+    let id = session.submit(sm).await.unwrap().message_id;
+    smsc.deliver_receipt(&id).await.unwrap();
+
+    let receipt = delivers.recv().await.unwrap();
+    assert_eq!(receipt.source_addr, "0612345678");
+    assert_eq!((receipt.source_addr_ton, receipt.source_addr_npi), (2, 1));
+    assert_eq!(receipt.destination_addr, "MyShop");
+    assert_eq!((receipt.dest_addr_ton, receipt.dest_addr_npi), (5, 0));
 }

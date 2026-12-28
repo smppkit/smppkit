@@ -8,6 +8,9 @@
 - `privacy::mask_receipt_text` replaces the `text:` field of a receipt with `XXXXX`. `MockSmsc::mask_receipt_text` does it in the receipts of the mock, and `smppkit mock --mask-text` in its log too (#78).
 - Every SMPP 3.4 error code and TLV tag has a named constant, and `CommandStatus::name` and `Tlv::tag_name` give the name of a raw value. `CommandStatus::from_name` does the reverse, so `smppkit mock --script` accepts every name. Error messages and the `smppkit` logs show it: `command_status=0x00000058 (ESME_RTHROTTLED)` (#45).
 - `smppkit mock --script FILE` scripts the answers of the mock from a JSON file (#40).
+- `codec::ton` and `codec::npi` name the types and numbering plans of addresses, for example `ton::ALPHANUMERIC` for a sender name (#86).
+- `smppkit send` picks the TON and NPI of `--from`: sender name, short code or international number. Before, it was always international (#86).
+- Receipts of `MockSmsc` keep the TON and NPI of the message. Before, they were always 1 and 1 (#86).
 - `reassembly::Reassembler` joins the parts of long incoming messages, from a UDH (8 or 16-bit reference) or the `sar_*` TLVs, in any order, with a timeout and a memory limit (#46).
 - `Client::assume_smsc_version` allows TLVs with an SMSC that supports them but does not announce its version (#68).
 - `MockSmsc` is scriptable: `on_submit`, `on_bind`, `on_enquire_link` and `on_unbind` choose an error status, a delay, no answer or a disconnection, for example `smsc.on_submit().nth(2).reply(CommandStatus::ESME_RTHROTTLED)` (#40).

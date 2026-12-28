@@ -20,6 +20,7 @@
 //! assert_eq!(result, Err(DecodeError::Incomplete { needed: bytes.len() }));
 //! ```
 
+mod address;
 mod alert_notification;
 mod bind;
 mod buf;
@@ -38,6 +39,7 @@ mod submit_sm;
 mod tlv;
 mod version;
 
+pub use address::{npi, ton};
 pub use alert_notification::AlertNotification;
 pub use bind::{BindBody, BindResp};
 pub use cancel_sm::CancelSm;
