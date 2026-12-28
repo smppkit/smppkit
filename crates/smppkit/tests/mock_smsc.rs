@@ -7,7 +7,8 @@
 use smppkit::codec::{
     BindBody, CommandStatus, DecodeError, DeliverSmResp, HeaderOnlyBody, Pdu, SubmitSm,
 };
-use smppkit::testkit::{MockError, MockEvent, MockSmsc};
+use smppkit::testkit::{MockError, MockEvent, MockEvents, MockSmsc};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -533,16 +534,6 @@ async fn deliver_receipt_sent_to_trx_session() {
 }
 
 #[tokio::test]
-async fn deliver_receipt_no_session_errors() {
-    let smsc = MockSmsc::start().await;
-    let result = smsc.deliver_receipt("1").await;
-    assert!(matches!(
-        result,
-        Err(smppkit::testkit::MockError::NoActiveSession)
-    ));
-}
-
-#[tokio::test]
 async fn deliver_receipt_unknown_message_id_errors() {
     let smsc = MockSmsc::start().await;
     let mut s = connect(smsc.port()).await;
@@ -563,36 +554,188 @@ async fn deliver_receipt_unknown_message_id_errors() {
     ));
 }
 
-#[tokio::test]
-async fn deliver_receipt_rejected_on_tx_session() {
-    let smsc = MockSmsc::start().await;
+// ── receipt queue ─────────────────────────────────────────────────────────────
+
+/// Binds and checks that the bind is accepted.
+async fn bound(smsc: &MockSmsc, bind: fn(BindBody) -> Pdu, system_id: &str) -> TcpStream {
     let mut s = connect(smsc.port()).await;
+    let body = BindBody {
+        system_id: system_id.to_owned(),
+        ..bind_body()
+    };
+    send_pdu(&mut s, bind(body), 1, CommandStatus::ESME_ROK).await;
+    let (pdu, _, status) = recv_pdu(&mut s).await;
+    // The bind response comes before any receipt.
+    assert!(!matches!(pdu, Pdu::DeliverSm(_)));
+    assert_eq!(status, CommandStatus::ESME_ROK);
+    s
+}
 
-    // Bind as transmitter — cannot receive deliver_sm.
+/// Submits a message and returns its `message_id`.
+async fn submit(s: &mut TcpStream) -> String {
+    let pdu = Pdu::SubmitSm(submit_body("1", "2", b"x"));
+    send_pdu(s, pdu, 2, CommandStatus::ESME_ROK).await;
+    let Pdu::SubmitSmResp(resp) = recv_pdu(s).await.0 else {
+        panic!("expected submit_sm_resp")
+    };
+    resp.message_id
+}
+
+/// Waits for a receipt, answers with `status`, and returns its `message_id`.
+async fn receive(s: &mut TcpStream, status: CommandStatus) -> String {
+    let (pdu, seq, _) = tokio::time::timeout(Duration::from_secs(5), recv_pdu(s))
+        .await
+        .expect("a receipt should arrive");
+    let Pdu::DeliverSm(sm) = pdu else {
+        panic!("expected deliver_sm, got {pdu:?}")
+    };
+    let resp = Pdu::DeliverSmResp(DeliverSmResp {
+        message_id: String::new(),
+    });
+    send_pdu(s, resp, seq, status).await;
+    sm.delivery_receipt().unwrap().message_id
+}
+
+/// Nothing is waiting on this session: the next PDU answers `enquire_link`.
+async fn assert_quiet(s: &mut TcpStream) {
     send_pdu(
-        &mut s,
-        Pdu::BindTransmitter(bind_body()),
-        1,
+        s,
+        Pdu::EnquireLink(HeaderOnlyBody),
+        99,
         CommandStatus::ESME_ROK,
     )
     .await;
-    recv_pdu(&mut s).await;
+    let (pdu, seq, _) = recv_pdu(s).await;
+    assert_eq!((pdu, seq), (Pdu::EnquireLinkResp(HeaderOnlyBody), 99));
+}
 
-    // Submit so there is a known message_id.
-    send_pdu(
-        &mut s,
-        Pdu::SubmitSm(submit_body("src", "dst", b"x")),
-        2,
-        CommandStatus::ESME_ROK,
-    )
-    .await;
-    recv_pdu(&mut s).await;
+async fn wait_for(events: &mut MockEvents, matches: impl Fn(&MockEvent) -> bool) {
+    let wait = async { while !matches(&events.recv().await.unwrap()) {} };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("the event should happen");
+}
 
-    let result = smsc.deliver_receipt("1").await;
-    assert!(matches!(
-        result,
-        Err(smppkit::testkit::MockError::NoActiveSession)
-    ));
+fn disconnected(event: &MockEvent) -> bool {
+    matches!(event, MockEvent::Disconnected { .. })
+}
+
+/// Receipts asked for while the ESME is away arrive after its next bind, in
+/// order and only once.
+#[tokio::test]
+async fn receipts_wait_for_the_next_bind() {
+    let ok = CommandStatus::ESME_ROK;
+    for bind in [Pdu::BindTransceiver, Pdu::BindReceiver] {
+        let smsc = MockSmsc::start().await;
+        let mut events = smsc.events();
+        let mut s = bound(&smsc, Pdu::BindTransceiver, "esme").await;
+        let ids = [submit(&mut s).await, submit(&mut s).await];
+        assert_eq!(smsc.submitted()[0].system_id, "esme");
+        drop(s);
+        wait_for(&mut events, disconnected).await;
+        for id in &ids {
+            smsc.deliver_receipt(id).await.unwrap();
+            let queued = MockEvent::ReceiptQueued {
+                system_id: "esme".to_owned(),
+                message_id: id.clone(),
+            };
+            assert_eq!(events.recv().await, Some(queued));
+        }
+
+        // A transmitter cannot take them.
+        let mut tx = bound(&smsc, Pdu::BindTransmitter, "esme").await;
+        assert_quiet(&mut tx).await;
+
+        let mut s = bound(&smsc, bind, "esme").await;
+        assert_eq!(receive(&mut s, ok).await, ids[0]);
+        assert_eq!(receive(&mut s, ok).await, ids[1]);
+        drop(s);
+        let mut s = bound(&smsc, bind, "esme").await;
+        assert_quiet(&mut s).await;
+    }
+}
+
+/// The connection drops before the `deliver_sm_resp`: the receipt comes back.
+#[tokio::test]
+async fn unacknowledged_receipt_is_sent_again() {
+    let smsc = MockSmsc::start().await;
+    let mut s = bound(&smsc, Pdu::BindTransceiver, "esme").await;
+    let id = submit(&mut s).await;
+    smsc.deliver_receipt(&id).await.unwrap();
+    let (pdu, first_seq, _) = recv_pdu(&mut s).await;
+    assert!(matches!(pdu, Pdu::DeliverSm(_)));
+    drop(s);
+
+    let mut s = bound(&smsc, Pdu::BindTransceiver, "esme").await;
+    let (again, seq, _) = recv_pdu(&mut s).await;
+    assert_eq!(again, pdu);
+    assert_ne!(seq, first_seq);
+}
+
+/// Another session of the same ESME takes over at once, also after an unbind.
+#[tokio::test]
+async fn unacknowledged_receipt_moves_to_another_session() {
+    let ok = CommandStatus::ESME_ROK;
+    for unbind in [false, true] {
+        let smsc = MockSmsc::start().await;
+        let mut first = bound(&smsc, Pdu::BindTransceiver, "esme").await;
+        let mut second = bound(&smsc, Pdu::BindReceiver, "esme").await;
+        let id = submit(&mut first).await;
+        smsc.deliver_receipt(&id).await.unwrap();
+        assert!(matches!(recv_pdu(&mut first).await.0, Pdu::DeliverSm(_)));
+        assert_quiet(&mut second).await;
+
+        if unbind {
+            send_pdu(&mut first, Pdu::Unbind(HeaderOnlyBody), 3, ok).await;
+        } else {
+            drop(first);
+        }
+        assert_eq!(receive(&mut second, ok).await, id);
+    }
+}
+
+/// An ESME that answers with an error gets the receipt after its next bind, not
+/// before.
+#[tokio::test]
+async fn refused_receipt_is_sent_again_after_the_next_bind() {
+    let smsc = MockSmsc::start().await;
+    let mut s = bound(&smsc, Pdu::BindTransceiver, "esme").await;
+    let id = submit(&mut s).await;
+    smsc.deliver_receipt(&id).await.unwrap();
+    assert_eq!(receive(&mut s, CommandStatus::ESME_RMSGQFUL).await, id);
+    // A new transmitter does not trigger it either.
+    let _tx = bound(&smsc, Pdu::BindTransmitter, "esme").await;
+    assert_quiet(&mut s).await;
+    drop(s);
+
+    let mut s = bound(&smsc, Pdu::BindTransceiver, "esme").await;
+    assert_eq!(receive(&mut s, CommandStatus::ESME_ROK).await, id);
+}
+
+/// Each account only gets its own receipts, even if another one bound first.
+#[tokio::test]
+async fn receipts_go_to_the_account_that_submitted() {
+    let ok = CommandStatus::ESME_ROK;
+    let smsc = MockSmsc::start().await;
+    let mut other = bound(&smsc, Pdu::BindTransceiver, "other").await;
+    let mut esme = bound(&smsc, Pdu::BindTransceiver, "esme").await;
+    let id = submit(&mut esme).await;
+    let other_id = submit(&mut other).await;
+
+    smsc.deliver_receipt(&id).await.unwrap();
+    assert_eq!(receive(&mut esme, ok).await, id);
+    smsc.deliver_receipt(&other_id).await.unwrap();
+    assert_eq!(receive(&mut other, ok).await, other_id);
+
+    // Same thing when the account is away.
+    let mut events = smsc.events();
+    drop(esme);
+    wait_for(&mut events, disconnected).await;
+    smsc.deliver_receipt(&id).await.unwrap();
+    assert_quiet(&mut other).await;
+    let mut esme = bound(&smsc, Pdu::BindTransceiver, "esme").await;
+    assert_eq!(receive(&mut esme, ok).await, id);
+    assert_quiet(&mut other).await;
 }
 
 // ── events and listen address ─────────────────────────────────────────────────
@@ -718,7 +861,7 @@ async fn receipt_goes_to_the_oldest_receiver() {
     recv_pdu(oldest).await;
 
     smsc.deliver_receipt("1").await.unwrap();
-    let (pdu, _, _) = tokio::time::timeout(std::time::Duration::from_secs(5), recv_pdu(oldest))
+    let (pdu, _, _) = tokio::time::timeout(Duration::from_secs(5), recv_pdu(oldest))
         .await
         .expect("the oldest session should get the receipt");
     assert!(matches!(pdu, Pdu::DeliverSm(_)));
