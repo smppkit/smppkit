@@ -161,9 +161,20 @@ impl SubmitSm {
             .filter(|id| !id.is_empty())
     }
 
-    /// `short_message`, or `message_payload` when it is empty: a long content
-    /// goes there (§5.3.2.32).
-    pub(crate) fn content(&self) -> &[u8] {
+    /// Content of the message: `short_message` or, when it is empty, the
+    /// `message_payload` TLV (§5.3.2.32).
+    ///
+    /// Prefer it to `short_message` for incoming messages: an SMSC uses the TLV
+    /// for a long content, and always in a `data_sm`.
+    ///
+    /// ```
+    /// use smppkit::codec::{DataSm, SubmitSm};
+    ///
+    /// let sm = SubmitSm::from(DataSm::new("33600000000", "12345", b"hello"));
+    /// assert_eq!(sm.content(), b"hello");
+    /// assert!(sm.short_message.is_empty());
+    /// ```
+    pub fn content(&self) -> &[u8] {
         match self.tlv_value(Tlv::MESSAGE_PAYLOAD) {
             Some(payload) if self.short_message.is_empty() => payload,
             _ => &self.short_message,

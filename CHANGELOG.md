@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The client delivers incoming `data_sm` like `deliver_sm`, and answers `data_sm_resp`. Before, it refused them with `generic_nack`. `SubmitSm::content` gives the content of a message wherever it is, in `short_message` or in the `message_payload` TLV (#88).
 - The codec encodes and decodes the remaining SMPP 3.4 PDUs: `data_sm`, `query_sm`, `cancel_sm`, `replace_sm`, `submit_multi` and their responses, `outbind` and `alert_notification`. They are no longer `Pdu::Unknown`. `QuerySmResp::state` gives a `MessageState` (#44).
 - The client ignores `alert_notification` and `outbind`, which have no response. Before, it sent `generic_nack` (#44).
 - `privacy::mask_number` replaces the end of a phone number with `X`, for logs. `smppkit mock --mask-numbers` does it in its log (#78).

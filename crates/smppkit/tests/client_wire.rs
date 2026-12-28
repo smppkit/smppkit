@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use smppkit::client::{Client, ClientError, Session};
 use smppkit::codec::{
-    AlertNotification, BindBody, BindResp, CommandId, CommandStatus, DataSm, DecodeError,
-    EncodeError, HEADER_LEN, Header, HeaderOnlyBody, MAX_PDU_LEN, Outbind, Pdu, SmppVersion,
-    SubmitSm, SubmitSmResp, Tlv,
+    AlertNotification, BindBody, BindResp, CommandId, CommandStatus, DataSm, DataSmResp,
+    DecodeError, EncodeError, HEADER_LEN, Header, HeaderOnlyBody, MAX_PDU_LEN, Outbind, Pdu,
+    SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
+use smppkit::receipt::MessageState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, DuplexStream};
 
 const OK: CommandStatus = CommandStatus::ESME_ROK;
@@ -635,18 +636,94 @@ async fn latin1_sender_is_delivered() {
     assert!(matches!(smsc.recv().await.0, Pdu::EnquireLinkResp(_)));
 }
 
-/// `outbind` and `alert_notification` have no response (§4.1.7, §4.12). `data_sm`
-/// has one, but the client does not handle it yet.
+/// `outbind` and `alert_notification` have no response (§4.1.7, §4.12).
 #[tokio::test]
 async fn requests_without_a_response_are_ignored() {
     let (_session, mut smsc) = bound().await;
     smsc.send(Pdu::Outbind(Outbind::default()), 5, OK).await;
     let alert = Pdu::AlertNotification(AlertNotification::default());
     smsc.send(alert, 6, OK).await;
-    let data = Pdu::DataSm(DataSm::new("12345", "33600000000", "hi"));
-    smsc.send(data, 7, OK).await;
+    smsc.send(Pdu::EnquireLink(HeaderOnlyBody), 7, OK).await;
 
-    let (pdu, seq, status) = smsc.recv().await;
-    assert!(matches!(pdu, Pdu::GenericNack(_)));
-    assert_eq!((seq, status), (7, CommandStatus::ESME_RINVCMDID));
+    let (pdu, seq, _) = smsc.recv().await;
+    assert!(matches!(pdu, Pdu::EnquireLinkResp(_)));
+    assert_eq!(seq, 7);
+}
+
+/// A `data_sm` is acknowledged with its own response, and read like a
+/// `deliver_sm`, in the order of arrival.
+#[tokio::test]
+async fn data_sm_is_delivered() {
+    let (session, mut smsc) = bound().await;
+    let data = DataSm {
+        source_addr_ton: 1,
+        source_addr_npi: 1,
+        data_coding: 8,
+        ..DataSm::new("33600000000", "12345", [0x00, 0xE9])
+    };
+    smsc.send(Pdu::DataSm(data), 777, OK).await;
+    let empty = Pdu::DataSmResp(DataSmResp::default());
+    assert_eq!(smsc.recv().await, (empty, 777, OK));
+    smsc.send(Pdu::DeliverSm(message("second")), 778, OK).await;
+    smsc.recv().await;
+
+    let delivers = session.delivers();
+    let sm = delivers.recv().await.unwrap();
+    assert_eq!(
+        (sm.source_addr.as_str(), sm.destination_addr.as_str()),
+        ("33600000000", "12345")
+    );
+    assert_eq!((sm.source_addr_ton, sm.source_addr_npi), (1, 1));
+    assert_eq!(sm.data_coding, 8);
+    assert_eq!(sm.content(), [0x00, 0xE9]);
+    assert_eq!(sm.delivery_receipt(), None);
+    assert_eq!(delivers.recv().await.unwrap().content(), b"second");
+}
+
+#[tokio::test]
+async fn receipt_in_a_data_sm() {
+    let (session, mut smsc) = bound().await;
+    let tlv = |tag, value: &[u8]| Tlv {
+        tag,
+        value: value.to_vec(),
+    };
+    let data = DataSm {
+        source_addr: "33600000000".into(),
+        destination_addr: "12345".into(),
+        esm_class: 0x04,
+        tlvs: vec![
+            tlv(Tlv::RECEIPTED_MESSAGE_ID, b"42\0"),
+            tlv(Tlv::MESSAGE_STATE, &[2]),
+        ],
+        ..Default::default()
+    };
+    smsc.send(Pdu::DataSm(data), 5, OK).await;
+    let sm = session.delivers().recv().await.unwrap();
+    let receipt = sm.delivery_receipt().unwrap();
+    assert_eq!(receipt.message_id, "42");
+    assert_eq!(receipt.state, Some(MessageState::Delivered));
+}
+
+/// `data_sm` and `deliver_sm` share one queue of 64 messages. When it is full,
+/// each is refused with its own response.
+#[tokio::test]
+async fn data_sm_is_refused_when_the_queue_is_full() {
+    let (session, mut smsc) = bound().await;
+    let data = || Pdu::DataSm(DataSm::new("1", "2", "hi"));
+    for seq in 1..=64 {
+        let pdu = match seq % 2 {
+            0 => data(),
+            _ => Pdu::DeliverSm(message("hi")),
+        };
+        smsc.send(pdu, seq, OK).await;
+        assert_eq!(smsc.recv().await.2, OK);
+    }
+    let full = CommandStatus::ESME_RMSGQFUL;
+    let empty = Pdu::DataSmResp(DataSmResp::default());
+    smsc.send(data(), 65, OK).await;
+    assert_eq!(smsc.recv().await, (empty.clone(), 65, full));
+
+    session.delivers().recv().await.unwrap();
+    smsc.send(data(), 66, OK).await;
+    assert_eq!(smsc.recv().await, (empty, 66, OK));
 }

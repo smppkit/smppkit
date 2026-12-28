@@ -50,14 +50,14 @@ use tokio::task::JoinHandle;
 use tokio::time;
 
 use crate::codec::{
-    BindBody, CommandId, CommandStatus, DEFAULT_MAX_PDU_LEN, DecodeError, DeliverSmResp,
-    DisplayTag, EncodeError, HEADER_LEN, Header, HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion,
-    SubmitSm, SubmitSmResp,
+    BindBody, CommandId, CommandStatus, DEFAULT_MAX_PDU_LEN, DataSmResp, DecodeError,
+    DeliverSmResp, DisplayTag, EncodeError, HEADER_LEN, Header, HeaderOnlyBody, MAX_PDU_LEN, Pdu,
+    SmppVersion, SubmitSm, SubmitSmResp,
 };
 
 // ── constants ─────────────────────────────────────────────────────────────────
 
-/// How many `deliver_sm` wait for the application before the client tells the
+/// How many `deliver_sm` and `data_sm` wait for the application before the client tells the
 /// SMSC to retry later.
 const DELIVER_QUEUE: usize = 64;
 /// Highest `sequence_number` (§3.2).
@@ -430,7 +430,7 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
 /// A bound SMPP session. Obtained from [`Client::bind_transceiver`] (or the
 /// other `bind_*` variants).
 ///
-/// Background tasks read PDUs, answer the SMSC (`deliver_sm`, `enquire_link`,
+/// Background tasks read PDUs, answer the SMSC (`deliver_sm`, `data_sm`, `enquire_link`,
 /// `unbind`), and send an `enquire_link` at regular intervals.
 ///
 /// The session closes when the SMSC unbinds or disconnects, when it stops
@@ -496,8 +496,8 @@ impl Session {
         }
     }
 
-    /// Return a [`DeliverReceiver`] for incoming `deliver_sm` PDUs (receipts
-    /// and mobile-originating messages).
+    /// Return a [`DeliverReceiver`] for incoming `deliver_sm` and `data_sm`
+    /// PDUs (receipts and mobile-originating messages).
     ///
     /// Can be called several times: all receivers share one queue, and each
     /// message goes to one of them.
@@ -527,7 +527,8 @@ impl Session {
 
 // ── DeliverReceiver ───────────────────────────────────────────────────────────
 
-/// Receiver for incoming `deliver_sm` PDUs (delivery receipts, MO messages).
+/// Receiver for incoming `deliver_sm` and `data_sm` PDUs (delivery receipts, MO
+/// messages).
 ///
 /// Obtained from [`Session::delivers`]. Clones share the same queue.
 #[derive(Clone)]
@@ -536,8 +537,11 @@ pub struct DeliverReceiver {
 }
 
 impl DeliverReceiver {
-    /// Wait for the next incoming `deliver_sm`. Returns `None` when the
-    /// session is closed and the queue is empty.
+    /// Wait for the next incoming `deliver_sm` or `data_sm`. Returns `None` when
+    /// the session is closed and the queue is empty.
+    ///
+    /// A `data_sm` is converted to a [`SubmitSm`]. Read the text with
+    /// [`SubmitSm::content`]: `short_message` is empty in that case.
     ///
     /// No message is lost if the returned future is dropped, for example in
     /// `tokio::select!`.
@@ -693,16 +697,14 @@ async fn read_loop<R: AsyncReadExt + Unpin>(
         };
         match pdu {
             Pdu::DeliverSm(sm) => {
-                // Acknowledged only once the application can read it. Waiting
-                // for room here would also block the responses to `submit`.
-                let status = match deliver_tx.try_send(sm) {
-                    Ok(()) => ok,
-                    Err(_) => CommandStatus::ESME_RMSGQFUL,
-                };
                 let resp = DeliverSmResp {
                     message_id: String::new(),
                 };
-                inner.respond(&Pdu::DeliverSmResp(resp), seq, status);
+                inner.respond(&Pdu::DeliverSmResp(resp), seq, enqueue(&deliver_tx, sm));
+            }
+            Pdu::DataSm(data) => {
+                let status = enqueue(&deliver_tx, data.into());
+                inner.respond(&Pdu::DataSmResp(DataSmResp::default()), seq, status);
             }
             Pdu::EnquireLink(_) => inner.respond(&Pdu::EnquireLinkResp(HeaderOnlyBody), seq, ok),
             Pdu::Unbind(_) => {
@@ -735,7 +737,6 @@ async fn read_loop<R: AsyncReadExt + Unpin>(
             // Request that this client does not handle (§4.3).
             Pdu::Unknown { .. }
             | Pdu::SubmitSm(_)
-            | Pdu::DataSm(_)
             | Pdu::QuerySm(_)
             | Pdu::CancelSm(_)
             | Pdu::ReplaceSm(_)
@@ -748,6 +749,17 @@ async fn read_loop<R: AsyncReadExt + Unpin>(
                 CommandStatus::ESME_RINVCMDID,
             ),
         }
+    }
+}
+
+/// Hands a message to the application, and returns the status to answer.
+///
+/// A message is acknowledged only once the application can read it. Waiting for
+/// room here would also block the responses to `submit`.
+fn enqueue(deliver_tx: &mpsc::Sender<SubmitSm>, sm: SubmitSm) -> CommandStatus {
+    match deliver_tx.try_send(sm) {
+        Ok(()) => CommandStatus::ESME_ROK,
+        Err(_) => CommandStatus::ESME_RMSGQFUL,
     }
 }
 

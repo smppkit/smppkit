@@ -3,7 +3,7 @@
 mod common;
 
 use common::{check_text_limit, check_wire, with_body};
-use smppkit::codec::{CommandStatus, DataSm, DataSmResp, Pdu, Tlv};
+use smppkit::codec::{CommandStatus, DataSm, DataSmResp, EncodeError, Pdu, SubmitSm, Tlv};
 
 #[rustfmt::skip]
 const DATA_SM: &[u8] = &[
@@ -123,4 +123,49 @@ fn text_limits() {
             tlvs: vec![],
         })
     });
+}
+
+/// Every field of a `data_sm` is kept, and the others are at their default.
+#[test]
+fn converts_to_submit_sm() {
+    let Ok((Pdu::DataSm(data), ..)) = Pdu::decode(DATA_SM) else {
+        panic!("not a data_sm");
+    };
+    let sm = SubmitSm::from(data);
+    assert_eq!(sm.content(), b"hi");
+    assert_eq!(
+        sm,
+        SubmitSm {
+            service_type: "CMT".into(),
+            source_addr_ton: 3,
+            source_addr_npi: 4,
+            source_addr: "123".into(),
+            dest_addr_ton: 1,
+            dest_addr_npi: 2,
+            destination_addr: "456".into(),
+            esm_class: 0x40,
+            registered_delivery: 5,
+            data_coding: 8,
+            tlvs: vec![
+                tlv(Tlv::MESSAGE_PAYLOAD, b"hi"),
+                tlv(Tlv::MORE_MESSAGES_TO_SEND, b""),
+            ],
+            ..Default::default()
+        }
+    );
+}
+
+/// An address too long for a `submit_sm` is not cut.
+#[test]
+fn long_address_survives_the_conversion() {
+    let sm = SubmitSm::from(DataSm::new("1".repeat(64), "2", "hi"));
+    assert_eq!(sm.source_addr.len(), 64);
+    assert_eq!(
+        sm.encode(1, &mut Vec::new()),
+        Err(EncodeError::FieldTooLong {
+            field: "source_addr",
+            max: 20,
+            actual: 64
+        })
+    );
 }

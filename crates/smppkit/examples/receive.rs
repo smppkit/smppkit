@@ -36,7 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("receipt {}: {:?}", receipt.message_id, receipt.state);
             } else {
                 let text = Encoding::from_data_coding(sm.data_coding)
-                    .map(|encoding| encoding.decode(&sm.short_message));
+                    .map(|encoding| encoding.decode(sm.content()));
                 println!("message from {}: {text:?}", sm.source_addr);
             }
         }
