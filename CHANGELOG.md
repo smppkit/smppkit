@@ -26,6 +26,8 @@
 - The error codes, TLV tags and message states of SMPP 5.0 have a named constant. `SmppVersion::supports_tlv` tells if a TLV can go to a peer (#50).
 - Mock SMSC: `broadcasts`, `on_broadcast`, `congestion_state`, and `start_v34` for an SMSC without SMPP 5.0 (#50).
 - Command line: `smppkit send --broadcast-area` and `--smpp-version`, `congestion` in the mock, and `broadcast_sm` in its script (#50).
+- `BroadcastSm::text` sets the text of a broadcast in the right encoding, and `BroadcastSm::decode_text` reads it (#50).
+- The mock SMSC follows the SMPP 5.0 specification for broadcasts: a missing mandatory TLV is refused, a `user_message_reference` used twice names the latest one, and a cancellation without `message_id` nor reference is for all those of the source address (#50).
 - `Encoding::encode` encodes a text without splitting it (#50).
 - **Breaking**: `SubmitSmResp`, `DeliverSmResp`, `SubmitMultiResp` and `ReplaceSm` have a new field `tlvs`, for the TLVs that SMPP 5.0 allows there. Before, they were ignored. To update your code, add `tlvs: vec![]` (#50).
 - **Breaking**: `Pdu` and `CommandId` have new variants for the broadcast PDUs: a `match` without a `_` arm needs them (#50).

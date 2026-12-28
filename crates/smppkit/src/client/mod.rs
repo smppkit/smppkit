@@ -760,7 +760,8 @@ impl Session {
     ///     .bind_transceiver("esme", "secret")
     ///     .await?;
     /// let area = BroadcastArea::name("Paris");
-    /// let message = BroadcastSm::new("12345", area, BroadcastContentType::WEATHER, b"Storm")
+    /// let message = BroadcastSm::new("12345", area, BroadcastContentType::WEATHER, "")
+    ///     .text("Storm tonight")
     ///     .repeat(6, BroadcastInterval::minutes(10));
     /// let resp = session.broadcast(message).await?;
     /// println!("message_id: {}", resp.message_id);

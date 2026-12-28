@@ -331,3 +331,101 @@ async fn mock_session_rules() {
         }
     );
 }
+
+/// A reference used twice names the latest broadcast (SMPP 5.0 §4.6.1).
+#[tokio::test]
+async fn latest_broadcast_of_a_reference() {
+    let smsc = MockSmsc::start().await;
+    let session = bound(&smsc, "esme", SmppVersion::V5_0).await;
+    let tag = Tlv::USER_MESSAGE_REFERENCE;
+    for _ in 0..2 {
+        let message = broadcast().tlv(tag, [0, 7]);
+        session.broadcast(message).await.unwrap();
+    }
+    let by_reference = CancelBroadcastSm {
+        tlvs: vec![Tlv {
+            tag,
+            value: vec![0, 7],
+        }],
+        ..cancel("")
+    };
+    session.cancel_broadcast(by_reference).await.unwrap();
+    let cancelled: Vec<_> = smsc.broadcasts().iter().map(|b| b.cancelled).collect();
+    assert_eq!(cancelled, [false, true]);
+}
+
+/// Without a name, a cancellation is for all the broadcasts of the source address
+/// (SMPP 5.0 §4.6.2).
+#[tokio::test]
+async fn cancel_a_group_of_broadcasts() {
+    let weather = Tlv::broadcast_content_type(BroadcastContentType::WEATHER);
+    let index = Tlv::broadcast_content_type(BroadcastContentType::INDEX);
+    for (service_type, tlvs, expected) in [
+        ("", vec![], [true, true, false, false]),
+        ("CBS", vec![], [false, true, false, false]),
+        ("", vec![weather], [true, true, false, false]),
+        ("", vec![index], [false; 4]),
+        ("XXX", vec![], [false; 4]),
+    ] {
+        let smsc = MockSmsc::start().await;
+        let session = bound(&smsc, "esme", SmppVersion::V5_0).await;
+        let other = bound(&smsc, "other", SmppVersion::V5_0).await;
+        let with_service = BroadcastSm {
+            service_type: "CBS".into(),
+            ..broadcast()
+        };
+        let other_source = BroadcastSm {
+            source_addr: "99999".into(),
+            ..broadcast()
+        };
+        for message in [broadcast(), with_service, other_source] {
+            session.broadcast(message).await.unwrap();
+        }
+        other.broadcast(broadcast()).await.unwrap();
+
+        let group = CancelBroadcastSm {
+            service_type: service_type.into(),
+            tlvs,
+            ..cancel("")
+        };
+        let result = session.cancel_broadcast(group.clone()).await;
+        assert_eq!(result.is_ok(), expected.contains(&true));
+        let cancelled: Vec<_> = smsc.broadcasts().iter().map(|b| b.cancelled).collect();
+        assert_eq!(cancelled, expected, "{group:?}");
+        // Nothing left to cancel.
+        let result = session.cancel_broadcast(group).await;
+        assert!(is_rejected(result, CommandStatus::ESME_RBCASTCANCELFAIL));
+    }
+}
+
+/// The mandatory TLVs of a broadcast (SMPP 5.0 §4.4.1.1).
+#[tokio::test]
+async fn mock_refuses_a_broadcast_without_its_tlvs() {
+    let smsc = MockSmsc::start().await;
+    let session = bound(&smsc, "esme", SmppVersion::V5_0).await;
+    let without = |tag| {
+        let mut message = broadcast();
+        message.tlvs.retain(|tlv| tlv.tag != tag);
+        message
+    };
+    for tag in [
+        Tlv::BROADCAST_AREA_IDENTIFIER,
+        Tlv::BROADCAST_CONTENT_TYPE,
+        Tlv::BROADCAST_REP_NUM,
+        Tlv::BROADCAST_FREQUENCY_INTERVAL,
+    ] {
+        let result = session.broadcast(without(tag)).await;
+        assert!(is_rejected(result, CommandStatus::ESME_RMISSINGOPTPARAM));
+    }
+    assert!(smsc.broadcasts().is_empty());
+
+    session
+        .broadcast(without(Tlv::MESSAGE_PAYLOAD))
+        .await
+        .unwrap();
+    let immediate = BroadcastSm {
+        priority_flag: 1,
+        ..without(Tlv::BROADCAST_REP_NUM)
+    };
+    session.broadcast(immediate).await.unwrap();
+}

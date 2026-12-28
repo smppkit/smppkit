@@ -79,5 +79,9 @@ Only on sessions where both sides announced v5.0 (`SmppVersion::supports_broadca
 `congestion_state` is allowed in the response to any message. "Header only" PDUs
 still have no TLV in v5.0.
 
-`broadcast_rep_num`: implementations do not agree on its length, 1 or 2 bytes. We
-write 2 and read both.
+Mandatory TLVs of `broadcast_sm` (§4.4.1.1): `broadcast_area_identifier`,
+`broadcast_content_type`, `broadcast_rep_num` (not with `priority_flag` 1, §4.8.4.13)
+and `broadcast_frequency_interval`. The others are in §4.4.2.
+
+`broadcast_rep_num` has 2 bytes (§4.8.4.13). Some implementations, Wireshark included,
+take 1: we write 2 and read both.

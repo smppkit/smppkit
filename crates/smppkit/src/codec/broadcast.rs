@@ -28,7 +28,7 @@ use super::{
 pub struct BroadcastArea {
     /// How `details` describes the area, for example [`BroadcastArea::NAME`].
     pub format: u8,
-    /// The area itself, as it is on the wire.
+    /// The area itself, as it is on the wire. Max 100 bytes (§4.8.4.4.1).
     pub details: Vec<u8>,
 }
 
@@ -149,7 +149,8 @@ impl Tlv {
         }
     }
 
-    /// `broadcast_rep_num` (SMPP 5.0 §4.8.4.13): how many times to broadcast.
+    /// `broadcast_rep_num` (SMPP 5.0 §4.8.4.13): how many times to broadcast. `0`:
+    /// until the end of the validity period, or without end if there is none.
     pub fn broadcast_rep_num(count: u16) -> Self {
         Self {
             tag: Self::BROADCAST_REP_NUM,
@@ -194,7 +195,8 @@ fn areas_with(tlvs: &[Tlv], tag: u16) -> impl Iterator<Item = (BroadcastArea, Op
 /// use smppkit::codec::{BroadcastArea, BroadcastContentType, BroadcastInterval, BroadcastSm};
 ///
 /// let area = BroadcastArea::name("Paris");
-/// let broadcast = BroadcastSm::new("12345", area, BroadcastContentType::WEATHER, b"Storm")
+/// let broadcast = BroadcastSm::new("12345", area, BroadcastContentType::WEATHER, "")
+///     .text("Storm")
 ///     .area(BroadcastArea::name("Lyon"))
 ///     .repeat(6, BroadcastInterval::minutes(10));
 /// assert_eq!(broadcast.areas().len(), 2);
@@ -213,7 +215,8 @@ pub struct BroadcastSm {
     /// Broadcast to replace (§4.4.4), with `replace_if_present_flag`. Empty for a
     /// new one. Max 64 chars.
     pub message_id: String,
-    /// Message priority (§4.7.19).
+    /// Message priority (§4.7.19). `1` is an immediate broadcast on GSM: the SMSC then
+    /// ignores `broadcast_rep_num`.
     pub priority_flag: u8,
     /// Scheduled time (§4.7.23.1). Empty string means immediate.
     pub schedule_delivery_time: String,
@@ -223,15 +226,17 @@ pub struct BroadcastSm {
     pub replace_if_present_flag: u8,
     /// Data coding scheme (§4.7.7).
     pub data_coding: DataCoding,
-    /// Pre-defined message number. `0` means not used (§4.7.27).
+    /// Number of a message stored on the SMSC, to broadcast instead of a content
+    /// (§4.7.27). `0` means not used.
     pub sm_default_msg_id: u8,
     /// TLV parameters (§4.4.2), including the areas and the content.
     pub tlvs: Vec<Tlv>,
 }
 
 impl BroadcastSm {
-    /// Creates a message for the phones of `area`, broadcast once. The text goes in
-    /// a `message_payload` TLV.
+    /// Creates a message for the phones of `area`, broadcast once. `payload` is the
+    /// content, already encoded: it goes in a `message_payload` TLV. For a text, leave
+    /// it empty and call [`BroadcastSm::text`], which picks the encoding.
     ///
     /// Nothing is checked here: invalid values are reported on encode.
     pub fn new(
@@ -260,7 +265,8 @@ impl BroadcastSm {
         self
     }
 
-    /// Sets how many times to broadcast the message, and how often. Default: once.
+    /// Sets how many times to broadcast the message, and how often. Default: once. See
+    /// [`Tlv::broadcast_rep_num`] for a count of 0.
     #[must_use]
     pub fn repeat(mut self, count: u16, interval: BroadcastInterval) -> Self {
         for new in [
@@ -305,7 +311,8 @@ impl BroadcastSm {
 
     /// How many times to broadcast the message. `None` if it is missing or invalid.
     ///
-    /// Read from one or two bytes: implementations do not agree on the length.
+    /// The spec says two bytes (§4.8.4.13). One byte is read too: some implementations
+    /// send that.
     pub fn rep_num(&self) -> Option<u16> {
         match *self.tlv_value(Tlv::BROADCAST_REP_NUM)? {
             [count] => Some(count.into()),
@@ -325,7 +332,8 @@ impl BroadcastSm {
         })
     }
 
-    /// Content of the message: the `message_payload` TLV, or nothing.
+    /// Content of the message, as bytes: the `message_payload` TLV, or nothing. See
+    /// [`BroadcastSm::decode_text`] for the text.
     pub fn content(&self) -> &[u8] {
         self.tlv_value(Tlv::MESSAGE_PAYLOAD).unwrap_or_default()
     }
@@ -505,10 +513,12 @@ impl QueryBroadcastSmResp {
 /// Its response has no body.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CancelBroadcastSm {
-    /// Service type of the broadcasts to cancel (§4.7.25). Max 5 chars.
+    /// Service type of the broadcasts to cancel (§4.7.25), to cancel a group of them.
+    /// Max 5 chars.
     pub service_type: String,
     /// Identifier given in the `broadcast_sm_resp` (§4.7.14). Max 64 chars. Empty
-    /// to use a `user_message_reference` TLV instead.
+    /// to use a `user_message_reference` TLV instead. Without any of them, all the
+    /// pending broadcasts of this source address are cancelled (§4.6.2).
     pub message_id: String,
     /// TON of the source address of the broadcast (§4.7.1).
     pub source_addr_ton: u8,
@@ -516,7 +526,8 @@ pub struct CancelBroadcastSm {
     pub source_addr_npi: u8,
     /// Source address of the broadcast, as submitted (§4.7.29). Max 20 chars.
     pub source_addr: String,
-    /// Optional TLV parameters (§4.6.2.2), such as `user_message_reference`.
+    /// Optional TLV parameters (§4.6.2.2): `user_message_reference` and
+    /// `broadcast_content_type`.
     pub tlvs: Vec<Tlv>,
 }
 

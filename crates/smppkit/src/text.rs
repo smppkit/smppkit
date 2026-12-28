@@ -18,10 +18,12 @@
 //! // for part in parts { session.submit(part).await?; }
 //! # Ok::<(), smppkit::text::TextError>(())
 //! ```
+//!
+//! A broadcast is never split: see [`BroadcastSm::text`].
 
 use std::fmt;
 
-use crate::codec::{DataCoding, EsmClass, SubmitSm};
+use crate::codec::{BroadcastSm, DataCoding, EsmClass, SubmitSm, Tlv};
 
 /// Escape to the GSM extension table.
 const ESC: u8 = 0x1B;
@@ -293,6 +295,43 @@ impl SubmitSm {
                 ..self.clone()
             })
             .collect())
+    }
+}
+
+impl BroadcastSm {
+    /// Sets the text of the message: the `message_payload` TLV, with the
+    /// `data_coding` that fits, picked by [`Encoding::for_text`]. It is never split.
+    ///
+    /// ```
+    /// use smppkit::codec::{BroadcastArea, BroadcastContentType, BroadcastSm, DataCoding};
+    ///
+    /// let area = BroadcastArea::name("Paris");
+    /// let broadcast = BroadcastSm::new("12345", area, BroadcastContentType::WEATHER, "")
+    ///     .text("Storm tonight 🌩");
+    /// assert_eq!(broadcast.data_coding, DataCoding::UCS2);
+    /// assert_eq!(broadcast.decode_text().unwrap(), "Storm tonight 🌩");
+    /// ```
+    #[must_use]
+    pub fn text(mut self, text: &str) -> Self {
+        let encoding = Encoding::for_text(text);
+        // `for_text` picks an encoding that has every character.
+        let payload = Tlv::message_payload(encoding.encode(text).unwrap_or_default());
+        self.data_coding = encoding.data_coding();
+        match self.tlvs.iter_mut().find(|tlv| tlv.tag == payload.tag) {
+            Some(tlv) => *tlv = payload,
+            None => self.tlvs.push(payload),
+        }
+        self
+    }
+
+    /// The text of the message, decoded according to `data_coding`. `None` if
+    /// smppkit does not handle this encoding: see [`BroadcastSm::content`] for the
+    /// bytes.
+    ///
+    /// Empty if the message is a predefined one, see
+    /// [`BroadcastSm::sm_default_msg_id`].
+    pub fn decode_text(&self) -> Option<String> {
+        Encoding::from_data_coding(self.data_coding).map(|e| e.decode(self.content()))
     }
 }
 

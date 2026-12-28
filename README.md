@@ -99,6 +99,16 @@ nothing of SMPP 5.0 is sent to it. A 5.0 session adds:
 - `session.congestion_state()`: the load of the SMSC, from 0 to 100. Above 90, the session slows down by itself, see `throttle_pause`.
 - The TLVs and the error codes of SMPP 5.0.
 
+```rust
+let area = BroadcastArea::name("Paris");
+let message = BroadcastSm::new("12345", area, BroadcastContentType::WEATHER, "")
+    .text("Storm tonight 🌩") // the right encoding is picked
+    .repeat(6, BroadcastInterval::minutes(10));
+let response = session.broadcast(message).await?;
+```
+
+On the other side, `broadcast.areas()` and `broadcast.decode_text()` read it.
+
 The server and the mock SMSC answer each ESME in its own version. In your tests,
 `MockSmsc::broadcasts()` lists the broadcasts, `smsc.congestion_state(95)` simulates
 a busy SMSC, and `MockSmsc::start_v34()` an older one.

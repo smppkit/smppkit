@@ -151,7 +151,7 @@ fn broadcast_sm_wire() {
     check_wire(BROADCAST_SM, &Pdu::BroadcastSm(sm), OK, BROADCAST_SM_CUTS);
 }
 
-/// Implementations do not agree on the length of `broadcast_rep_num`.
+/// Two bytes in the spec (§4.8.4.13), one in some implementations.
 #[test]
 fn rep_num_in_one_or_two_bytes() {
     for (value, expected) in [
@@ -201,6 +201,33 @@ fn builder() {
     let sm = BroadcastSm::default().repeat(3, BroadcastInterval::hours(2));
     assert_eq!(sm.rep_num(), Some(3));
     assert_eq!(BroadcastInterval::seconds(1).unit, 0x08);
+}
+
+#[test]
+fn text_in_the_right_encoding() {
+    let area = BroadcastArea::name("A");
+    let sm = BroadcastSm::new("1", area, BroadcastContentType::INDEX, "old");
+    for (text, data_coding, content) in [
+        ("10 €", DataCoding::DEFAULT, &b"10 \x1Be"[..]),
+        ("ê", DataCoding::UCS2, &[0x00, 0xEA]),
+        ("", DataCoding::DEFAULT, &[]),
+    ] {
+        let sm = sm.clone().text(text);
+        assert_eq!((sm.data_coding, sm.content()), (data_coding, content));
+        assert_eq!(sm.decode_text().unwrap(), text);
+        // Replaced, not added.
+        assert_eq!(sm.tlvs.len(), 5);
+    }
+    // Never split.
+    let long = "ê".repeat(1000);
+    let sm = BroadcastSm::default().text(&long);
+    assert_eq!(sm.decode_text().unwrap(), long);
+
+    let binary = BroadcastSm {
+        data_coding: DataCoding(4),
+        ..sm
+    };
+    assert_eq!(binary.decode_text(), None);
 }
 
 #[test]
