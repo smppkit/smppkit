@@ -2,40 +2,87 @@
 
 ## Unreleased
 
-- IPv6 is documented and tested (#41).
-- `smppkit send --tls` accepts an IPv6 address in brackets: `--host [::1]` (#41).
-- Internal: the session code moves out of the client, so that a server can share it. No change in the API or the behavior (#92).
-- **Breaking**: the `tls` feature no longer turns `client` on. Only matters with `default-features = false, features = ["tls"]`: add `"client"` (#92).
+## 0.2.0 - 2026-12-28
+
+An SMSC server, SMPP 5.0, automatic reconnection, and typed fields. Some changes
+break code written for 0.1.0.
+
+### Migrating from 0.1.0
+
+**Typed fields** (#45). `esm_class`, `registered_delivery` and `data_coding` are no
+longer `u8`, in the PDUs, `TextPart`, `testkit::SubmittedMessage` and `Encoding`. The
+number is still there, in `.0`. The bytes on the wire do not change.
+
+| 0.1.0 | 0.2.0 |
+|---|---|
+| `esm_class: 0x40` | `esm_class: EsmClass::UDHI`, or `EsmClass(0x40)` |
+| `sm.esm_class & 0x40 != 0` | `sm.esm_class.has_udh()` |
+| `sm.data_coding == 8` | `sm.data_coding == DataCoding::UCS2`, or `sm.data_coding.0 == 8` |
+| `Encoding::from_data_coding(8)` | `Encoding::from_data_coding(DataCoding::UCS2)` |
+| `.registered_delivery(1)` | No change needed, or `RegisteredDelivery::RECEIPT` |
+
+**Other compile errors**
+
+- `SubmitSmResp`, `DeliverSmResp`, `SubmitMultiResp` and `ReplaceSm` have a new field `tlvs`: add `tlvs: vec![]` where you create one (#50).
+- `ClientError` is `#[non_exhaustive]`: a `match` needs a `_` arm (#47).
+- `Pdu` and `CommandId` have new variants, for the broadcast PDUs: a `match` without a `_` arm needs them (#50).
+- The feature `tls` no longer turns `client` on. With `default-features = false, features = ["tls"]`, add `"client"` (#92).
+- `Client`, before the bind, is no longer `Sync` nor `UnwindSafe`. `Session` does not change (#47).
+
+**Changes when it runs**
+
+- After `ESME_RTHROTTLED`, the client stops sending messages for one second. To get the behavior of 0.1.0: `Client::throttle_pause(Duration::ZERO)` (#47).
+- A TLV that only exists in SMPP 5.0, such as `billing_identification`, is refused with `ClientError::TlvNotSupported` on a 3.4 session (#50).
+- `MessageState` has `Scheduled` for 0 and `Skipped` for 9, which were `Other` (#50).
+- An ESME that binds to the mock SMSC with `interface_version` `0x50` gets a 5.0 session. For an SMSC that stays in 3.4: `MockSmsc::start_v34` (#50).
 - The mock SMSC reports a PDU with an invalid `command_length` as `MockEvent::DecodeFailed`. Before, it closed the connection without a word (#92).
-- Internal: CI checks each feature on its own, and that the core has no dependency (#92).
-- The README and the API docs say which feature to pick (#92).
-- New feature `server`: an SMSC server. Implement `server::Handler` to authenticate ESMEs and to accept their messages. Many sessions at once, window per session, SMPP 3.3 and 3.4 (#100). `ServerHandle::deliver` sends receipts and incoming messages to an account, on its RX or TRX sessions in turn (#101). `Handler::bind` returns the `Limits` of the account: sessions, window, messages per second. One bind too many is refused, or closes the oldest session; `Limits::count_by` changes what identifies a bind. `Server::max_connections` limits the connections, and `Server::silent_refusals` closes a refused bind without a response (#102). `ServerHandle::shutdown` ends the messages in progress and sends `unbind` before it closes (#103). With the `tls` feature, `Server::start_tls` takes a rustls `ServerConfig`, and `BindRequest::client_certificate` gives the certificate of the ESME (#104).
+
+### Client (feature `client`)
+
 - `Client::reconnecting` connects and binds again when the connection is lost, with a delay that doubles after each failure (`Client::reconnect_delay`). A message in flight returns `ClientError::Closed` and is never sent again. While the session reconnects, requests return the new `ClientError::NotConnected`: nothing was sent (#47).
 - `Session::state`, `Session::states` and `Session::wait_connected` tell if the session is connected, and why a reconnection failed (#47).
-- `Client::messages_per_second` limits the rate of the client, without bursts (#47).
-- After `ESME_RTHROTTLED`, the client stops sending messages for one second. `Client::throttle_pause` changes or removes this pause (#47).
-- **Breaking**: `ClientError` is `#[non_exhaustive]`: a `match` needs a `_` arm (#47).
-- **Breaking**: `esm_class`, `registered_delivery` and `data_coding` have a type instead of `u8`: `EsmClass`, `RegisteredDelivery` and `DataCoding`, with a constant for each value of the spec, such as `EsmClass::UDHI`. Any other value is kept: `DataCoding(0xF0)`. To update your code, wrap a number in the type, or read it with `.0`. `SubmitSm::registered_delivery(1)` still works. This also changes `TextPart`, `testkit::SubmittedMessage`, `Encoding::data_coding` and `Encoding::from_data_coding` (#45).
-- Common TLVs are typed: `SubmitSm::sar`, `receipted_message_id` and `message_state`, and `BindResp::sc_interface_version` read them, `Sar::to_tlvs`, `Tlv::message_payload`, `receipted_message_id`, `message_state` and `sc_interface_version` create them. `SubmitSm::tlv_value` gives the raw value of any tag (#45).
-- `MessageState::from_code` and `MessageState::code` convert a state from and to its number (#45).
-- `DeliveryReceipt::new`, `to_text` and `to_deliver_sm` create a receipt, and `receipt::format_date` its dates (#101).
-- `Pdu::command_id` gives the `command_id` of any PDU (#100).
-- SMPP 5.0: `Client::version(SmppVersion::V5_0)` asks for it. The session is in the lower version of both sides, and nothing of 5.0 is sent to an older peer. 3.4 stays the default (#50).
-- Broadcast to an area, in SMPP 5.0: `Session::broadcast`, `query_broadcast` and `cancel_broadcast` in the client, the same methods in `server::Handler`. In the codec: `BroadcastSm`, `QueryBroadcastSm`, `CancelBroadcastSm` and their responses (#50).
-- `congestion_state`, in SMPP 5.0: `Session::congestion_state` gives the load of the SMSC, and above 90 the client slows down, up to `Client::throttle_pause` per response. `server::Handler::congestion_state` sends it (#50).
+- `Client::messages_per_second` limits the rate of the client, without bursts. `Client::throttle_pause` sets the pause after `ESME_RTHROTTLED` (#47).
+
+### Server (new feature `server`)
+
+- `server::Server` is an SMSC server: implement `server::Handler` to authenticate ESMEs and to accept their messages. Many sessions at once, a window per session, SMPP 3.3, 3.4 and 5.0 (#100, #50).
+- `ServerHandle::deliver` sends receipts and incoming messages to an account, on its RX or TRX sessions in turn (#101).
+- `Handler::bind` returns the `Limits` of the account: sessions, window, messages per second. One bind too many is refused, or closes the oldest session. `Limits::count_by` changes what identifies a bind (#102).
+- `Server::max_connections` limits the connections, and `Server::silent_refusals` closes a refused bind without a response (#102).
+- `ServerHandle::shutdown` ends the messages in progress and sends `unbind` before it closes (#103).
+- With the `tls` feature, `Server::start_tls` takes a rustls `ServerConfig`, and `BindRequest::client_certificate` gives the certificate of the ESME (#104).
+
+### SMPP 5.0
+
+- `Client::version(SmppVersion::V5_0)` asks for it. The session is in the lower version of both sides, and nothing of 5.0 is sent to an older peer. 3.4 stays the default (#50).
+- Broadcast to an area: `Session::broadcast`, `query_broadcast` and `cancel_broadcast` in the client, the same methods in `server::Handler`. `BroadcastSm::text` sets the text in the right encoding, and `BroadcastSm::decode_text` reads it (#50).
+- `Session::congestion_state` gives the load of the SMSC. Above 90, the client slows down, up to `Client::throttle_pause` per response. `server::Handler::congestion_state` sends it (#50).
 - The error codes, TLV tags and message states of SMPP 5.0 have a named constant. `SmppVersion::supports_tlv` tells if a TLV can go to a peer (#50).
-- Mock SMSC: `broadcasts`, `on_broadcast`, `congestion_state`, and `start_v34` for an SMSC without SMPP 5.0 (#50).
-- Command line: `smppkit send --broadcast-area` and `--smpp-version`, `congestion` in the mock, and `broadcast_sm` in its script (#50).
-- `BroadcastSm::text` sets the text of a broadcast in the right encoding, and `BroadcastSm::decode_text` reads it (#50).
-- The mock SMSC follows the SMPP 5.0 specification for broadcasts: a missing mandatory TLV is refused, a `user_message_reference` used twice names the latest one, and a cancellation without `message_id` nor reference is for all those of the source address (#50).
-- The mock SMSC replaces a broadcast sent with `replace_if_present_flag` 1, found by its `message_id` or its `user_message_reference`. `SubmittedBroadcast::replaced` keeps the previous versions (#50).
+
+### Codec and messages
+
+- `EsmClass`, `RegisteredDelivery` and `DataCoding` have a constant for each value of the spec. Any other value is kept: `DataCoding(0xF0)` (#45).
+- Common TLVs are typed. `SubmitSm::sar`, `receipted_message_id` and `message_state`, and `BindResp::sc_interface_version` read them. `Sar::to_tlvs`, `Tlv::message_payload`, `receipted_message_id`, `message_state` and `sc_interface_version` create them. `SubmitSm::tlv_value` gives the raw value of any tag (#45).
+- `DeliveryReceipt::new`, `to_text` and `to_deliver_sm` create a receipt, and `receipt::format_date` its dates (#101).
+- `MessageState::from_code` and `MessageState::code` convert a state from and to its number (#45).
 - `Encoding::encode` encodes a text without splitting it (#50).
-- **Breaking**: `SubmitSmResp`, `DeliverSmResp`, `SubmitMultiResp` and `ReplaceSm` have a new field `tlvs`, for the TLVs that SMPP 5.0 allows there. Before, they were ignored. To update your code, add `tlvs: vec![]` (#50).
-- **Breaking**: `Pdu` and `CommandId` have new variants for the broadcast PDUs: a `match` without a `_` arm needs them (#50).
-- **Breaking**: an ESME that binds to the mock SMSC with `interface_version` `0x50` now gets a 5.0 session instead of 3.4 (#50).
-- **Breaking**: a TLV that only exists in SMPP 5.0, such as `billing_identification`, is refused with `TlvNotSupported` on a 3.4 session (#50).
-- **Breaking**: `MessageState::from_code` gives `Scheduled` for 0 and `Skipped` for 9, instead of `Other` (#50).
-- Internal: the decoder is fuzzed, every week in CI and by hand with `cargo fuzz` (#12).
+- `Pdu::command_id` gives the `command_id` of any PDU (#100).
+
+### Mock SMSC (feature `testkit`)
+
+- Broadcasts: `MockSmsc::broadcasts` lists them, `on_broadcast` scripts the answers. A broadcast sent with `replace_if_present_flag` 1 replaces the one named by its `message_id` or its `user_message_reference`, and `SubmittedBroadcast::replaced` keeps the previous versions (#50).
+- `congestion_state` simulates a busy SMSC, and `start_v34` one without SMPP 5.0 (#50).
+
+### Command line (`smppkit-cli`, not on crates.io)
+
+- `smppkit send --broadcast-area` and `--smpp-version`. In the mock, the `congestion` command, and `broadcast_sm` in its script (#50).
+- `smppkit send --tls` accepts an IPv6 address in brackets: `--host [::1]` (#41).
+
+### Documentation and tests
+
+- IPv6 is documented and tested (#41).
+- The README and the API docs say which feature to pick (#92).
+- The decoder is fuzzed, every week in CI and by hand with `cargo fuzz` (#12).
 
 ## 0.1.0 - 2026-12-28
 
