@@ -12,9 +12,9 @@
 //!
 //! | Bind variant | ESME may send | ESME may receive |
 //! |---|---|---|
-//! | `bind_transmitter` (TX) | `submit_sm` | — |
-//! | `bind_receiver` (RX) | — | `deliver_sm` |
-//! | `bind_transceiver` (TRX) | `submit_sm` | `deliver_sm` |
+//! | `bind_transmitter` (TX) | `submit_sm`, `data_sm` | — |
+//! | `bind_receiver` (RX) | — | `deliver_sm`, `data_sm` |
+//! | `bind_transceiver` (TRX) | `submit_sm`, `data_sm` | `deliver_sm`, `data_sm` |
 //!
 //! This codec layer is stateless and does not enforce these rules. Enforcement
 //! is the responsibility of the session layer (the `client` feature).
