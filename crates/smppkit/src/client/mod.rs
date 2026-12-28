@@ -50,8 +50,8 @@ use tokio::task::JoinHandle;
 use tokio::time;
 
 use crate::codec::{
-    BindBody, CommandId, CommandStatus, DecodeError, DeliverSmResp, EncodeError, HEADER_LEN,
-    HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, SubmitSmResp,
+    BindBody, CommandId, CommandStatus, DecodeError, DeliverSmResp, DisplayTag, EncodeError,
+    HEADER_LEN, HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, SubmitSmResp,
 };
 
 // ── constants ─────────────────────────────────────────────────────────────────
@@ -103,14 +103,15 @@ impl fmt::Display for ClientError {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Encode(e) => write!(f, "encode error: {e}"),
             Self::Decode(e) => write!(f, "decode error: {e}"),
-            Self::BindFailed(s) => write!(f, "bind failed: command_status=0x{:08x}", s.0),
-            Self::Rejected(s) => write!(f, "request rejected: command_status=0x{:08x}", s.0),
+            Self::BindFailed(s) => write!(f, "bind failed: command_status={s}"),
+            Self::Rejected(s) => write!(f, "request rejected: command_status={s}"),
             Self::UnexpectedResponse => write!(f, "response of the wrong type"),
             Self::Timeout => write!(f, "request timed out"),
             Self::Closed => write!(f, "connection closed"),
             Self::TlvNotSupported { tag } => write!(
                 f,
-                "TLV 0x{tag:04X} cannot be sent: the SMSC did not announce SMPP 3.4"
+                "TLV {} cannot be sent: the SMSC did not announce SMPP 3.4",
+                DisplayTag(*tag)
             ),
             Self::TransceiverNotSupported => {
                 write!(f, "bind_transceiver does not exist in SMPP 3.3")

@@ -1,3 +1,5 @@
+use std::fmt;
+
 /// SMPP 3.4 `command_id` values (spec section 5.1.2.1).
 ///
 /// Unknown values are kept as [`CommandId::Other`] so that the decoder never
@@ -97,29 +99,152 @@ impl CommandId {
 
 /// SMPP `command_status` (spec section 5.1.3). Kept as a raw value with named
 /// constants, because SMSCs use many vendor-specific codes.
+///
+/// Displayed with its name when it has one: `0x00000058 (ESME_RTHROTTLED)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CommandStatus(pub u32);
 
-#[allow(missing_docs)]
-impl CommandStatus {
-    pub const ESME_ROK: Self = Self(0x0000_0000);
-    pub const ESME_RINVMSGLEN: Self = Self(0x0000_0001);
-    pub const ESME_RINVCMDLEN: Self = Self(0x0000_0002);
-    pub const ESME_RINVCMDID: Self = Self(0x0000_0003);
-    pub const ESME_RINVBNDSTS: Self = Self(0x0000_0004);
-    pub const ESME_RALYBND: Self = Self(0x0000_0005);
-    pub const ESME_RSYSERR: Self = Self(0x0000_0008);
-    pub const ESME_RINVSRCADR: Self = Self(0x0000_000A);
-    pub const ESME_RINVDSTADR: Self = Self(0x0000_000B);
-    pub const ESME_RBINDFAIL: Self = Self(0x0000_000D);
-    pub const ESME_RINVPASWD: Self = Self(0x0000_000E);
-    pub const ESME_RINVSYSID: Self = Self(0x0000_000F);
-    pub const ESME_RMSGQFUL: Self = Self(0x0000_0014);
-    pub const ESME_RTHROTTLED: Self = Self(0x0000_0058);
+/// Defines the constants, [`CommandStatus::name`] and [`CommandStatus::from_name`]
+/// from one list, so that they cannot diverge.
+macro_rules! command_status {
+    ($($(#[$doc:meta])* $name:ident = $value:literal;)*) => {
+        impl CommandStatus {
+            $($(#[$doc])* pub const $name: Self = Self($value);)*
 
+            /// Name of the status in the spec, for example `ESME_RTHROTTLED`, or
+            /// `None` for a reserved or vendor-specific code.
+            pub fn name(self) -> Option<&'static str> {
+                match self.0 {
+                    $($value => Some(stringify!($name)),)*
+                    _ => None,
+                }
+            }
+
+            /// Status with this name in the spec, for example `ESME_RTHROTTLED`.
+            /// The reverse of [`CommandStatus::name`].
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $(stringify!($name) => Some(Self::$name),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+command_status! {
+    /// No error.
+    ESME_ROK = 0x0000_0000;
+    /// Invalid message length.
+    ESME_RINVMSGLEN = 0x0000_0001;
+    /// Invalid command length.
+    ESME_RINVCMDLEN = 0x0000_0002;
+    /// Invalid command ID.
+    ESME_RINVCMDID = 0x0000_0003;
+    /// Incorrect bind status for this command.
+    ESME_RINVBNDSTS = 0x0000_0004;
+    /// The ESME is already bound.
+    ESME_RALYBND = 0x0000_0005;
+    /// Invalid priority flag.
+    ESME_RINVPRTFLG = 0x0000_0006;
+    /// Invalid registered delivery flag.
+    ESME_RINVREGDLVFLG = 0x0000_0007;
+    /// System error.
+    ESME_RSYSERR = 0x0000_0008;
+    /// Invalid source address.
+    ESME_RINVSRCADR = 0x0000_000A;
+    /// Invalid destination address.
+    ESME_RINVDSTADR = 0x0000_000B;
+    /// Invalid message ID.
+    ESME_RINVMSGID = 0x0000_000C;
+    /// Bind failed.
+    ESME_RBINDFAIL = 0x0000_000D;
+    /// Invalid password.
+    ESME_RINVPASWD = 0x0000_000E;
+    /// Invalid system ID.
+    ESME_RINVSYSID = 0x0000_000F;
+    /// `cancel_sm` failed.
+    ESME_RCANCELFAIL = 0x0000_0011;
+    /// `replace_sm` failed.
+    ESME_RREPLACEFAIL = 0x0000_0013;
+    /// Message queue full.
+    ESME_RMSGQFUL = 0x0000_0014;
+    /// Invalid service type.
+    ESME_RINVSERTYP = 0x0000_0015;
+    /// Invalid number of destinations.
+    ESME_RINVNUMDESTS = 0x0000_0033;
+    /// Invalid distribution list name.
+    ESME_RINVDLNAME = 0x0000_0034;
+    /// Invalid destination flag (`submit_multi`).
+    ESME_RINVDESTFLAG = 0x0000_0040;
+    /// Invalid "submit with replace" request.
+    ESME_RINVSUBREP = 0x0000_0042;
+    /// Invalid `esm_class`.
+    ESME_RINVESMCLASS = 0x0000_0043;
+    /// Cannot submit to the distribution list.
+    ESME_RCNTSUBDL = 0x0000_0044;
+    /// `submit_sm` or `submit_multi` failed.
+    ESME_RSUBMITFAIL = 0x0000_0045;
+    /// Invalid source address TON.
+    ESME_RINVSRCTON = 0x0000_0048;
+    /// Invalid source address NPI.
+    ESME_RINVSRCNPI = 0x0000_0049;
+    /// Invalid destination address TON.
+    ESME_RINVDSTTON = 0x0000_0050;
+    /// Invalid destination address NPI.
+    ESME_RINVDSTNPI = 0x0000_0051;
+    /// Invalid `system_type`.
+    ESME_RINVSYSTYP = 0x0000_0053;
+    /// Invalid `replace_if_present` flag.
+    ESME_RINVREPFLAG = 0x0000_0054;
+    /// Invalid number of messages.
+    ESME_RINVNUMMSGS = 0x0000_0055;
+    /// Throttling error: the ESME exceeded its allowed message limits.
+    ESME_RTHROTTLED = 0x0000_0058;
+    /// Invalid scheduled delivery time.
+    ESME_RINVSCHED = 0x0000_0061;
+    /// Invalid validity period (expiry time).
+    ESME_RINVEXPIRY = 0x0000_0062;
+    /// Predefined message invalid or not found.
+    ESME_RINVDFTMSGID = 0x0000_0063;
+    /// ESME receiver temporary application error.
+    ESME_RX_T_APPN = 0x0000_0064;
+    /// ESME receiver permanent application error.
+    ESME_RX_P_APPN = 0x0000_0065;
+    /// ESME receiver rejected the message.
+    ESME_RX_R_APPN = 0x0000_0066;
+    /// `query_sm` failed.
+    ESME_RQUERYFAIL = 0x0000_0067;
+    /// Error in the optional part of the PDU body.
+    ESME_RINVOPTPARSTREAM = 0x0000_00C0;
+    /// Optional parameter not allowed.
+    ESME_ROPTPARNOTALLWD = 0x0000_00C1;
+    /// Invalid parameter length.
+    ESME_RINVPARLEN = 0x0000_00C2;
+    /// Expected optional parameter missing.
+    ESME_RMISSINGOPTPARAM = 0x0000_00C3;
+    /// Invalid optional parameter value.
+    ESME_RINVOPTPARAMVAL = 0x0000_00C4;
+    /// Delivery failure (`data_sm_resp`).
+    ESME_RDELIVERYFAILURE = 0x0000_00FE;
+    /// Unknown error.
+    ESME_RUNKNOWNERR = 0x0000_00FF;
+}
+
+impl CommandStatus {
     /// True when the status is `ESME_ROK`.
     pub fn is_ok(self) -> bool {
         self == Self::ESME_ROK
+    }
+}
+
+impl fmt::Display for CommandStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "0x{:08x}", self.0)?;
+        match self.name() {
+            Some(name) => write!(f, " ({name})"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -145,5 +270,31 @@ mod tests {
     fn response_bit() {
         assert!(CommandId::SubmitSmResp.is_response());
         assert!(!CommandId::SubmitSm.is_response());
+    }
+
+    #[test]
+    fn status_names() {
+        for (raw, name) in [
+            (0x0000_0000, "ESME_ROK"),
+            (0x0000_0058, "ESME_RTHROTTLED"),
+            (0x0000_00C4, "ESME_RINVOPTPARAMVAL"),
+            (0x0000_00FF, "ESME_RUNKNOWNERR"),
+        ] {
+            assert_eq!(CommandStatus(raw).name(), Some(name));
+            assert_eq!(CommandStatus::from_name(name), Some(CommandStatus(raw)));
+        }
+        // Reserved in the spec, then vendor-specific (0x0400 to 0x04FF).
+        assert_eq!(CommandStatus(0x0000_0009).name(), None);
+        assert_eq!(CommandStatus(0x0000_0400).name(), None);
+        assert_eq!(CommandStatus::from_name("ESME_RTHROTLED"), None);
+    }
+
+    #[test]
+    fn status_display() {
+        assert_eq!(
+            CommandStatus::ESME_RTHROTTLED.to_string(),
+            "0x00000058 (ESME_RTHROTTLED)"
+        );
+        assert_eq!(CommandStatus(0x0000_0400).to_string(), "0x00000400");
     }
 }

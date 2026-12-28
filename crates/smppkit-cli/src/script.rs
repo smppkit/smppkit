@@ -104,19 +104,9 @@ impl<'de> Deserialize<'de> for Answer {
 
 /// Reads the name of a status, or its value in hexadecimal.
 fn parse_status(text: &str) -> Option<CommandStatus> {
-    macro_rules! by_name {
-        ($($name:ident)*) => {
-            match text {
-                $(stringify!($name) => return Some(CommandStatus::$name),)*
-                _ => {}
-            }
-        };
+    if let Some(status) = CommandStatus::from_name(text) {
+        return Some(status);
     }
-    by_name!(
-        ESME_ROK ESME_RINVMSGLEN ESME_RINVCMDLEN ESME_RINVCMDID ESME_RINVBNDSTS ESME_RALYBND
-        ESME_RSYSERR ESME_RINVSRCADR ESME_RINVDSTADR ESME_RBINDFAIL ESME_RINVPASWD
-        ESME_RINVSYSID ESME_RMSGQFUL ESME_RTHROTTLED
-    );
     let digits = text.strip_prefix("0x")?;
     u32::from_str_radix(digits, 16).ok().map(CommandStatus)
 }
@@ -188,6 +178,10 @@ mod tests {
         let throttled = Answer::Status(CommandStatus::ESME_RTHROTTLED);
         for (json, expected) in [
             (r#""ESME_RTHROTTLED""#, throttled),
+            (
+                r#""ESME_RSUBMITFAIL""#,
+                Answer::Status(CommandStatus::ESME_RSUBMITFAIL),
+            ),
             (r#""0x58""#, throttled),
             (r#""0x00000058""#, throttled),
             ("88", throttled),
