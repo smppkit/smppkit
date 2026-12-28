@@ -1,0 +1,74 @@
+//! Rate limit of the messages sent, and the pause that a throttled one causes.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::time::{self, Instant};
+
+/// How late a message can be and still keep the schedule of the next ones. Timers have a precision of
+/// one millisecond: without this, a high rate would never be reached.
+const CATCH_UP: Duration = Duration::from_millis(2);
+
+/// Decides when each message can leave. Kept across reconnections.
+pub(super) struct Pacer {
+    /// Held by the message that leaves next: the others wait in order.
+    turn: tokio::sync::Mutex<()>,
+    /// When the next message can leave.
+    next: Mutex<Instant>,
+    /// Time between two messages. Zero without a limit.
+    interval: Duration,
+    /// How long to stop after `ESME_RTHROTTLED`.
+    pause: Duration,
+}
+
+impl Pacer {
+    /// A rate of 0 counts as 1.
+    pub(super) fn new(messages_per_second: Option<u32>, pause: Duration) -> Self {
+        let interval = messages_per_second.map_or(0, |rate| {
+            // Rounded up, so as not to exceed the rate.
+            1_000_000_000_u64.div_ceil(u64::from(rate.max(1)))
+        });
+        Self {
+            turn: tokio::sync::Mutex::new(()),
+            next: Mutex::new(Instant::now()),
+            interval: Duration::from_nanos(interval),
+            pause,
+        }
+    }
+
+    /// Waits until one more message can leave. A caller that gives up takes no
+    /// place in the schedule.
+    pub(super) async fn wait(&self) {
+        let _turn = self.turn.lock().await;
+        while let Err(next) = self.try_take() {
+            // Checked again after: a pause may have started.
+            time::sleep_until(next).await;
+        }
+    }
+
+    /// Takes the next place in the schedule, or says when it comes.
+    fn try_take(&self) -> Result<(), Instant> {
+        let mut next = self.next();
+        let now = Instant::now();
+        if *next > now {
+            return Err(*next);
+        }
+        // Idle time gives no right to go faster: the schedule starts again.
+        let slot = if now - *next <= CATCH_UP { *next } else { now };
+        *next = slot + self.interval;
+        Ok(())
+    }
+
+    /// The SMSC answered `ESME_RTHROTTLED`: stops for a while.
+    pub(super) fn throttled(&self) {
+        let now = Instant::now();
+        // A pause too long for the clock is no reason to panic.
+        let resume = now.checked_add(self.pause).unwrap_or(now);
+        let mut next = self.next();
+        *next = (*next).max(resume);
+    }
+
+    fn next(&self) -> MutexGuard<'_, Instant> {
+        self.next.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}

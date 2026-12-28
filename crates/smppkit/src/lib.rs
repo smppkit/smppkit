@@ -5,6 +5,10 @@
 //! | You want to | Look at |
 //! |---|---|
 //! | Connect, send and receive | [`client`] |
+#![cfg_attr(
+    feature = "client",
+    doc = "| Reconnect automatically, limit the rate | [`Client::reconnecting`](client::Client::reconnecting), [`Client::messages_per_second`](client::Client::messages_per_second) |"
+)]
 //! | Send accents, emoji or long texts | [`text`], [`SubmitSm::split_text`](codec::SubmitSm::split_text) |
 //! | Join the parts of long incoming messages | [`reassembly`] |
 //! | Know if a message was delivered | [`receipt`], [`SubmitSm::delivery_receipt`](codec::SubmitSm::delivery_receipt) |

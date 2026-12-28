@@ -625,7 +625,7 @@ impl From<RequestError> for DeliverError {
         match e {
             RequestError::Encode(e) => Self::Encode(e),
             RequestError::Timeout => Self::Timeout,
-            RequestError::Closed => Self::Closed,
+            RequestError::Closed | RequestError::NotSent => Self::Closed,
             RequestError::TlvNotSupported { tag } => Self::TlvNotSupported { tag },
         }
     }

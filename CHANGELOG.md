@@ -10,6 +10,11 @@
 - Internal: CI checks each feature on its own, and that the core has no dependency (#92).
 - The README and the API docs say which feature to pick (#92).
 - New feature `server`: an SMSC server. Implement `server::Handler` to authenticate ESMEs and to accept their messages. Many sessions at once, window per session, SMPP 3.3 and 3.4 (#100). `ServerHandle::deliver` sends receipts and incoming messages to an account, on its RX or TRX sessions in turn (#101). `Handler::bind` returns the `Limits` of the account: sessions, window, messages per second. One bind too many is refused, or closes the oldest session; `Limits::count_by` changes what identifies a bind. `Server::max_connections` limits the connections, and `Server::silent_refusals` closes a refused bind without a response (#102). `ServerHandle::shutdown` ends the messages in progress and sends `unbind` before it closes (#103). With the `tls` feature, `Server::start_tls` takes a rustls `ServerConfig`, and `BindRequest::client_certificate` gives the certificate of the ESME (#104).
+- `Client::reconnecting` connects and binds again when the connection is lost, with a delay that doubles after each failure (`Client::reconnect_delay`). A message in flight returns `ClientError::Closed` and is never sent again. While the session reconnects, requests return the new `ClientError::NotConnected`: nothing was sent (#47).
+- `Session::state`, `Session::states` and `Session::wait_connected` tell if the session is connected, and why a reconnection failed (#47).
+- `Client::messages_per_second` limits the rate of the client, without bursts (#47).
+- After `ESME_RTHROTTLED`, the client stops sending messages for one second. `Client::throttle_pause` changes or removes this pause (#47).
+- **Breaking**: `ClientError` is `#[non_exhaustive]`: a `match` needs a `_` arm (#47).
 - `DeliveryReceipt::new`, `to_text` and `to_deliver_sm` create a receipt, and `receipt::format_date` its dates (#101).
 - `Pdu::command_id` gives the `command_id` of any PDU (#100).
 - Internal: the decoder is fuzzed, every week in CI and by hand with `cargo fuzz` (#12).
