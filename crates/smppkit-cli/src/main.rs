@@ -5,9 +5,9 @@
 //!   errors, delays or disconnections.
 //!   `--mask-numbers` and `--mask-text` hide phone numbers and message texts.
 //! - `smppkit send --host H --system-id ID --password PW --to TO --text MSG`:
-//!   bind, submit, and wait for the delivery receipt. With `--tls`, over TLS.
+//!   bind, submit, and wait for the delivery receipt. With `--data-sm`, in a
+//!   `data_sm`. With `--tls`, over TLS.
 
-mod framing;
 mod mock;
 mod script;
 mod send;
@@ -84,6 +84,9 @@ enum Cmd {
         /// Message text. Sent as GSM 7-bit or UCS-2, in several parts if long.
         #[arg(long)]
         text: String,
+        /// Send a data_sm instead of a submit_sm.
+        #[arg(long)]
+        data_sm: bool,
         /// Connect over TLS. The certificate must be valid for --host.
         #[arg(long)]
         tls: bool,
@@ -139,6 +142,7 @@ async fn run(command: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             from,
             to,
             text,
+            data_sm,
             tls: use_tls,
             ca,
             cert,
@@ -150,14 +154,20 @@ async fn run(command: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
+            let message = send::Message {
+                from,
+                to,
+                text,
+                data_sm,
+            };
             println!("connecting to {host}:{port}...");
             let stream = TcpStream::connect(format!("{host}:{port}")).await?;
             match config {
                 Some(config) => {
                     let stream = tls::handshake(stream, host, config).await?;
-                    send::run(stream, &system_id, &password, &from, &to, &text).await
+                    send::run(stream, &system_id, &password, &message).await
                 }
-                None => send::run(stream, &system_id, &password, &from, &to, &text).await,
+                None => send::run(stream, &system_id, &password, &message).await,
             }
         }
     }

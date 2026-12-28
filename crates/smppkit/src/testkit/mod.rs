@@ -52,8 +52,8 @@ use tokio::time::sleep;
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
 use crate::codec::{
-    BindResp, CommandStatus, DecodeError, EncodeError, HEADER_LEN, HeaderOnlyBody, MAX_PDU_LEN,
-    Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
+    BindResp, CommandStatus, DataSm, DataSmResp, DecodeError, EncodeError, HEADER_LEN,
+    HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
 use crate::privacy::mask_receipt_text;
 
@@ -63,31 +63,34 @@ use script::{Action, Script};
 
 // ── public types ──────────────────────────────────────────────────────────────
 
-/// A `submit_sm` PDU recorded by the mock SMSC.
+/// A message recorded by the mock SMSC, from a `submit_sm` or a `data_sm`.
 #[derive(Debug, Clone)]
 pub struct SubmittedMessage {
-    /// SMSC-assigned message identifier (echoed in `submit_sm_resp`).
+    /// SMSC-assigned message identifier, given in the response.
     pub message_id: String,
+    /// Whether it came in a `data_sm`. Its receipt is then a `data_sm` too.
+    pub data_sm: bool,
     /// `system_id` of the ESME that submitted it, from its bind request.
     pub system_id: String,
     /// TON of the source address (§5.2.5).
     pub source_addr_ton: u8,
     /// NPI of the source address (§5.2.6).
     pub source_addr_npi: u8,
-    /// Source address from the `submit_sm`.
+    /// Source address.
     pub source_addr: String,
     /// TON of the destination address (§5.2.5).
     pub dest_addr_ton: u8,
     /// NPI of the destination address (§5.2.6).
     pub dest_addr_npi: u8,
-    /// Destination address from the `submit_sm`.
+    /// Destination address.
     pub destination_addr: String,
-    /// `esm_class` from the `submit_sm`. With `0x40`, `short_message` starts
+    /// `esm_class` of the message. With `0x40`, `short_message` starts
     /// with a user data header.
     pub esm_class: u8,
-    /// `data_coding` from the `submit_sm`: encoding of `short_message`.
+    /// `data_coding` of the message: encoding of `short_message`.
     pub data_coding: u8,
-    /// Short message content from the `submit_sm`.
+    /// Content: `short_message` of a `submit_sm`, `message_payload` TLV of a
+    /// `data_sm`.
     pub short_message: Vec<u8>,
     /// When the mock received it, as `YYMMDDhhmm` in UTC.
     pub submit_date: String,
@@ -106,7 +109,7 @@ pub enum MockError {
 impl fmt::Display for MockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownMessageId => write!(f, "no submit_sm was given this message_id"),
+            Self::UnknownMessageId => write!(f, "no message was given this message_id"),
             Self::InvalidReceipt(e) => write!(f, "cannot encode the receipt: {e}"),
         }
     }
@@ -156,9 +159,10 @@ pub enum MockEvent {
         /// `message_id` of the message.
         message_id: String,
     },
-    /// The ESME answered a `deliver_sm` that was never sent to it, or answered
-    /// twice. A response must carry the `sequence_number` of its request. The
-    /// mock rejects it with a `generic_nack`.
+    /// The ESME answered a `deliver_sm` or a `data_sm` that was never sent to it,
+    /// answered twice, or with the response of the other one. A response must
+    /// carry the `sequence_number` of its request. The mock rejects it with a
+    /// `generic_nack`.
     UnexpectedResponse {
         /// Address of the ESME.
         peer: SocketAddr,
@@ -275,6 +279,44 @@ impl MockState {
         }
     }
 
+    /// Version of a session, or of the mock before the bind.
+    fn version_of(&self, conn_id: u64) -> SmppVersion {
+        self.sessions
+            .get(&conn_id)
+            .map_or(self.version, |s| s.version)
+    }
+
+    /// Records a message that is accepted, and returns its new `message_id`.
+    fn record(&mut self, conn_id: u64, sm: SubmitSm, data_sm: bool) -> String {
+        let system_id = self
+            .sessions
+            .get(&conn_id)
+            .map_or(String::new(), |s| s.system_id.clone());
+        let message_id = message_id(self.next_message_id, self.version_of(conn_id));
+        self.next_message_id += 1;
+        let short_message = if data_sm {
+            sm.content().to_vec()
+        } else {
+            sm.short_message
+        };
+        self.submitted.push(SubmittedMessage {
+            message_id: message_id.clone(),
+            data_sm,
+            system_id,
+            source_addr_ton: sm.source_addr_ton,
+            source_addr_npi: sm.source_addr_npi,
+            source_addr: sm.source_addr,
+            dest_addr_ton: sm.dest_addr_ton,
+            dest_addr_npi: sm.dest_addr_npi,
+            destination_addr: sm.destination_addr,
+            esm_class: sm.esm_class,
+            data_coding: sm.data_coding,
+            short_message,
+            submit_date: receipt_date(SystemTime::now()),
+        });
+        message_id
+    }
+
     fn end_session(&mut self, conn_id: u64) {
         if self.sessions.remove(&conn_id).is_some() {
             self.receipts.on_session_end(conn_id, &self.sessions);
@@ -288,14 +330,14 @@ impl MockState {
 ///
 /// Accepts `bind_transmitter`, `bind_receiver`, and `bind_transceiver` and
 /// enforces SMPP 3.4 session rules (§2.1):
-/// - TX sessions may send `submit_sm`; they do not receive `deliver_sm`.
-/// - RX sessions receive `deliver_sm`; they may not send `submit_sm`.
-/// - TRX sessions may both send `submit_sm` and receive `deliver_sm`.
+/// - TX sessions send messages (`submit_sm`, `data_sm`) but receive nothing.
+/// - RX sessions receive receipts (`deliver_sm`, `data_sm`) but may not send
+///   messages.
+/// - TRX sessions do both.
 ///
-/// Automatically answers `submit_sm` with an incrementing `message_id` and
+/// Automatically answers each message with an incrementing `message_id` and
 /// answers `enquire_link`, unless scripted otherwise, see [`MockRule`]. Use
-/// [`MockSmsc::deliver_receipt`] to push a `deliver_sm` delivery receipt to the
-/// bound ESME.
+/// [`MockSmsc::deliver_receipt`] to push a delivery receipt to the bound ESME.
 pub struct MockSmsc {
     addr: SocketAddr,
     state: Arc<Mutex<MockState>>,
@@ -318,7 +360,7 @@ impl MockSmsc {
 
     /// Starts a mock SMSC that only speaks SMPP 3.3, on a random localhost port.
     ///
-    /// It rejects `bind_transceiver` as an unknown command, never sends a TLV,
+    /// It rejects `bind_transceiver` and `data_sm` as unknown commands, never sends a TLV,
     /// ignores the ones it receives, and keeps `message_id` to 8 characters. A
     /// regular mock treats each ESME that binds with an `interface_version`
     /// below `0x34` in the same way (§3.4).
@@ -396,8 +438,8 @@ impl MockSmsc {
         MockEvents { rx }
     }
 
-    /// Returns all messages accepted so far. A `submit_sm` refused with an error
-    /// status is not one of them.
+    /// Returns all messages accepted so far. A message refused with an error status
+    /// is not one of them.
     pub fn submitted(&self) -> Vec<SubmittedMessage> {
         self.state.lock().unwrap().submitted.clone()
     }
@@ -410,10 +452,13 @@ impl MockSmsc {
         self.state.lock().unwrap().mask_receipt_text = mask;
     }
 
-    /// Sends a `deliver_sm` delivery receipt to the bound ESME for the given
-    /// `message_id`.
+    /// Sends a delivery receipt to the bound ESME for the given `message_id`: a
+    /// `deliver_sm` for a `submit_sm`, a `data_sm` for a `data_sm`.
     ///
-    /// The source address of the `deliver_sm` is the original
+    /// In a `data_sm`, the text of the receipt is in the `message_payload` TLV.
+    /// The `receipted_message_id` and `message_state` TLVs are there too.
+    ///
+    /// The source address of the receipt is the original
     /// `destination_addr` and the destination address is the original
     /// `source_addr`, with their TON and NPI, matching standard SMSC
     /// delivery-receipt semantics.
@@ -424,7 +469,7 @@ impl MockSmsc {
     ///
     /// A receipt is sent again until the ESME accepts it: at once on another
     /// session, or else after the next bind, if the connection closes before the
-    /// `deliver_sm_resp`; after the next bind if the ESME answers with an error.
+    /// response; after the next bind if the ESME answers with an error.
     /// As with a real SMSC, the ESME can therefore get the same receipt twice.
     pub async fn deliver_receipt(&self, message_id: &str) -> Result<(), MockError> {
         let mut guard = self.state.lock().unwrap();
@@ -457,13 +502,18 @@ impl MockSmsc {
         .source_ton_npi(msg.dest_addr_ton, msg.dest_addr_npi)
         .dest_ton_npi(msg.source_addr_ton, msg.source_addr_npi);
         deliver.esm_class = 0x04; // delivery receipt (§5.2.12)
-        deliver
-            .encode_deliver_sm(1, &mut Vec::new())
+        let receipt = if msg.data_sm {
+            Pdu::DataSm(data_sm_receipt(message_id, deliver))
+        } else {
+            Pdu::DeliverSm(deliver)
+        };
+        receipt
+            .encode(1, CommandStatus::ESME_ROK, &mut Vec::new())
             .map_err(MockError::InvalidReceipt)?;
 
         let sent = state
             .receipts
-            .push(system_id.clone(), deliver, &state.sessions);
+            .push(system_id.clone(), receipt, &state.sessions);
         if !sent {
             state.emit(MockEvent::ReceiptQueued {
                 system_id,
@@ -571,13 +621,13 @@ async fn read_loop<R: AsyncRead + Unpin>(
             })
         };
 
-        if matches!(pdu, Pdu::DeliverSmResp(_)) {
+        if matches!(pdu, Pdu::DeliverSmResp(_) | Pdu::DataSmResp(_)) {
             let expected =
                 state
                     .lock()
                     .unwrap()
                     .receipts
-                    .on_response(conn_id, sequence_number, status);
+                    .on_response(conn_id, sequence_number, &pdu, status);
             if !expected {
                 state.lock().unwrap().emit(MockEvent::UnexpectedResponse {
                     peer,
@@ -591,7 +641,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
             continue;
         }
 
-        let version = state.lock().unwrap().version;
+        let version = state.lock().unwrap().version_of(conn_id);
         if let Some(refused) = check_session_rules(&pdu, bind_kind, version) {
             if tx.send(send(refused)).is_err() {
                 return;
@@ -686,21 +736,23 @@ async fn write_loop<W: AsyncWrite + Unpin>(
 fn check_session_rules(
     pdu: &Pdu,
     bind_kind: Option<BindKind>,
-    mock_version: SmppVersion,
+    version: SmppVersion,
 ) -> Option<(Pdu, CommandStatus)> {
     let status = match (pdu, bind_kind) {
         (Pdu::BindTransmitter(_) | Pdu::BindReceiver(_) | Pdu::BindTransceiver(_), Some(_)) => {
             CommandStatus::ESME_RALYBND
         }
-        (Pdu::BindTransceiver(b), None)
-            if !mock_version.min(b.version()).supports_transceiver() =>
-        {
+        (Pdu::BindTransceiver(b), None) if !version.min(b.version()).supports_transceiver() => {
             return Some(nack(CommandStatus::ESME_RINVCMDID));
         }
         (Pdu::BindTransmitter(_) | Pdu::BindReceiver(_) | Pdu::BindTransceiver(_), None) => {
             return None;
         }
-        (Pdu::SubmitSm(_), Some(kind)) if kind.can_submit() => return None,
+        // `data_sm` does not exist in 3.3.
+        (Pdu::DataSm(_), Some(_)) if !version.supports_tlvs() => {
+            return Some(nack(CommandStatus::ESME_RINVCMDID));
+        }
+        (Pdu::SubmitSm(_) | Pdu::DataSm(_), Some(kind)) if kind.can_submit() => return None,
         (Pdu::EnquireLink(_) | Pdu::Unbind(_), Some(_)) => return None,
         _ => CommandStatus::ESME_RINVBNDSTS,
     };
@@ -740,31 +792,13 @@ fn accept(
             );
             resp
         }
-        Pdu::SubmitSm(sm) => {
-            let (version, system_id) = s
-                .sessions
-                .get(&conn_id)
-                .map_or((s.version, String::new()), |c| {
-                    (c.version, c.system_id.clone())
-                });
-            let message_id = message_id(s.next_message_id, version);
-            s.next_message_id += 1;
-            s.submitted.push(SubmittedMessage {
-                message_id: message_id.clone(),
-                system_id,
-                source_addr_ton: sm.source_addr_ton,
-                source_addr_npi: sm.source_addr_npi,
-                source_addr: sm.source_addr,
-                dest_addr_ton: sm.dest_addr_ton,
-                dest_addr_npi: sm.dest_addr_npi,
-                destination_addr: sm.destination_addr,
-                esm_class: sm.esm_class,
-                data_coding: sm.data_coding,
-                short_message: sm.short_message,
-                submit_date: receipt_date(SystemTime::now()),
-            });
-            Pdu::SubmitSmResp(SubmitSmResp { message_id })
-        }
+        Pdu::SubmitSm(sm) => Pdu::SubmitSmResp(SubmitSmResp {
+            message_id: s.record(conn_id, sm, false),
+        }),
+        Pdu::DataSm(data) => Pdu::DataSmResp(DataSmResp {
+            message_id: s.record(conn_id, data.into(), true),
+            tlvs: vec![],
+        }),
         Pdu::Unbind(_) => {
             *bind_kind = None;
             s.end_session(conn_id);
@@ -791,6 +825,32 @@ fn bind_resp(version: SmppVersion) -> BindResp {
     }
 }
 
+/// The receipt of a `data_sm`, from the one that a `submit_sm` would get.
+fn data_sm_receipt(message_id: &str, deliver: SubmitSm) -> DataSm {
+    DataSm {
+        source_addr_ton: deliver.source_addr_ton,
+        source_addr_npi: deliver.source_addr_npi,
+        dest_addr_ton: deliver.dest_addr_ton,
+        dest_addr_npi: deliver.dest_addr_npi,
+        esm_class: deliver.esm_class,
+        tlvs: vec![
+            Tlv {
+                tag: Tlv::RECEIPTED_MESSAGE_ID,
+                value: [message_id.as_bytes(), b"\0"].concat(),
+            },
+            Tlv {
+                tag: Tlv::MESSAGE_STATE,
+                value: vec![2], // DELIVERED (§5.2.28)
+            },
+            Tlv {
+                tag: Tlv::MESSAGE_PAYLOAD,
+                value: deliver.short_message,
+            },
+        ],
+        ..DataSm::new(deliver.source_addr, deliver.destination_addr, "")
+    }
+}
+
 /// At most 8 characters on a 3.3 session (§3.4).
 fn message_id(n: u32, version: SmppVersion) -> String {
     match version {
@@ -813,6 +873,7 @@ fn refusal(request: &Pdu, status: CommandStatus) -> (Pdu, CommandStatus) {
         Pdu::SubmitSm(_) => Pdu::SubmitSmResp(SubmitSmResp {
             message_id: String::new(),
         }),
+        Pdu::DataSm(_) => Pdu::DataSmResp(DataSmResp::default()),
         Pdu::EnquireLink(_) => Pdu::EnquireLinkResp(HeaderOnlyBody),
         Pdu::Unbind(_) => Pdu::UnbindResp(HeaderOnlyBody),
         _ => return nack(CommandStatus::ESME_RINVCMDID),

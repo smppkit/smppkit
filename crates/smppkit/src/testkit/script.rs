@@ -10,6 +10,7 @@ use crate::codec::{CommandStatus, Pdu};
 enum RequestKind {
     Bind,
     SubmitSm,
+    DataSm,
     EnquireLink,
     Unbind,
 }
@@ -21,6 +22,7 @@ impl RequestKind {
                 Some(Self::Bind)
             }
             Pdu::SubmitSm(_) => Some(Self::SubmitSm),
+            Pdu::DataSm(_) => Some(Self::DataSm),
             Pdu::EnquireLink(_) => Some(Self::EnquireLink),
             Pdu::Unbind(_) => Some(Self::Unbind),
             _ => None,
@@ -202,6 +204,12 @@ impl MockSmsc {
     /// ```
     pub fn on_submit(&self) -> MockRule<'_> {
         self.rule(RequestKind::SubmitSm)
+    }
+
+    /// Scripts the answer to `data_sm`. A `data_sm` does not count for
+    /// [`on_submit`](Self::on_submit), nor a `submit_sm` here.
+    pub fn on_submit_data(&self) -> MockRule<'_> {
+        self.rule(RequestKind::DataSm)
     }
 
     /// Scripts the answer to `bind_transmitter`, `bind_receiver` and

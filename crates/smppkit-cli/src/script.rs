@@ -10,7 +10,7 @@
 //! ```
 //!
 //! Each rule is a [`MockRule`] of the `testkit` feature:
-//! - `on`: `bind`, `submit_sm`, `enquire_link` or `unbind`.
+//! - `on`: `bind`, `submit_sm`, `data_sm`, `enquire_link` or `unbind`.
 //! - `nth` or `first`: only the nth request, or the first ones. Default: all.
 //! - `delay_ms`: wait before the answer. Default: 0.
 //! - `answer`: a `command_status` (`"ESME_RTHROTTLED"`, `"0x58"` or `88`),
@@ -50,6 +50,7 @@ struct Rule {
 enum Request {
     Bind,
     SubmitSm,
+    DataSm,
     EnquireLink,
     Unbind,
 }
@@ -142,6 +143,7 @@ impl Script {
             let mut mock_rule = match rule.on {
                 Request::Bind => smsc.on_bind(),
                 Request::SubmitSm => smsc.on_submit(),
+                Request::DataSm => smsc.on_submit_data(),
                 Request::EnquireLink => smsc.on_enquire_link(),
                 Request::Unbind => smsc.on_unbind(),
             }
@@ -165,7 +167,7 @@ impl Script {
 mod tests {
     use super::*;
     use smppkit::client::{Client, ClientError, Session};
-    use smppkit::codec::SubmitSm;
+    use smppkit::codec::{DataSm, SubmitSm};
     use std::time::Instant;
 
     fn answer(json: &str) -> Result<Answer, String> {
@@ -308,5 +310,18 @@ mod tests {
         let delivers = session.delivers();
         let closed = tokio::time::timeout(Duration::from_secs(5), delivers.recv());
         assert_eq!(closed.await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn data_sm_rules() {
+        let script = r#"{ "rules": [{ "on": "data_sm", "answer": "ESME_RTHROTTLED" }] }"#;
+        let smsc = MockSmsc::start().await;
+        Script::parse(script).unwrap().apply(&smsc);
+        let session = bind(&smsc).await.unwrap();
+        session.submit(SubmitSm::new("1", "2", "hi")).await.unwrap();
+        assert!(matches!(
+            session.submit_data(DataSm::new("1", "2", "hi")).await,
+            Err(ClientError::Rejected(CommandStatus::ESME_RTHROTTLED))
+        ));
     }
 }

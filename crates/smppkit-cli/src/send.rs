@@ -2,163 +2,93 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::time::{Duration, Instant, timeout_at};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::{Duration, Instant, timeout, timeout_at};
 
-use smppkit::codec::{
-    BindBody, CommandStatus, DeliverSmResp, HeaderOnlyBody, Pdu, SubmitSm, npi, ton,
-};
-
+use smppkit::client::{Client, ClientError, Session};
+use smppkit::codec::{DataSm, SmppVersion, SubmitSm, npi, ton};
 use smppkit::receipt::DeliveryReceipt;
-
-use crate::framing::read_frame;
 
 /// How long to wait for a response, then for the receipts.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for `unbind_resp`: the message is already sent.
+const UNBIND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What to send, from the command line.
+pub struct Message {
+    pub from: String,
+    pub to: String,
+    pub text: String,
+    /// Send a `data_sm` instead of a `submit_sm`.
+    pub data_sm: bool,
+}
 
 pub async fn run(
-    stream: impl AsyncRead + AsyncWrite,
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     system_id: &str,
     password: &str,
-    from: &str,
-    to: &str,
-    text: &str,
+    message: &Message,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (rd, mut wr) = tokio::io::split(stream);
-    let mut rd = BufReader::new(rd);
-    let mut seq: u32 = 0;
-
-    // ── bind as transceiver ──────────────────────────────────────────────────
-    send_pdu(
-        &mut wr,
-        Pdu::BindTransceiver(BindBody {
-            system_id: system_id.to_owned(),
-            password: password.to_owned(),
-            system_type: String::new(),
-            interface_version: 0x34,
-            addr_ton: 0,
-            addr_npi: 0,
-            address_range: String::new(),
-        }),
-        next_seq(&mut seq),
-        CommandStatus::ESME_ROK,
-    )
-    .await?;
-
-    let (resp, _, status) = recv_pdu(&mut rd).await?;
-    match resp {
-        Pdu::BindTransceiverResp(r) if status == CommandStatus::ESME_ROK => {
-            println!("bound  system_id={:?}", r.system_id);
-        }
-        _ => return Err(format!("bind failed: command_status={status}").into()),
+    let mut client = Client::new(stream)
+        .bind_timeout(RESPONSE_TIMEOUT)
+        .request_timeout(RESPONSE_TIMEOUT);
+    if message.data_sm {
+        // The user knows that the SMSC takes `data_sm`, even if it does not say so.
+        client = client.assume_smsc_version(SmppVersion::V3_4);
     }
+    let session = client.bind_transceiver(system_id, password).await?;
+    println!("bound");
+    let delivers = session.delivers();
 
-    // ── submit, then wait for one receipt per part ───────────────────────────
-    let (source_ton, source_npi) = source_ton_npi(from);
-    let parts = SubmitSm::new(from, to, "")
+    let (source_ton, source_npi) = source_ton_npi(&message.from);
+    let parts = SubmitSm::new(&message.from, &message.to, "")
         .source_ton_npi(source_ton, source_npi)
         .dest_ton_npi(ton::INTERNATIONAL, npi::ISDN)
         .registered_delivery(1) // request delivery receipt
-        .split_text(text, message_reference())?;
+        .split_text(&message.text, message_reference())?;
     let total = parts.len();
     if total > 1 {
         println!("long message: {total} parts");
     }
-    let mut parts = parts.into_iter();
-    let mut submitted = 0;
-    let mut receipts = 0;
-
-    if let Some(part) = parts.next() {
-        send_pdu(
-            &mut wr,
-            Pdu::SubmitSm(part),
-            next_seq(&mut seq),
-            CommandStatus::ESME_ROK,
-        )
-        .await?;
+    for part in parts {
+        let message_id = submit(&session, part, message.data_sm).await?;
+        println!("submitted  message_id={message_id:?}");
     }
-    let mut deadline = Instant::now() + RESPONSE_TIMEOUT;
 
-    while submitted < total || receipts < total {
-        let (pdu, pdu_seq, status) =
-            timeout_at(deadline, recv_pdu(&mut rd))
-                .await
-                .map_err(|_| {
-                    format!("timeout: {submitted}/{total} submitted, {receipts}/{total} receipts")
-                })??;
-        match pdu {
-            Pdu::SubmitSmResp(r) => {
-                if status != CommandStatus::ESME_ROK {
-                    return Err(format!("submit failed: command_status={status}").into());
-                }
-                submitted += 1;
-                println!("submitted  message_id={:?}", r.message_id);
-                match parts.next() {
-                    Some(part) => {
-                        send_pdu(
-                            &mut wr,
-                            Pdu::SubmitSm(part),
-                            next_seq(&mut seq),
-                            CommandStatus::ESME_ROK,
-                        )
-                        .await?;
-                    }
-                    None => println!("waiting for {total} delivery receipt(s)..."),
-                }
-                deadline = Instant::now() + RESPONSE_TIMEOUT;
-            }
-
-            Pdu::DeliverSm(sm) => {
-                send_pdu(
-                    &mut wr,
-                    Pdu::DeliverSmResp(DeliverSmResp {
-                        message_id: String::new(),
-                    }),
-                    pdu_seq,
-                    CommandStatus::ESME_ROK,
-                )
-                .await?;
-                // Not compared with message_id: some SMSCs write it in another
-                // base in receipts.
-                if let Some(receipt) = sm.delivery_receipt() {
-                    receipts += 1;
-                    println!("receipt: {}", describe_receipt(&receipt));
-                } else {
-                    println!(
-                        "deliver_sm (not a receipt): {:?}",
-                        String::from_utf8_lossy(&sm.short_message)
-                    );
-                }
-            }
-
-            Pdu::EnquireLink(_) => {
-                send_pdu(
-                    &mut wr,
-                    Pdu::EnquireLinkResp(HeaderOnlyBody),
-                    pdu_seq,
-                    CommandStatus::ESME_ROK,
-                )
-                .await?;
-            }
-
-            Pdu::GenericNack(_) => {
-                return Err(format!("SMSC sent generic_nack: command_status={status}").into());
-            }
-
-            _ => {}
+    // One receipt per part, in a `deliver_sm` or a `data_sm`.
+    println!("waiting for {total} delivery receipt(s)...");
+    let deadline = Instant::now() + RESPONSE_TIMEOUT;
+    let mut receipts = 0;
+    while receipts < total {
+        let sm = timeout_at(deadline, delivers.recv())
+            .await
+            .map_err(|_| format!("timeout: {receipts}/{total} receipts"))?
+            .ok_or_else(|| format!("connection closed: {receipts}/{total} receipts"))?;
+        // Not compared with message_id: some SMSCs write it in another base in
+        // receipts.
+        if let Some(receipt) = sm.delivery_receipt() {
+            receipts += 1;
+            println!("receipt: {}", describe_receipt(&receipt));
+        } else {
+            println!(
+                "message (not a receipt): {:?}",
+                String::from_utf8_lossy(sm.content())
+            );
         }
     }
 
     // Unbind cleanly before exiting.
-    let _ = send_pdu(
-        &mut wr,
-        Pdu::Unbind(HeaderOnlyBody),
-        next_seq(&mut seq),
-        CommandStatus::ESME_ROK,
-    )
-    .await;
-    let _ = wr.shutdown().await;
+    let _ = timeout(UNBIND_TIMEOUT, session.unbind()).await;
     Ok(())
+}
+
+/// Sends one part and returns its `message_id`.
+async fn submit(session: &Session, part: SubmitSm, data_sm: bool) -> Result<String, ClientError> {
+    if data_sm {
+        let resp = session.submit_data(data_sm_from(part)).await?;
+        return Ok(resp.message_id);
+    }
+    Ok(session.submit(part).await?.message_id)
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -200,35 +130,26 @@ fn describe_receipt(receipt: &DeliveryReceipt) -> String {
     line
 }
 
-fn next_seq(seq: &mut u32) -> u32 {
-    *seq += 1;
-    *seq
-}
-
-async fn send_pdu(
-    wr: &mut (impl AsyncWrite + Unpin),
-    pdu: Pdu,
-    seq: u32,
-    status: CommandStatus,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut buf = Vec::new();
-    pdu.encode(seq, status, &mut buf)?;
-    wr.write_all(&buf).await?;
-    wr.flush().await?;
-    Ok(())
-}
-
-async fn recv_pdu(
-    rd: &mut (impl AsyncRead + Unpin),
-) -> Result<(Pdu, u32, CommandStatus), Box<dyn std::error::Error>> {
-    let frame = read_frame(rd).await?;
-    let (pdu, seq, status) = Pdu::decode(&frame)?;
-    Ok((pdu, seq, status))
+/// The same message as a `data_sm`, with the text in `message_payload`.
+fn data_sm_from(sm: SubmitSm) -> DataSm {
+    DataSm {
+        source_addr_ton: sm.source_addr_ton,
+        source_addr_npi: sm.source_addr_npi,
+        dest_addr_ton: sm.dest_addr_ton,
+        dest_addr_npi: sm.dest_addr_npi,
+        esm_class: sm.esm_class,
+        registered_delivery: sm.registered_delivery,
+        data_coding: sm.data_coding,
+        ..DataSm::new(sm.source_addr, sm.destination_addr, sm.short_message)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smppkit::codec::{CommandStatus, DataSmResp, Pdu, SubmitSmResp};
+    use smppkit::testkit::{MockEvent, MockSmsc};
+    use tokio::net::TcpStream;
 
     #[test]
     fn source_ton_npi_fits_the_address() {
@@ -243,6 +164,73 @@ mod tests {
             ("+33612345678", (1, 1)),
         ] {
             assert_eq!(source_ton_npi(from), expected, "{from}");
+        }
+    }
+
+    fn message(text: &str, data_sm: bool) -> Message {
+        Message {
+            from: "12345".into(),
+            to: "33600000000".into(),
+            text: text.into(),
+            data_sm,
+        }
+    }
+
+    /// Sends a message to a mock that answers each part with a receipt.
+    async fn send(message: &Message) -> MockSmsc {
+        let smsc = MockSmsc::start().await;
+        let mut events = smsc.events();
+        let stream = TcpStream::connect(smsc.addr()).await.unwrap();
+        let receipts = async {
+            while let Some(event) = events.recv().await {
+                if let MockEvent::Sent {
+                    pdu:
+                        Pdu::SubmitSmResp(SubmitSmResp { message_id })
+                        | Pdu::DataSmResp(DataSmResp { message_id, .. }),
+                    ..
+                } = event
+                {
+                    smsc.deliver_receipt(&message_id).await.unwrap();
+                }
+            }
+        };
+        tokio::select! {
+            result = run(stream, "esme", "secret", message) => result.unwrap(),
+            () = receipts => unreachable!(),
+        }
+        smsc
+    }
+
+    #[tokio::test]
+    async fn each_part_gets_its_receipt() {
+        let long = "ê".repeat(200);
+        for data_sm in [false, true] {
+            for (text, parts) in [("Hello", 1), (long.as_str(), 3)] {
+                let submitted = send(&message(text, data_sm)).await.submitted();
+                assert_eq!(submitted.len(), parts);
+                for part in submitted {
+                    assert_eq!(part.data_sm, data_sm);
+                    assert_eq!((part.source_addr_ton, part.source_addr_npi), (3, 0));
+                    assert_eq!((part.dest_addr_ton, part.dest_addr_npi), (1, 1));
+                    assert_eq!(part.destination_addr, "33600000000");
+                    assert_eq!(part.esm_class, if parts > 1 { 0x40 } else { 0 });
+                    assert!(!part.short_message.is_empty());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failures_are_reported() {
+        let smsc = MockSmsc::start().await;
+        smsc.on_submit().reply(CommandStatus::ESME_RTHROTTLED);
+        smsc.on_submit_data().disconnect();
+        for (data_sm, expected) in [(false, "ESME_RTHROTTLED"), (true, "connection closed")] {
+            let stream = TcpStream::connect(smsc.addr()).await.unwrap();
+            let error = run(stream, "esme", "secret", &message("hi", data_sm))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
 }
