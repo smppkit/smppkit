@@ -11,7 +11,7 @@ smppkit is a simple, testable SMPP 3.4 client for Rust, with a built-in mock SMS
   - `client` feature: async ESME client on tokio.
   - `server` feature: async SMSC server on tokio (#49). Does not use the mock, nor the reverse.
   - `testkit` feature: mock SMSC for tests.
-  - `tls` feature: rustls, for `client` and `testkit`. Turns neither on.
+  - `tls` feature: rustls, for `client`, `server` and `testkit`. Turns none on.
 - `crates/smppkit-cli`: the `smppkit` binary (`mock`, `send`), not published.
 - `fuzz/`: the fuzz target of the decoder, outside the workspace. Run every week, see the README.
 

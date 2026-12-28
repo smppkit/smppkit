@@ -246,6 +246,8 @@ mod tests {
             addr_ton: 0,
             addr_npi: 0,
             address_range: String::new(),
+            #[cfg(feature = "tls")]
+            client_certificate: None,
         }
     }
 

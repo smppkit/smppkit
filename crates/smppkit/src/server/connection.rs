@@ -4,11 +4,14 @@ use std::future::Future;
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time;
 
 use super::sessions::{Sessions, Slot};
-use super::{Addrs, BindRequest, BindType, Config, Handler, Session, SessionInfo, Stop};
+use super::{
+    Accepted, BindRequest, BindType, Config, Handler, Session, SessionInfo, Stop, Transport,
+};
 use crate::codec::{
     BindResp, CommandId, CommandStatus, DataSmResp, DecodeError, Header, HeaderOnlyBody, Pdu,
     SmppVersion, SubmitSmResp, Tlv,
@@ -19,11 +22,44 @@ use crate::session::{Incoming, Link, LinkSettings, encode_pdu, read_pdu};
 /// stops reading its requests.
 const MAX_UNREAD: usize = 1024;
 
-/// Serves one connection until it closes.
-pub(super) async fn serve<S, H>(
+/// Serves one connection until it closes, TLS handshake included.
+pub(super) async fn serve<H: Handler>(
+    transport: Transport,
+    stream: TcpStream,
+    accepted: Accepted,
+    handler: Arc<H>,
+    config: Arc<Config>,
+    sessions: Arc<Sessions>,
+    stop: Stop,
+) {
+    match transport {
+        Transport::Tcp => serve_stream(stream, accepted, handler, config, sessions, stop).await,
+        #[cfg(feature = "tls")]
+        Transport::Tls(acceptor) => {
+            let (mut accepted, mut stop) = (accepted, stop);
+            let handshake = time::timeout(accepted.time_to_bind(&config), acceptor.accept(stream));
+            let stream = tokio::select! {
+                result = handshake => match result {
+                    Ok(Ok(stream)) => stream,
+                    // Failed, or too slow.
+                    _ => return,
+                },
+                () = stop.requested() => return,
+            };
+            accepted.client_certificate = stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first().cloned());
+            serve_stream(stream, accepted, handler, config, sessions, stop).await;
+        }
+    }
+}
+
+/// Serves one connection, once PDUs can go through it.
+async fn serve_stream<S, H>(
     stream: S,
-    addrs: Addrs,
-    id: u64,
+    accepted: Accepted,
     handler: Arc<H>,
     config: Arc<Config>,
     sessions: Arc<Sessions>,
@@ -38,14 +74,13 @@ pub(super) async fn serve<S, H>(
     let bind = bind(
         &mut reader,
         &mut writer,
-        addrs,
-        id,
+        &accepted,
         &*handler,
         &config,
         &sessions,
     );
     let bound = tokio::select! {
-        bound = time::timeout(config.bind_timeout, bind) => bound.ok().flatten(),
+        bound = time::timeout(accepted.time_to_bind(&config), bind) => bound.ok().flatten(),
         () = stop.requested() => None,
     };
     let Some(Bound { info, slot, window }) = bound else {
@@ -100,8 +135,7 @@ struct Bound {
 async fn bind<R, W, H>(
     reader: &mut R,
     writer: &mut W,
-    addrs: Addrs,
-    id: u64,
+    accepted: &Accepted,
     handler: &H,
     config: &Config,
     sessions: &Arc<Sessions>,
@@ -129,10 +163,10 @@ where
                         continue;
                     }
                 };
-                let request = BindRequest::new(addrs, bind_type, body);
+                let request = BindRequest::new(accepted, bind_type, body);
                 let result = match handler.bind(&request).await {
                     Ok(limits) => sessions
-                        .reserve(&request, id, &limits)
+                        .reserve(&request, accepted.id, &limits)
                         .map(|slot| (slot, limits.window.unwrap_or(config.window)))
                         .ok_or(CommandStatus::ESME_RALYBND),
                     Err(_) if config.silent_refusals => return None,
@@ -151,8 +185,8 @@ where
                     }
                     bound = Some(Bound {
                         info: SessionInfo {
-                            id,
-                            peer_addr: addrs.peer,
+                            id: accepted.id,
+                            peer_addr: accepted.peer,
                             bind_type,
                             system_id: request.system_id,
                             version: request.version,
@@ -480,10 +514,9 @@ mod tests {
         let Server { handler, config } = Server::new(AcceptAll);
         let peer = SocketAddr::from(([127, 0, 0, 1], 1));
         let (_running, stop) = watch::channel(None);
-        tokio::spawn(serve(
+        tokio::spawn(serve_stream(
             server_end,
-            Addrs { peer, local: peer },
-            1,
+            Accepted::new(1, peer, peer),
             Arc::new(handler),
             Arc::new(config),
             Arc::default(),
