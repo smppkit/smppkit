@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use smppkit::codec::{CommandStatus, SubmitSm};
 use smppkit::receipt::{DeliveryReceipt, MessageState, format_date};
-use smppkit::server::{BindRequest, Handler, Server, Session};
+use smppkit::server::{BindRequest, Handler, Limits, Server, Session};
 use tokio::sync::mpsc;
 
 /// A message to send a receipt for.
@@ -32,10 +32,10 @@ struct MySmsc {
 }
 
 impl Handler for MySmsc {
-    async fn bind(&self, request: &BindRequest) -> Result<(), CommandStatus> {
+    async fn bind(&self, request: &BindRequest) -> Result<Limits, CommandStatus> {
         println!("bind: {request:?}");
         match (request.system_id.as_str(), request.password.as_str()) {
-            ("esme", "secret") => Ok(()),
+            ("esme", "secret") => Ok(Limits::new().max_sessions(2).messages_per_second(5)),
             _ => Err(CommandStatus::ESME_RBINDFAIL),
         }
     }

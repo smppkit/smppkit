@@ -4,7 +4,7 @@
 //! then give it to a [`Server`]. The server does the rest: sessions, window,
 //! `enquire_link`, errors.
 //!
-//! In progress: no limits per account, no clean shutdown and no TLS yet.
+//! In progress: no clean shutdown and no TLS yet.
 //!
 //! To test an ESME, use the mock SMSC of the `testkit` feature instead.
 //!
@@ -12,14 +12,14 @@
 //!
 //! ```no_run
 //! use smppkit::codec::{CommandStatus, SubmitSm};
-//! use smppkit::server::{BindRequest, Handler, Server, Session};
+//! use smppkit::server::{BindRequest, Handler, Limits, Server, Session};
 //!
 //! struct MySmsc;
 //!
 //! impl Handler for MySmsc {
-//!     async fn bind(&self, request: &BindRequest) -> Result<(), CommandStatus> {
+//!     async fn bind(&self, request: &BindRequest) -> Result<Limits, CommandStatus> {
 //!         match (request.system_id.as_str(), request.password.as_str()) {
-//!             ("esme", "secret") => Ok(()),
+//!             ("esme", "secret") => Ok(Limits::new().max_sessions(2)),
 //!             _ => Err(CommandStatus::ESME_RBINDFAIL),
 //!         }
 //!     }
@@ -101,13 +101,16 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// An error is a [`CommandStatus`], sent to the ESME as is. A panic is answered
 /// with `ESME_RSYSERR`.
 pub trait Handler: Send + Sync + 'static {
-    /// Accepts or refuses an ESME that binds.
+    /// Accepts or refuses an ESME that binds, and sets the limits of its account:
+    /// `Ok(Limits::new())` for none.
     ///
     /// Usual errors: `ESME_RINVSYSID`, `ESME_RINVPASWD`, or `ESME_RBINDFAIL` to
     /// not tell which one is wrong. The connection is closed after an error, and
     /// also if this takes longer than [`Server::bind_timeout`].
-    fn bind(&self, request: &BindRequest)
-    -> impl Future<Output = Result<(), CommandStatus>> + Send;
+    fn bind(
+        &self,
+        request: &BindRequest,
+    ) -> impl Future<Output = Result<Limits, CommandStatus>> + Send;
 
     /// Accepts or refuses a message. Returns its `message_id`, unique, at most 64
     /// characters (8 for an SMPP 3.3 ESME, see [`Session::version`]).
@@ -176,6 +179,58 @@ impl BindType {
             Self::Receiver => Pdu::BindReceiverResp(body),
             Self::Transceiver => Pdu::BindTransceiverResp(body),
         }
+    }
+}
+
+/// Limits of an account, returned by [`Handler::bind`]. An account is a `system_id`.
+///
+/// ```
+/// use smppkit::server::Limits;
+///
+/// let limits = Limits::new()
+///     .max_sessions(2)
+///     .window(20)
+///     .messages_per_second(50);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Limits {
+    max_sessions: Option<usize>,
+    window: Option<usize>,
+    messages_per_second: Option<u32>,
+}
+
+impl Limits {
+    /// No limit, except those of the [`Server`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set how many sessions the account can have at the same time. Beyond, a bind
+    /// is refused with `ESME_RALYBND`. Default: no limit.
+    ///
+    /// A connection that dies silently counts until the server notices, see
+    /// [`Server::enquire_link_interval`].
+    pub fn max_sessions(mut self, max: usize) -> Self {
+        self.max_sessions = Some(max);
+        self
+    }
+
+    /// Set the window of this session, instead of [`Server::window`].
+    pub fn window(mut self, window: usize) -> Self {
+        self.window = Some(window.clamp(1, MAX_WINDOW));
+        self
+    }
+
+    /// Set how many messages the account can send per second, all its sessions
+    /// together. Beyond, a message is refused with `ESME_RTHROTTLED`, and does not
+    /// count. Default: no limit.
+    ///
+    /// After a pause, the account can send one second of messages at once. With
+    /// several sessions, the limit given to the last bind applies to all. Messages
+    /// to the ESME are not limited.
+    pub fn messages_per_second(mut self, rate: u32) -> Self {
+        self.messages_per_second = Some(rate);
+        self
     }
 }
 
@@ -420,6 +475,7 @@ struct Config {
     enquire_link_interval: Option<Duration>,
     request_timeout: Duration,
     bind_timeout: Duration,
+    max_connections: usize,
 }
 
 /// An SMSC server, not started yet. See the [module documentation](self).
@@ -441,6 +497,7 @@ impl<H: Handler> Server<H> {
                 enquire_link_interval: Some(Duration::from_secs(30)),
                 request_timeout: Duration::from_secs(30),
                 bind_timeout: Duration::from_secs(30),
+                max_connections: 1024,
             },
         }
     }
@@ -452,9 +509,20 @@ impl<H: Handler> Server<H> {
         self
     }
 
+    /// Set how many connections the server accepts at the same time, those that did
+    /// not bind yet included. Default: 1024. Beyond, a new connection is closed at
+    /// once.
+    ///
+    /// Each connection is an open file: check the limit of the system before raising
+    /// it.
+    pub fn max_connections(mut self, max: usize) -> Self {
+        self.config.max_connections = max;
+        self
+    }
+
     /// Set how many messages of one session can wait for [`Handler::submit`] at
     /// the same time. Default: 10. From 1 to 65535: a value outside counts as the
-    /// nearest one.
+    /// nearest one. [`Limits::window`] sets it for one account.
     ///
     /// A message over the window is refused with `ESME_RTHROTTLED`.
     ///
@@ -603,6 +671,10 @@ async fn accept_loop<H: Handler>(
             time::sleep(ACCEPT_RETRY).await;
             continue;
         };
+        while connections.try_join_next().is_some() {}
+        if connections.len() >= config.max_connections {
+            continue; // Closes it.
+        }
         // PDUs are small: send them without waiting for more. Only a matter of
         // speed, so an error does not matter.
         let _ = stream.set_nodelay(true);

@@ -11,7 +11,7 @@ use smppkit::codec::{
 };
 use smppkit::receipt::{DeliveryReceipt, MessageState};
 use smppkit::server::{
-    BindRequest, BindType, DeliverError, Handler, Server, ServerHandle, Session,
+    BindRequest, BindType, DeliverError, Handler, Limits, Server, ServerHandle, Session,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -25,6 +25,7 @@ const OK: CommandStatus = CommandStatus::ESME_ROK;
 /// Accepts `esme` / `secret`. The text of a message says what to do with it.
 #[derive(Clone)]
 struct TestSmsc {
+    limits: Limits,
     /// A `wait` message ends when it gets a permit.
     gate: Arc<Semaphore>,
     stored: Arc<Mutex<Vec<(SmppVersion, SubmitSm)>>>,
@@ -33,6 +34,7 @@ struct TestSmsc {
 impl TestSmsc {
     fn new() -> Self {
         Self {
+            limits: Limits::new(),
             gate: Arc::new(Semaphore::new(0)),
             stored: Arc::default(),
         }
@@ -44,12 +46,12 @@ impl TestSmsc {
 }
 
 impl Handler for TestSmsc {
-    async fn bind(&self, request: &BindRequest) -> Result<(), CommandStatus> {
+    async fn bind(&self, request: &BindRequest) -> Result<Limits, CommandStatus> {
         match (request.system_id.as_str(), request.password.as_str()) {
-            ("esme" | "other", "secret") => Ok(()),
+            ("esme" | "other", "secret") => Ok(self.limits.clone()),
             ("slow", _) => {
                 sleep(Duration::from_secs(60)).await;
-                Ok(())
+                Ok(Limits::new())
             }
             ("bug", _) => Err(OK),
             ("esme", _) => Err(CommandStatus::ESME_RINVPASWD),
@@ -294,9 +296,9 @@ async fn system_id_limit() {
 fn debug_hides_the_password() {
     struct Print(std::sync::mpsc::Sender<String>);
     impl Handler for Print {
-        async fn bind(&self, request: &BindRequest) -> Result<(), CommandStatus> {
+        async fn bind(&self, request: &BindRequest) -> Result<Limits, CommandStatus> {
             self.0.send(format!("{request:?}")).unwrap();
-            Ok(())
+            Ok(Limits::new())
         }
         async fn submit(&self, _: &Session, _: SubmitSm) -> Result<String, CommandStatus> {
             unreachable!()
@@ -503,6 +505,106 @@ async fn a_message_is_handled_to_the_end() {
         .await
         .unwrap();
     }
+}
+
+// ── limits ────────────────────────────────────────────────────────────────────
+
+/// The window of the server is 5.
+async fn start_limited(limits: Limits) -> ServerHandle {
+    let smsc = TestSmsc {
+        limits,
+        ..TestSmsc::new()
+    };
+    start_with(smsc, |s| s.window(5)).await
+}
+
+#[tokio::test]
+async fn max_sessions() {
+    let server = start_limited(Limits::new().max_sessions(2)).await;
+    let mut first = Esme::bound(&server, Pdu::BindTransmitter, 0x34).await;
+    let _second = Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
+
+    let mut third = Esme::connect(&server).await;
+    let bind = Pdu::BindTransceiver(body("esme", "secret", 0x34));
+    let refused = Pdu::BindTransceiverResp(no_bind_resp());
+    third
+        .check(bind.clone(), refused, CommandStatus::ESME_RALYBND)
+        .await;
+    third.check_closed().await;
+
+    // Another account has its own limit.
+    let mut other = Esme::connect(&server).await;
+    let other_bind = Pdu::BindTransceiver(body("other", "secret", 0x34));
+    other.send(&other_bind, 1).await;
+    assert_eq!(other.recv().await.2, OK);
+
+    // The place is free as soon as the ESME gets `unbind_resp`.
+    for _ in 0..20 {
+        let unbind_resp = Pdu::UnbindResp(HeaderOnlyBody);
+        first
+            .check(Pdu::Unbind(HeaderOnlyBody), unbind_resp, OK)
+            .await;
+        first = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
+    }
+
+    // Also after a disconnection, once the server sees it.
+    drop(first);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let mut esme = Esme::connect(&server).await;
+            esme.send(&bind, 1).await;
+            if esme.recv().await.2 == OK {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// The window of the account replaces the one of the server.
+#[tokio::test]
+async fn account_window() {
+    for (limits, window) in [(Limits::new(), 5), (Limits::new().window(2), 2)] {
+        let server = start_limited(limits).await;
+        let mut esme = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
+        for seq in 0..window {
+            esme.send(&submit("wait"), 100 + seq).await;
+        }
+        let throttled = CommandStatus::ESME_RTHROTTLED;
+        esme.check(submit("Hi"), submit_resp(""), throttled).await;
+    }
+}
+
+/// The rate is shared by the sessions of the account.
+#[tokio::test]
+async fn messages_per_second() {
+    let server = start_limited(Limits::new().messages_per_second(2)).await;
+    let mut a = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
+    let mut b = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
+    a.check(submit("Hi"), submit_resp("Hi"), OK).await;
+    b.check(data("Hi"), data_resp("Hi"), OK).await;
+    let throttled = CommandStatus::ESME_RTHROTTLED;
+    a.check(submit("Hi"), submit_resp(""), throttled).await;
+    b.check(data("Hi"), data_resp(""), throttled).await;
+    a.check_alive().await;
+
+    sleep(Duration::from_millis(600)).await;
+    a.check(submit("Hi"), submit_resp("Hi"), OK).await;
+}
+
+#[tokio::test]
+async fn max_connections() {
+    let server = start(|s| s.max_connections(2)).await;
+    let mut bound = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
+    let idle = Esme::connect(&server).await;
+    let mut refused = Esme::connect(&server).await;
+    refused.check_closed().await;
+    bound.check_alive().await;
+
+    drop(idle);
+    sleep(Duration::from_millis(100)).await;
+    Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
 }
 
 // ── deliver ───────────────────────────────────────────────────────────────────
@@ -719,8 +821,8 @@ async fn deliver_smpp_33() {
 async fn bound_sends_what_waits() {
     struct Store(Mutex<Vec<&'static str>>);
     impl Handler for Store {
-        async fn bind(&self, _: &BindRequest) -> Result<(), CommandStatus> {
-            Ok(())
+        async fn bind(&self, _: &BindRequest) -> Result<Limits, CommandStatus> {
+            Ok(Limits::new())
         }
         async fn submit(&self, _: &Session, _: SubmitSm) -> Result<String, CommandStatus> {
             unreachable!()

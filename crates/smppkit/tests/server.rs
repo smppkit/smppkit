@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use smppkit::client::{Client, ClientError};
 use smppkit::codec::{CommandStatus, DataSm, SmppVersion, SubmitSm};
-use smppkit::server::{BindRequest, BindType, Handler, Server, Session};
+use smppkit::server::{BindRequest, BindType, Handler, Limits, Server, Session};
 
 /// What a message says about its session: id, account, type of bind.
 type Seen = (u64, String, BindType);
@@ -15,9 +15,9 @@ type Seen = (u64, String, BindType);
 struct Smsc(Arc<Mutex<Vec<Seen>>>);
 
 impl Handler for Smsc {
-    async fn bind(&self, request: &BindRequest) -> Result<(), CommandStatus> {
+    async fn bind(&self, request: &BindRequest) -> Result<Limits, CommandStatus> {
         if request.password == request.system_id {
-            Ok(())
+            Ok(Limits::new())
         } else {
             Err(CommandStatus::ESME_RBINDFAIL)
         }
