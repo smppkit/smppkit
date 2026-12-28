@@ -218,17 +218,15 @@ mod tests {
     #[test]
     fn receipt_hint_only_for_accepted_messages() {
         let sent = |message_id: &str, status| {
-            describe(&MockEvent::Sent {
+            let event = MockEvent::Sent {
                 peer: "127.0.0.1:1".parse().unwrap(),
-                pdu: Pdu::SubmitSmResp(
-                    SubmitSmResp {
-                        message_id: message_id.into(),
-                    },
-                    Mask::default(),
-                ),
+                pdu: Pdu::SubmitSmResp(SubmitSmResp {
+                    message_id: message_id.into(),
+                }),
                 sequence_number: 1,
                 status,
-            })
+            };
+            describe(&event, Mask::default())
         };
         assert!(sent("7", CommandStatus::ESME_ROK).contains("receipt 7"));
         let refused = sent("", CommandStatus::ESME_RTHROTTLED);
