@@ -12,3 +12,5 @@ mod link;
 pub(crate) use frame::{Incoming, encode_pdu, read_pdu};
 #[cfg(any(feature = "client", feature = "server"))]
 pub(crate) use link::{Link, LinkSettings, RequestError};
+#[cfg(feature = "client")]
+pub(crate) use link::{Response, WriteQueue};

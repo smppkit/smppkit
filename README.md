@@ -59,6 +59,25 @@ the bind: `.system_type("VMA").window(50)`.
 A PDU is limited to 4096 bytes, far above the size of an SMS. To exchange large
 `message_payload` TLVs, raise the limit: `.max_pdu_len(65_536)`.
 
+## Reconnection and rate limit
+
+Not published yet: it comes with 0.2.0. `Client::reconnecting` connects and binds
+again when the connection is lost:
+
+```rust
+let session = Client::reconnecting(|| Client::connect("smsc.example.com:2775"))
+    .await?
+    .messages_per_second(50)
+    .bind_transceiver("esme", "secret")
+    .await?;
+```
+
+- A message is never sent twice on its own. If the connection is lost before the response, `submit` returns `ClientError::Closed`: the SMSC may have accepted the message, so sending it again is your choice.
+- While the session reconnects, `submit` returns `ClientError::NotConnected`: nothing was sent. `session.wait_connected()` waits for the connection.
+- `session.states()` follows the connection, with the error of the last attempt.
+- The delay between two attempts goes from 1 to 60 seconds, see `reconnect_delay`.
+- After an `ESME_RTHROTTLED`, the session stops sending for one second, see `throttle_pause`.
+
 ## TLS
 
 With the `tls` feature, on [rustls](https://github.com/rustls/rustls):
@@ -197,7 +216,7 @@ A complete server, receipts included: the `smsc` example.
 ## Documentation
 
 - [API documentation](https://docs.rs/smppkit)
-- [Examples](https://github.com/smppkit/smppkit/tree/main/crates/smppkit/examples): `send`, `receive`, `smsc`, `test_with_mock`
+- [Examples](https://github.com/smppkit/smppkit/tree/main/crates/smppkit/examples): `send`, `receive`, `reconnect`, `smsc`, `test_with_mock`
 - [Changelog](https://github.com/smppkit/smppkit/blob/main/CHANGELOG.md)
 
 ## Features
@@ -229,8 +248,7 @@ Reports from your SMSC are very welcome in the
 
 The codec knows every SMPP 3.4 PDU. The client and the mock SMSC handle
 `submit_sm`, `deliver_sm` and `data_sm`, but not `query_sm`, `cancel_sm`,
-`replace_sm` and `submit_multi` yet. Also not supported yet: automatic
-reconnection, and SMPP 5.0.
+`replace_sm` and `submit_multi` yet. SMPP 5.0 is not supported yet either.
 
 Minimum Rust version: 1.85.
 

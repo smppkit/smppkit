@@ -1,8 +1,9 @@
 //! Client against a hand-driven SMSC, for what `MockSmsc` never does.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use smppkit::client::{Client, ClientError, Session};
+use smppkit::client::{Client, ClientError, ConnectionState, Session};
 use smppkit::codec::{
     AlertNotification, BindBody, BindResp, CommandId, CommandStatus, DataSm, DataSmResp,
     DecodeError, EncodeError, HEADER_LEN, Header, HeaderOnlyBody, MAX_PDU_LEN, Outbind, Pdu,
@@ -10,6 +11,8 @@ use smppkit::codec::{
 };
 use smppkit::receipt::MessageState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, DuplexStream};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 const OK: CommandStatus = CommandStatus::ESME_ROK;
 
@@ -838,4 +841,229 @@ async fn submit_data_waits_for_the_window() {
     );
     assert_eq!(first.unwrap().message_id, "1");
     assert_eq!(second.unwrap().message_id, "2");
+}
+
+/// Accepts every message and returns when each one arrived, since `start`.
+async fn arrivals(smsc: &mut Smsc, start: Instant, count: usize) -> Vec<Duration> {
+    let mut times = Vec::new();
+    for _ in 0..count {
+        let (_, seq, _) = smsc.recv().await;
+        times.push(start.elapsed());
+        smsc.send(submit_resp(), seq, OK).await;
+    }
+    times
+}
+
+fn submit_resp() -> Pdu {
+    Pdu::SubmitSmResp(SubmitSmResp {
+        message_id: "1".into(),
+    })
+}
+
+fn spawn_submits(session: &Arc<Session>, count: usize) -> JoinSet<Result<(), ClientError>> {
+    let mut submits = JoinSet::new();
+    for _ in 0..count {
+        let session = Arc::clone(session);
+        submits.spawn(async move { session.submit(message("x")).await.map(|_| ()) });
+    }
+    submits
+}
+
+/// `submit_sm` and `data_sm` share the limit, spread evenly.
+#[tokio::test(start_paused = true)]
+async fn messages_per_second() {
+    let (session, mut smsc) = bound_with(|c| {
+        c.messages_per_second(50)
+            .assume_smsc_version(SmppVersion::V3_4)
+    })
+    .await;
+    let session = Arc::new(session);
+    // Idle time gives no right to a burst.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let start = Instant::now();
+    let submits = spawn_submits(&session, 50);
+    let data = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move { session.submit_data(DataSm::new("1", "2", b"x")).await }
+    });
+    let mut data_sm = 0;
+    for n in 0..51 {
+        let (pdu, seq, _) = smsc.recv().await;
+        // Timers are precise to the millisecond.
+        let expected = Duration::from_millis(20) * n;
+        let late = start.elapsed().checked_sub(expected);
+        assert!(
+            late.is_some_and(|late| late <= Duration::from_millis(2)),
+            "message {n} at {:?}",
+            start.elapsed()
+        );
+        if matches!(pdu, Pdu::DataSm(_)) {
+            data_sm += 1;
+            smsc.send(Pdu::DataSmResp(DataSmResp::default()), seq, OK)
+                .await;
+        } else {
+            smsc.send(submit_resp(), seq, OK).await;
+        }
+    }
+    assert_eq!(data_sm, 1);
+    data.await.unwrap().unwrap();
+    assert!(submits.join_all().await.iter().all(Result::is_ok));
+}
+
+/// A rate above the precision of the timers is reached, and not exceeded.
+#[tokio::test(start_paused = true)]
+async fn high_rate() {
+    let (session, mut smsc) = bound_with(|c| c.messages_per_second(5000)).await;
+    let session = Arc::new(session);
+    let start = Instant::now();
+    let submits = spawn_submits(&session, 5000);
+    let times = arrivals(&mut smsc, start, 5000).await;
+    let last = *times.last().unwrap();
+    assert!(
+        (Duration::from_millis(990)..Duration::from_millis(1010)).contains(&last),
+        "{last:?}"
+    );
+    assert_eq!(submits.join_all().await.len(), 5000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_of_zero_is_one_per_second() {
+    let (session, mut smsc) = bound_with(|c| c.messages_per_second(0)).await;
+    let session = Arc::new(session);
+    let start = Instant::now();
+    let _submits = spawn_submits(&session, 3);
+    let times = arrivals(&mut smsc, start, 3).await;
+    assert_eq!(times, [0, 1, 2].map(Duration::from_secs));
+}
+
+/// A caller that gives up does not delay the next ones.
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_submit_leaves_its_turn() {
+    let (session, mut smsc) = bound_with(|c| c.messages_per_second(1)).await;
+    let session = Arc::new(session);
+    let start = Instant::now();
+    let mut submits = spawn_submits(&session, 5);
+    arrivals(&mut smsc, start, 1).await;
+    submits.shutdown().await;
+    let _submit = spawn_submits(&session, 1);
+    assert_eq!(
+        arrivals(&mut smsc, start, 1).await,
+        [Duration::from_secs(1)]
+    );
+}
+
+/// The messages that wait for their turn do not outlive the session.
+#[tokio::test(start_paused = true)]
+async fn messages_waiting_for_the_rate_are_closed_too() {
+    let (session, mut smsc) = bound_with(|c| c.messages_per_second(1)).await;
+    let session = Arc::new(session);
+    let start = Instant::now();
+    let submits = spawn_submits(&session, 5);
+    smsc.recv().await;
+    drop(smsc);
+    for result in submits.join_all().await {
+        assert!(matches!(result, Err(ClientError::Closed)));
+    }
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+/// `ESME_RTHROTTLED` stops the messages, not the answers to the SMSC. The refused
+/// message is not sent again.
+#[tokio::test(start_paused = true)]
+async fn throttled_messages_pause_the_session() {
+    for (pause, expected) in [(None, 1000), (Some(3000), 3000), (Some(0), 0)] {
+        let (session, mut smsc) = bound_with(|c| match pause {
+            Some(ms) => c.throttle_pause(Duration::from_millis(ms)),
+            None => c,
+        })
+        .await;
+        let refuse = async |smsc: &mut Smsc, status| {
+            let (result, ()) = tokio::join!(session.submit(message("refused")), async {
+                let (_, seq, _) = smsc.recv().await;
+                smsc.send(submit_resp(), seq, status).await;
+            });
+            assert!(matches!(result, Err(ClientError::Rejected(s)) if s == status));
+        };
+        let start = Instant::now();
+        // Any other error does not stop anything.
+        refuse(&mut smsc, CommandStatus::ESME_RINVDSTADR).await;
+        refuse(&mut smsc, CommandStatus::ESME_RTHROTTLED).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        let (result, ()) = tokio::join!(session.submit(message("next")), async {
+            if expected > 0 {
+                smsc.send(Pdu::EnquireLink(HeaderOnlyBody), 9, OK).await;
+                assert!(matches!(smsc.recv().await.0, Pdu::EnquireLinkResp(_)));
+                assert_eq!(start.elapsed(), Duration::ZERO);
+            }
+            let (pdu, seq, _) = smsc.recv().await;
+            assert!(matches!(pdu, Pdu::SubmitSm(sm) if sm.short_message == b"next"));
+            smsc.send(submit_resp(), seq, OK).await;
+        });
+        result.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(expected));
+    }
+}
+
+/// With a silent SMSC, an attempt ends after `bind_timeout`, even if it is the
+/// connection that hangs.
+#[tokio::test(start_paused = true)]
+async fn reconnection_attempts_time_out() {
+    let (client, smsc) = tokio::io::duplex(1024);
+    let mut smsc = Smsc(smsc);
+    let mut first = Some(client);
+    let (session, ()) = tokio::join!(
+        async {
+            Client::reconnecting(move || {
+                let first = first.take();
+                async move {
+                    match first {
+                        Some(stream) => Ok(Client::new(stream)),
+                        None => std::future::pending().await,
+                    }
+                }
+            })
+            .await
+            .unwrap()
+            .bind_timeout(Duration::from_secs(7))
+            .reconnect_delay(Duration::from_secs(2), Duration::from_secs(2))
+            .bind_transceiver("esme", "pw")
+            .await
+            .unwrap()
+        },
+        async {
+            let (_, seq, _) = smsc.recv().await;
+            smsc.send(bind_resp(), seq, OK).await;
+        }
+    );
+    let mut states = session.states();
+    assert!(matches!(
+        states.recv().await,
+        Some(ConnectionState::Connected)
+    ));
+    drop(smsc);
+    let start = Instant::now();
+    for expected in 0..3 {
+        match states.recv().await {
+            Some(ConnectionState::Reconnecting {
+                failed_attempts,
+                last_error,
+                ..
+            }) => {
+                assert_eq!(failed_attempts, expected);
+                match last_error.as_deref() {
+                    None => assert_eq!(expected, 0),
+                    Some(e) => assert!(matches!(e, ClientError::Timeout)),
+                }
+            }
+            state => panic!("{state:?}"),
+        }
+    }
+    // Two attempts of 7 s, each after a delay of 1 to 2 s.
+    let elapsed = start.elapsed();
+    assert!(
+        (Duration::from_secs(16)..=Duration::from_millis(18_010)).contains(&elapsed),
+        "{elapsed:?}"
+    );
 }

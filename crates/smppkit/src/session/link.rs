@@ -5,9 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-#[cfg(feature = "server")]
-use tokio::sync::SemaphorePermit;
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot, watch};
 use tokio::time;
 
 use super::encode_pdu;
@@ -26,8 +24,10 @@ pub(crate) enum RequestError {
     Encode(EncodeError),
     /// No response in time.
     Timeout,
-    /// The session is closed.
+    /// The session closed before the response. The peer may have the request.
     Closed,
+    /// The session was already closed. Nothing was sent.
+    NotSent,
     /// The session does not support TLVs. Nothing was sent.
     TlvNotSupported {
         /// Tag of the first TLV in the message.
@@ -58,6 +58,9 @@ pub(crate) struct Link {
     /// Limits the number of concurrent in-flight requests. Closed with the
     /// session.
     window: Semaphore,
+    /// Wakes [`Link::closed`].
+    #[cfg(feature = "client")]
+    closed: watch::Sender<bool>,
     /// Permits of `window`.
     #[cfg(feature = "server")]
     window_size: u32,
@@ -94,6 +97,8 @@ impl Link {
             max_pdu_len: settings.max_pdu_len,
             request_timeout: settings.request_timeout,
             window: Semaphore::new(window),
+            #[cfg(feature = "client")]
+            closed: watch::channel(false).0,
             #[cfg(feature = "server")]
             window_size: u32::try_from(window).unwrap_or(u32::MAX),
         };
@@ -127,9 +132,9 @@ impl Link {
             let seq = state.next_seq;
             let frame = encode_pdu(pdu, seq, CommandStatus::ESME_ROK, self.max_pdu_len)
                 .map_err(RequestError::Encode)?;
-            let write_tx = state.write_tx.as_ref().ok_or(RequestError::Closed)?;
+            let write_tx = state.write_tx.as_ref().ok_or(RequestError::NotSent)?;
             if !write_tx.send(frame) {
-                return Err(RequestError::Closed);
+                return Err(RequestError::NotSent);
             }
             state.pending.insert(seq, tx);
             state.next_seq = next_sequence(seq);
@@ -145,13 +150,24 @@ impl Link {
     }
 
     /// Sends a request once the window has room, and waits for its response.
+    #[cfg(feature = "server")]
     pub(crate) async fn request_in_window(&self, pdu: &Pdu) -> Result<Response, RequestError> {
-        let _permit = self
-            .window
+        let _permit = self.enter_window().await?;
+        self.request(pdu).await
+    }
+
+    /// Waits for a place in the window. Hold it until the response.
+    pub(crate) async fn enter_window(&self) -> Result<SemaphorePermit<'_>, RequestError> {
+        self.window
             .acquire()
             .await
-            .map_err(|_| RequestError::Closed)?;
-        self.request(pdu).await
+            .map_err(|_| RequestError::NotSent)
+    }
+
+    /// Waits until the session closes.
+    #[cfg(feature = "client")]
+    pub(crate) async fn closed(&self) {
+        let _ = self.closed.subscribe().wait_for(|closed| *closed).await;
     }
 
     /// Whether [`Link::request_in_window`] would send at once.
@@ -225,13 +241,15 @@ impl Link {
     }
 
     /// Closes the session: waiting requests fail with [`RequestError::Closed`],
-    /// and so do new ones. The writer task flushes what is queued, then closes
-    /// the connection.
+    /// new ones with [`RequestError::NotSent`]. The writer task flushes what is
+    /// queued, then closes the connection.
     pub(crate) fn close(&self) {
         let mut state = self.state();
         state.write_tx = None;
         state.pending.clear();
         self.window.close();
+        #[cfg(feature = "client")]
+        self.closed.send_replace(true);
     }
 }
 

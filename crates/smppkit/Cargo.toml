@@ -55,6 +55,10 @@ name = "client"
 required-features = ["client", "testkit"]
 
 [[test]]
+name = "client_reconnect"
+required-features = ["client", "testkit"]
+
+[[test]]
 name = "smpp33"
 required-features = ["client", "testkit"]
 
@@ -80,6 +84,10 @@ required-features = ["client"]
 
 [[example]]
 name = "receive"
+required-features = ["client"]
+
+[[example]]
+name = "reconnect"
 required-features = ["client"]
 
 [[example]]
