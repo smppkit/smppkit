@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `smppkit mock --script FILE` scripts the answers of the mock from a JSON file (#40).
 - `reassembly::Reassembler` joins the parts of long incoming messages, from a UDH (8 or 16-bit reference) or the `sar_*` TLVs, in any order, with a timeout and a memory limit (#46).
 - `Client::assume_smsc_version` allows TLVs with an SMSC that supports them but does not announce its version (#68).
 - `MockSmsc` is scriptable: `on_submit`, `on_bind`, `on_enquire_link` and `on_unbind` choose an error status, a delay, no answer or a disconnection, for example `smsc.on_submit().nth(2).reply(CommandStatus::ESME_RTHROTTLED)` (#40).
