@@ -48,7 +48,7 @@ pub async fn run(
         Pdu::BindTransceiverResp(r) if status == CommandStatus::ESME_ROK => {
             println!("bound  system_id={:?}", r.system_id);
         }
-        _ => return Err(format!("bind failed: {status:?}").into()),
+        _ => return Err(format!("bind failed: command_status={status}").into()),
     }
 
     // ── submit, then wait for one receipt per part ───────────────────────────
@@ -86,7 +86,7 @@ pub async fn run(
         match pdu {
             Pdu::SubmitSmResp(r) => {
                 if status != CommandStatus::ESME_ROK {
-                    return Err(format!("submit failed: {status:?}").into());
+                    return Err(format!("submit failed: command_status={status}").into());
                 }
                 submitted += 1;
                 println!("submitted  message_id={:?}", r.message_id);
@@ -139,7 +139,7 @@ pub async fn run(
             }
 
             Pdu::GenericNack(_) => {
-                return Err(format!("SMSC sent generic_nack: {status:?}").into());
+                return Err(format!("SMSC sent generic_nack: command_status={status}").into());
             }
 
             _ => {}

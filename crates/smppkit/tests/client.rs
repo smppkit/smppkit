@@ -1,7 +1,7 @@
 //! Integration tests for the async ESME client against `MockSmsc`.
 
-use smppkit::client::Client;
-use smppkit::codec::{SubmitSm, SubmitSmResp};
+use smppkit::client::{Client, ClientError};
+use smppkit::codec::{CommandStatus, SubmitSm, SubmitSmResp, Tlv};
 use smppkit::receipt::MessageState;
 use smppkit::testkit::MockSmsc;
 
@@ -116,4 +116,24 @@ async fn concurrent_submits() {
     assert_eq!(smsc.submitted().len(), 5);
 
     session.unbind().await.unwrap();
+}
+
+#[test]
+fn errors_name_the_status_and_the_tag() {
+    assert_eq!(
+        ClientError::Rejected(CommandStatus::ESME_RTHROTTLED).to_string(),
+        "request rejected: command_status=0x00000058 (ESME_RTHROTTLED)"
+    );
+    // Vendor-specific code: no name.
+    assert_eq!(
+        ClientError::BindFailed(CommandStatus(0x0400)).to_string(),
+        "bind failed: command_status=0x00000400"
+    );
+    assert_eq!(
+        ClientError::TlvNotSupported {
+            tag: Tlv::MESSAGE_PAYLOAD
+        }
+        .to_string(),
+        "TLV 0x0424 (message_payload) cannot be sent: the SMSC did not announce SMPP 3.4"
+    );
 }

@@ -86,7 +86,7 @@ fn describe(event: &MockEvent) -> String {
         } => {
             let mut line = format!("[{peer}] → {}", describe_pdu(pdu));
             if !status.is_ok() {
-                line += &format!("  command_status=0x{:08x}", status.0);
+                line += &format!("  command_status={status}");
             } else if let Pdu::SubmitSmResp(r) = pdu {
                 line += &format!(
                     "\n  hint: type  receipt {}  to send a delivery receipt",
