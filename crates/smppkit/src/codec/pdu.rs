@@ -151,6 +151,40 @@ impl Pdu {
         Ok((pdu, header.sequence_number, header.command_status))
     }
 
+    /// `command_id` of this PDU (§5.1.2).
+    pub fn command_id(&self) -> CommandId {
+        match self {
+            Self::BindTransmitter(_) => CommandId::BindTransmitter,
+            Self::BindTransmitterResp(_) => CommandId::BindTransmitterResp,
+            Self::BindReceiver(_) => CommandId::BindReceiver,
+            Self::BindReceiverResp(_) => CommandId::BindReceiverResp,
+            Self::BindTransceiver(_) => CommandId::BindTransceiver,
+            Self::BindTransceiverResp(_) => CommandId::BindTransceiverResp,
+            Self::SubmitSm(_) => CommandId::SubmitSm,
+            Self::SubmitSmResp(_) => CommandId::SubmitSmResp,
+            Self::DeliverSm(_) => CommandId::DeliverSm,
+            Self::DeliverSmResp(_) => CommandId::DeliverSmResp,
+            Self::Unbind(_) => CommandId::Unbind,
+            Self::UnbindResp(_) => CommandId::UnbindResp,
+            Self::GenericNack(_) => CommandId::GenericNack,
+            Self::EnquireLink(_) => CommandId::EnquireLink,
+            Self::EnquireLinkResp(_) => CommandId::EnquireLinkResp,
+            Self::DataSm(_) => CommandId::DataSm,
+            Self::DataSmResp(_) => CommandId::DataSmResp,
+            Self::QuerySm(_) => CommandId::QuerySm,
+            Self::QuerySmResp(_) => CommandId::QuerySmResp,
+            Self::CancelSm(_) => CommandId::CancelSm,
+            Self::CancelSmResp(_) => CommandId::CancelSmResp,
+            Self::ReplaceSm(_) => CommandId::ReplaceSm,
+            Self::ReplaceSmResp(_) => CommandId::ReplaceSmResp,
+            Self::SubmitMulti(_) => CommandId::SubmitMulti,
+            Self::SubmitMultiResp(_) => CommandId::SubmitMultiResp,
+            Self::Outbind(_) => CommandId::Outbind,
+            Self::AlertNotification(_) => CommandId::AlertNotification,
+            Self::Unknown { header, .. } => header.command_id,
+        }
+    }
+
     /// Encodes this PDU into `out`.
     ///
     /// `command_status` is meaningful only for response PDUs; it is ignored

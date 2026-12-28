@@ -18,6 +18,8 @@ all-features = true
 default = ["client"]
 # Async ESME client, on tokio.
 client = ["dep:tokio"]
+# Async SMSC server, on tokio.
+server = ["dep:tokio"]
 # Mock SMSC for tests, on tokio.
 testkit = ["dep:tokio"]
 # TLS for the client (with `client`) and the mock SMSC (with `testkit`). On rustls.
@@ -58,6 +60,14 @@ required-features = ["client", "testkit"]
 name = "tls"
 required-features = ["client", "tls", "testkit"]
 
+[[test]]
+name = "server"
+required-features = ["client", "server"]
+
+[[test]]
+name = "server_wire"
+required-features = ["server"]
+
 [[example]]
 name = "send"
 required-features = ["client"]
@@ -65,6 +75,10 @@ required-features = ["client"]
 [[example]]
 name = "receive"
 required-features = ["client"]
+
+[[example]]
+name = "smsc"
+required-features = ["server"]
 
 [[example]]
 name = "test_with_mock"

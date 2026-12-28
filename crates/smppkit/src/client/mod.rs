@@ -53,9 +53,7 @@ use crate::codec::{
     DeliverSmResp, DisplayTag, EncodeError, HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion,
     SubmitSm, SubmitSmResp,
 };
-use crate::session::{
-    Incoming, Link, LinkSettings, RequestError, encode_pdu, read_pdu, write_loop,
-};
+use crate::session::{Incoming, Link, LinkSettings, RequestError, encode_pdu, read_pdu};
 
 // ── constants ─────────────────────────────────────────────────────────────────
 
@@ -547,7 +545,7 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
             Incoming::TooLong(header) => Err(ClientError::Decode(DecodeError::InvalidLength(
                 header.command_length,
             ))),
-            Incoming::Invalid(e) => Err(ClientError::Decode(e)),
+            Incoming::Invalid(e) | Incoming::InvalidBody(_, e) => Err(ClientError::Decode(e)),
         }
     };
     let (pdu, status) = time::timeout(config.bind_timeout, exchange)
@@ -565,24 +563,21 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
     }
 
     // ── start background tasks ────────────────────────────────────────────────
-    let (write_tx, write_rx) = mpsc::unbounded_channel();
     let (deliver_tx, deliver_rx) = mpsc::channel(DELIVER_QUEUE);
 
-    let link = Arc::new(Link::new(
-        write_tx,
-        LinkSettings {
-            version: config.version.min(
-                resp.announced_version()
-                    .unwrap_or(config.assumed_smsc_version),
-            ),
-            max_pdu_len: config.max_pdu_len,
-            request_timeout: config.request_timeout,
-            window: config.window,
-            next_seq: 2, // 1 was used for bind
-        },
-    ));
+    let (link, queue) = Link::new(LinkSettings {
+        version: config.version.min(
+            resp.announced_version()
+                .unwrap_or(config.assumed_smsc_version),
+        ),
+        max_pdu_len: config.max_pdu_len,
+        request_timeout: config.request_timeout,
+        window: config.window,
+        next_seq: 2, // 1 was used for bind
+    });
+    let link = Arc::new(link);
 
-    let writer = tokio::spawn(write_loop(writer, write_rx, config.request_timeout));
+    let writer = tokio::spawn(queue.write_to(writer, config.request_timeout));
     let task = tokio::spawn({
         let link = Arc::clone(&link);
         async move {
@@ -629,7 +624,7 @@ async fn read_loop<R: AsyncReadExt + Unpin>(
                 }
                 continue;
             }
-            Incoming::Invalid(_) => return,
+            Incoming::Invalid(_) | Incoming::InvalidBody(..) => return,
         };
         match pdu {
             Pdu::DeliverSm(sm) => {

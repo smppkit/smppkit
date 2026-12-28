@@ -307,3 +307,17 @@ fn pdus_with_tlvs_respect_the_max_length() {
         assert!(out.is_empty(), "nothing is written on error");
     }
 }
+
+#[test]
+fn command_id_is_the_one_on_the_wire() {
+    for bytes in [&BIND_TX[..], &BIND_TX_RESP, &SUBMIT_SM] {
+        let (pdu, ..) = Pdu::decode(bytes).unwrap();
+        let id = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+        assert_eq!(u32::from(pdu.command_id()), id);
+    }
+    // Unknown commands keep their value.
+    let mut bytes = SUBMIT_SM;
+    bytes[4..8].copy_from_slice(&0x0999u32.to_be_bytes());
+    let (pdu, ..) = Pdu::decode(&bytes).unwrap();
+    assert_eq!(pdu.command_id(), CommandId::Other(0x0999));
+}

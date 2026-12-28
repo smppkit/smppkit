@@ -154,7 +154,7 @@ To replay failures with an application in any language, give the mock a script:
 ## Documentation
 
 - [API documentation](https://docs.rs/smppkit)
-- [Examples](https://github.com/smppkit/smppkit/tree/main/crates/smppkit/examples): `send`, `receive`, `test_with_mock`
+- [Examples](https://github.com/smppkit/smppkit/tree/main/crates/smppkit/examples): `send`, `receive`, `smsc`, `test_with_mock`
 - [Changelog](https://github.com/smppkit/smppkit/blob/main/CHANGELOG.md)
 
 ## Features
@@ -165,6 +165,7 @@ One crate, split by features:
 |---|---|---|
 | The client | nothing to add: `client` is on by default | tokio |
 | The mock SMSC, for tests | `features = ["testkit"]` | tokio |
+| An SMSC server (in progress: no receipts yet) | `features = ["server"]` | tokio |
 | TLS for the client or the mock | `tls`, next to `client` or `testkit` | tokio, rustls |
 | Only the codec, text, receipts, reassembly and privacy | `default-features = false` | none |
 

@@ -1,11 +1,11 @@
 //! One end of a bound session: requests in flight, window, answers, keepalive.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time;
 
 use super::encode_pdu;
@@ -61,8 +61,8 @@ pub(crate) struct Link {
 /// Everything that changes when the session closes, under one lock: a request
 /// is either registered before the close, and woken by it, or refused.
 struct State {
-    /// Channel to the writer task; `None` once the session is closed.
-    write_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// Queue of the writer task; `None` once the session is closed.
+    write_tx: Option<FrameSender>,
     /// Correlates in-flight requests (by sequence number) to their waiters.
     pending: HashMap<u32, oneshot::Sender<Response>>,
     /// Sequence number of the next request.
@@ -70,9 +70,15 @@ struct State {
 }
 
 impl Link {
-    /// `write_tx` goes to a [`write_loop`].
-    pub(crate) fn new(write_tx: mpsc::UnboundedSender<Vec<u8>>, settings: LinkSettings) -> Self {
-        Self {
+    /// Also returns the queue of what to write: give it a task.
+    pub(crate) fn new(settings: LinkSettings) -> (Self, WriteQueue) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let len = Arc::new(watch::channel(0).0);
+        let write_tx = FrameSender {
+            tx,
+            len: Arc::clone(&len),
+        };
+        let link = Self {
             state: Mutex::new(State {
                 write_tx: Some(write_tx),
                 pending: HashMap::new(),
@@ -82,7 +88,8 @@ impl Link {
             max_pdu_len: settings.max_pdu_len,
             request_timeout: settings.request_timeout,
             window: Semaphore::new(settings.window.clamp(1, Semaphore::MAX_PERMITS)),
-        }
+        };
+        (link, WriteQueue { rx, len })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -112,7 +119,9 @@ impl Link {
             let frame = encode_pdu(pdu, seq, CommandStatus::ESME_ROK, self.max_pdu_len)
                 .map_err(RequestError::Encode)?;
             let write_tx = state.write_tx.as_ref().ok_or(RequestError::Closed)?;
-            write_tx.send(frame).map_err(|_| RequestError::Closed)?;
+            if !write_tx.send(frame) {
+                return Err(RequestError::Closed);
+            }
             state.pending.insert(seq, tx);
             state.next_seq = next_sequence(seq);
             seq
@@ -143,11 +152,34 @@ impl Link {
         }
     }
 
-    /// Answers the request `seq` of the peer.
+    /// Answers the request `seq` of the peer. Without effect if the response
+    /// cannot be encoded, see [`Link::try_respond`].
     pub(crate) fn respond(&self, pdu: &Pdu, seq: u32, status: CommandStatus) {
-        let frame = encode_pdu(pdu, seq, status, self.max_pdu_len);
-        if let (Ok(frame), Some(tx)) = (frame, &self.state().write_tx) {
-            let _ = tx.send(frame);
+        let _ = self.try_respond(pdu, seq, status);
+    }
+
+    /// Same, but says why the response cannot be encoded. A closed session is
+    /// not an error: nobody waits for the response.
+    pub(crate) fn try_respond(
+        &self,
+        pdu: &Pdu,
+        seq: u32,
+        status: CommandStatus,
+    ) -> Result<(), EncodeError> {
+        let frame = encode_pdu(pdu, seq, status, self.max_pdu_len)?;
+        if let Some(tx) = &self.state().write_tx {
+            tx.send(frame);
+        }
+        Ok(())
+    }
+
+    /// Waits until fewer than `max` PDUs wait to be written, or until the session
+    /// closes. For a peer that sends requests but does not read the responses.
+    #[cfg(feature = "server")]
+    pub(crate) async fn wait_for_room(&self, max: usize) {
+        let len = self.state().write_tx.as_ref().map(|tx| tx.len.subscribe());
+        if let Some(mut len) = len {
+            let _ = len.wait_for(|len| *len < max).await;
         }
     }
 
@@ -197,24 +229,47 @@ fn next_sequence(seq: u32) -> u32 {
     if seq >= MAX_SEQUENCE { 1 } else { seq + 1 }
 }
 
-/// Writes frames to the stream until the session closes, then closes the
-/// stream. Ends early if the connection is broken or stuck.
-pub(crate) async fn write_loop<W: AsyncWrite + Unpin>(
-    mut writer: W,
-    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    timeout: Duration,
-) {
-    while let Some(frame) = rx.recv().await {
-        let write = async {
-            writer.write_all(&frame).await?;
-            writer.flush().await
-        };
-        match time::timeout(timeout, write).await {
-            Ok(Ok(())) => {}
-            _ => return,
-        }
+/// Sending side of a [`WriteQueue`].
+struct FrameSender {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    len: Arc<watch::Sender<usize>>,
+}
+
+impl FrameSender {
+    /// Returns `false` if the writer task has ended.
+    fn send(&self, frame: Vec<u8>) -> bool {
+        self.len.send_modify(|len| *len += 1);
+        self.tx.send(frame).is_ok()
     }
-    let _ = time::timeout(timeout, writer.shutdown()).await;
+}
+
+/// The encoded PDUs that wait to be written.
+pub(crate) struct WriteQueue {
+    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    /// How many PDUs wait, the one being written included.
+    len: Arc<watch::Sender<usize>>,
+}
+
+impl WriteQueue {
+    /// Writes to the stream until the session closes, then closes the stream.
+    /// Ends early if the connection is broken or stuck.
+    pub(crate) async fn write_to<W: AsyncWrite + Unpin>(
+        mut self,
+        mut writer: W,
+        timeout: Duration,
+    ) {
+        while let Some(frame) = self.rx.recv().await {
+            let write = async {
+                writer.write_all(&frame).await?;
+                writer.flush().await
+            };
+            match time::timeout(timeout, write).await {
+                Ok(Ok(())) => self.len.send_modify(|len| *len -= 1),
+                _ => return,
+            }
+        }
+        let _ = time::timeout(timeout, writer.shutdown()).await;
+    }
 }
 
 #[cfg(test)]
