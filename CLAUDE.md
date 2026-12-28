@@ -7,9 +7,19 @@ smppkit is a simple, testable SMPP 3.4 client for Rust, with a built-in mock SMS
 - `crates/smppkit`: the library.
   - `src/codec/`: I/O-free PDU encoding and decoding. No tokio, no I/O here.
   - `src/receipt.rs`, `src/text.rs`: delivery receipts, text encoding and splitting. I/O-free too.
+  - `src/session/`: what both ends of a session share (framing, window, keepalive). Private.
   - `client` feature: async ESME client on tokio.
   - `testkit` feature: mock SMSC for tests.
+  - `tls` feature: rustls, for `client` and `testkit`. Turns neither on.
 - `crates/smppkit-cli`: the `smppkit` binary (`mock`, `send`), not published.
+
+## Crate and features
+
+- One library crate, split by features. A new crate only when a feature cannot do the job: a binary, a proc macro, bindings for another language.
+- Dependencies go one way: core (`codec`, `text`, `receipt`, `reassembly`, `privacy`) <- `session` <- `client`, `testkit`, and later `server` (#49). `client` and `server` never depend on each other.
+- The core has no dependency. CI checks it.
+- A feature only adds things: it never turns another one on, nor changes its behavior.
+- A new feature comes with working code, never empty, and joins the `features` job of the CI.
 
 ## Codec rules
 
