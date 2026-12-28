@@ -9,7 +9,7 @@ use super::{CommandId, CommandStatus, EncodeError, HEADER_LEN, Header};
 
 /// Marker type for PDUs that are header-only in SMPP 3.4: `unbind`,
 /// `unbind_resp`, `generic_nack`, `enquire_link`, `enquire_link_resp`,
-/// `cancel_sm_resp`, `replace_sm_resp`.
+/// `cancel_sm_resp`, `replace_sm_resp`, and `cancel_broadcast_sm_resp` in SMPP 5.0.
 ///
 /// These PDUs have no body fields and no TLV parameters. The encoded form is
 /// always exactly 16 bytes (the SMPP header). Extra bytes received on the wire
@@ -112,6 +112,21 @@ impl HeaderOnlyBody {
     ) -> Result<(), EncodeError> {
         self.encode_with(
             CommandId::ReplaceSmResp,
+            sequence_number,
+            command_status,
+            out,
+        )
+    }
+
+    /// Serialises a `cancel_broadcast_sm_resp` PDU (SMPP 5.0 §4.6.2.3) into `out`.
+    pub fn encode_cancel_broadcast_sm_resp(
+        self,
+        sequence_number: u32,
+        command_status: CommandStatus,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        self.encode_with(
+            CommandId::CancelBroadcastSmResp,
             sequence_number,
             command_status,
             out,

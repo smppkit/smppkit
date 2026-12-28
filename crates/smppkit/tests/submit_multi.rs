@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{check_text_limit, check_trailing_bytes, check_wire, with_body};
+use common::{check_optional_tlv, check_text_limit, check_wire, with_body};
 use smppkit::codec::{
     CommandStatus, DataCoding, DecodeError, Destination, EncodeError, EsmClass, HEADER_LEN, Pdu,
     RegisteredDelivery, SubmitMulti, SubmitMultiResp, Tlv, UnsuccessfulSme,
@@ -122,9 +122,15 @@ fn submit_multi_resp_wire() {
     let pdu = Pdu::SubmitMultiResp(SubmitMultiResp {
         message_id: "78".into(),
         unsuccessful: vec![refused(1, 2, "45", 0x0B), refused(3, 4, "6", 0x0401)],
+        tlvs: vec![],
     });
     check_wire(SUBMIT_MULTI_RESP, &pdu, OK, &[0]);
-    check_trailing_bytes(SUBMIT_MULTI_RESP, &pdu);
+    check_optional_tlv(SUBMIT_MULTI_RESP, |tlvs| {
+        let Pdu::SubmitMultiResp(resp) = pdu.clone() else {
+            unreachable!()
+        };
+        Pdu::SubmitMultiResp(SubmitMultiResp { tlvs, ..resp })
+    });
     assert_eq!(
         with_body(SUBMIT_MULTI_RESP, &[]),
         Ok(Pdu::SubmitMultiResp(SubmitMultiResp::default()))
@@ -186,6 +192,7 @@ fn number_of_failures_limits() {
     let resp = |count| SubmitMultiResp {
         message_id: "1".into(),
         unsuccessful: vec![refused(1, 1, "1", 0x0B); count],
+        tlvs: vec![],
     };
     for count in [0, 254] {
         let mut out = Vec::new();
@@ -233,12 +240,14 @@ fn text_limits() {
         Pdu::SubmitMultiResp(SubmitMultiResp {
             message_id,
             unsuccessful: vec![],
+            tlvs: vec![],
         })
     });
     check_text_limit("destination_addr", 20, |addr| {
         Pdu::SubmitMultiResp(SubmitMultiResp {
             message_id: String::new(),
             unsuccessful: vec![refused(1, 1, &addr, 0x0B)],
+            tlvs: vec![],
         })
     });
 }

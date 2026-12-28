@@ -4,10 +4,11 @@
 //! `deliver_sm` has the same wire body as `submit_sm`; both use [`SubmitSm`].
 
 use super::{
-    CommandId, CommandStatus, DataCoding, DecodeError, EncodeError, EsmClass, HEADER_LEN, Header,
+    CommandId, CommandStatus, DataCoding, DecodeError, EncodeError, EsmClass, Header,
     RegisteredDelivery, Tlv,
-    buf::{Reader, validate_cstr, write_short_message},
+    buf::{Reader, validate_cstr, write_short_message, write_tlvs},
     header::command_length,
+    message_resp::message_resp,
 };
 
 // ── submit_sm / deliver_sm ────────────────────────────────────────────────────
@@ -248,9 +249,7 @@ impl SubmitSm {
         body.push(self.data_coding.0);
         body.push(self.sm_default_msg_id);
         write_short_message(&mut body, &self.short_message)?;
-        for tlv in &self.tlvs {
-            tlv.encode(&mut body)?;
-        }
+        write_tlvs(&mut body, &self.tlvs)?;
 
         Header {
             command_length: command_length(body.len())?,
@@ -266,122 +265,34 @@ impl SubmitSm {
 
 // ── submit_sm_resp ─────────────────────────────────────────────────────────────
 
-/// `submit_sm_resp` PDU body — SMSC response to a `submit_sm`.
-///
-/// Reference: SMPP 3.4 spec §4.4.2. This PDU has no optional parameters in
-/// 3.4. TLVs sent by a peer anyway (SMPP 5.0 allows them) are ignored on
-/// decode (§3.3).
+/// `submit_sm_resp` PDU body — SMSC response to a `submit_sm` (§4.4.2).
 ///
 /// # Session constraints (§2.1)
 ///
 /// Sent exclusively by the SMSC in reply to a `submit_sm`. An ESME must never
 /// originate this PDU.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SubmitSmResp {
     /// SMSC-assigned message identifier. Empty on error responses (§5.2.23).
     pub message_id: String,
+    /// Optional TLV parameters, only in SMPP 5.0 (its §4.2.5): leave it empty for
+    /// a 3.4 peer. See [`SubmitSmResp::congestion_state`].
+    pub tlvs: Vec<Tlv>,
 }
 
-impl SubmitSmResp {
-    /// Decodes the PDU body (the bytes after the 16-byte header) into a
-    /// [`SubmitSmResp`]. Never panics on untrusted input.
-    ///
-    /// An empty body (some SMSCs send this on error) is accepted and returns
-    /// `message_id == ""`.
-    pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
-        if body.is_empty() {
-            return Ok(Self {
-                message_id: String::new(),
-            });
-        }
-        let mut r = Reader::new(body);
-        let message_id = r.read_cstr("message_id")?;
-        r.ignore_unexpected_tlvs()?;
-        Ok(Self { message_id })
-    }
-
-    /// Serialises the full PDU (header + body) into `out`.
-    ///
-    /// `status` is `CommandStatus::ESME_ROK` on success, or an error code set
-    /// by the SMSC.
-    ///
-    /// Returns [`EncodeError`] if any field fails validation.
-    pub fn encode(
-        &self,
-        sequence_number: u32,
-        status: CommandStatus,
-        out: &mut Vec<u8>,
-    ) -> Result<(), EncodeError> {
-        validate_cstr("message_id", &self.message_id, 64)?;
-
-        let mut body = Vec::new();
-        body.extend_from_slice(self.message_id.as_bytes());
-        body.push(0);
-
-        Header {
-            command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
-            command_id: CommandId::SubmitSmResp,
-            command_status: status,
-            sequence_number,
-        }
-        .encode(out);
-        out.extend_from_slice(&body);
-        Ok(())
-    }
-}
+message_resp!(SubmitSmResp);
 
 // ── deliver_sm_resp ───────────────────────────────────────────────────────────
 
 /// `deliver_sm_resp` PDU body — ESME response to a `deliver_sm` (§4.6.2).
-///
-/// Per SMPP 3.4 §4.6.2, `message_id` is always empty (a single NUL byte on
-/// the wire). The PDU carries no TLV parameters in SMPP 3.4.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DeliverSmResp {
-    /// Always empty per §4.6.2. Validated to max 64 chars on encode (§5.2.4).
+    /// Always empty per §4.6.2 (a single NUL byte on the wire). Validated to max 64
+    /// chars on encode.
     pub message_id: String,
+    /// Optional TLV parameters, only in SMPP 5.0 (its §4.3.4): leave it empty for
+    /// a 3.4 peer.
+    pub tlvs: Vec<Tlv>,
 }
 
-impl DeliverSmResp {
-    /// Decodes the PDU body (the bytes after the 16-byte header).
-    ///
-    /// An empty body is accepted and returns `message_id == ""`. Never panics
-    /// on untrusted input.
-    pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
-        if body.is_empty() {
-            return Ok(Self {
-                message_id: String::new(),
-            });
-        }
-        let mut r = Reader::new(body);
-        let message_id = r.read_cstr("message_id")?;
-        r.ignore_unexpected_tlvs()?;
-        Ok(Self { message_id })
-    }
-
-    /// Serialises the full PDU (header + body) into `out`.
-    ///
-    /// Returns [`EncodeError`] if `message_id` is too long or contains a NUL.
-    pub fn encode(
-        &self,
-        sequence_number: u32,
-        status: CommandStatus,
-        out: &mut Vec<u8>,
-    ) -> Result<(), EncodeError> {
-        validate_cstr("message_id", &self.message_id, 64)?;
-
-        let mut body = Vec::new();
-        body.extend_from_slice(self.message_id.as_bytes());
-        body.push(0);
-
-        Header {
-            command_length: u32::try_from(HEADER_LEN + body.len()).expect("PDU length fits u32"),
-            command_id: CommandId::DeliverSmResp,
-            command_status: status,
-            sequence_number,
-        }
-        .encode(out);
-        out.extend_from_slice(&body);
-        Ok(())
-    }
-}
+message_resp!(DeliverSmResp);

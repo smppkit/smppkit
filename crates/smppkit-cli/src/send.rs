@@ -1,4 +1,5 @@
-//! `smppkit send` — bind, submit one message, wait for its delivery receipts.
+//! `smppkit send` — bind, submit one message, wait for its delivery receipts. Or
+//! broadcast it to an area, and show its state.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,8 +7,12 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{Duration, Instant, timeout, timeout_at};
 
 use smppkit::client::{Client, ClientError, Session};
-use smppkit::codec::{DataSm, RegisteredDelivery, SmppVersion, SubmitSm, npi, ton};
+use smppkit::codec::{
+    BroadcastArea, BroadcastContentType, BroadcastSm, DataSm, QueryBroadcastSm, RegisteredDelivery,
+    SmppVersion, SubmitSm, npi, ton,
+};
 use smppkit::receipt::DeliveryReceipt;
+use smppkit::text::Encoding;
 
 /// How long to wait for a response, then for the receipts.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -17,10 +22,20 @@ const UNBIND_TIMEOUT: Duration = Duration::from_secs(5);
 /// What to send, from the command line.
 pub struct Message {
     pub from: String,
-    pub to: String,
+    pub to: Destination,
     pub text: String,
-    /// Send a `data_sm` instead of a `submit_sm`.
-    pub data_sm: bool,
+}
+
+pub enum Destination {
+    Phone {
+        number: String,
+        /// Send a `data_sm` instead of a `submit_sm`.
+        data_sm: bool,
+        /// Version to ask for in the bind request.
+        version: SmppVersion,
+    },
+    /// Name of an area to broadcast to, in SMPP 5.0.
+    Area(String),
 }
 
 pub async fn run(
@@ -32,16 +47,91 @@ pub async fn run(
     let mut client = Client::new(stream)
         .bind_timeout(RESPONSE_TIMEOUT)
         .request_timeout(RESPONSE_TIMEOUT);
-    if message.data_sm {
-        // The user knows that the SMSC takes `data_sm`, even if it does not say so.
-        client = client.assume_smsc_version(SmppVersion::V3_4);
-    }
+    client = match message.to {
+        // The user knows what the SMSC takes, even if it does not say so.
+        Destination::Area(_) => client
+            .version(SmppVersion::V5_0)
+            .assume_smsc_version(SmppVersion::V5_0),
+        Destination::Phone {
+            data_sm: true,
+            version,
+            ..
+        } => client
+            .version(version)
+            .assume_smsc_version(SmppVersion::V3_4),
+        Destination::Phone { version, .. } => client.version(version),
+    };
     let session = client.bind_transceiver(system_id, password).await?;
-    println!("bound");
+    println!("bound in SMPP {}", session.version());
+    match &message.to {
+        Destination::Phone {
+            number, data_sm, ..
+        } => send(&session, message, number, *data_sm).await?,
+        Destination::Area(area) => broadcast(&session, message, area).await?,
+    }
+
+    // Unbind cleanly before exiting.
+    let _ = timeout(UNBIND_TIMEOUT, session.unbind()).await;
+    Ok(())
+}
+
+/// Broadcasts the message once, and shows its state.
+async fn broadcast(
+    session: &Session,
+    message: &Message,
+    area: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (source_addr_ton, source_addr_npi) = source_ton_npi(&message.from);
+    let encoding = Encoding::for_text(&message.text);
+    let payload = encoding.encode(&message.text).unwrap_or_default();
+    let request = BroadcastSm {
+        source_addr_ton,
+        source_addr_npi,
+        data_coding: encoding.data_coding(),
+        ..BroadcastSm::new(
+            &message.from,
+            BroadcastArea::name(area),
+            BroadcastContentType::INDEX,
+            payload,
+        )
+    };
+    let resp = session.broadcast(request).await?;
+    println!("broadcast  message_id={:?}", resp.message_id);
+    for (area, status) in resp.failed_areas() {
+        let status = status.map_or("no reason given".to_owned(), |s| s.to_string());
+        println!("refused area: {} ({status})", describe_area(&area));
+    }
+
+    let query = QueryBroadcastSm {
+        message_id: resp.message_id,
+        source_addr_ton,
+        source_addr_npi,
+        source_addr: message.from.clone(),
+        tlvs: vec![],
+    };
+    let resp = session.query_broadcast(query).await?;
+    match resp.state() {
+        Some(state) => println!("state: {state:?}"),
+        None => println!("state: not given"),
+    }
+    for (area, success) in resp.areas() {
+        let success = success.map_or("unknown".to_owned(), |s| format!("{s}%"));
+        println!("area: {} success={success}", describe_area(&area));
+    }
+    Ok(())
+}
+
+/// Submits the message to a phone, and waits for its receipts.
+async fn send(
+    session: &Session,
+    message: &Message,
+    number: &str,
+    data_sm: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let delivers = session.delivers();
 
     let (source_ton, source_npi) = source_ton_npi(&message.from);
-    let parts = SubmitSm::new(&message.from, &message.to, "")
+    let parts = SubmitSm::new(&message.from, number, "")
         .source_ton_npi(source_ton, source_npi)
         .dest_ton_npi(ton::INTERNATIONAL, npi::ISDN)
         .registered_delivery(RegisteredDelivery::RECEIPT)
@@ -51,7 +141,7 @@ pub async fn run(
         println!("long message: {total} parts");
     }
     for part in parts {
-        let message_id = submit(&session, part, message.data_sm).await?;
+        let message_id = submit(session, part, data_sm).await?;
         println!("submitted  message_id={message_id:?}");
     }
 
@@ -76,9 +166,6 @@ pub async fn run(
             );
         }
     }
-
-    // Unbind cleanly before exiting.
-    let _ = timeout(UNBIND_TIMEOUT, session.unbind()).await;
     Ok(())
 }
 
@@ -114,6 +201,14 @@ fn message_reference() -> u8 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos().to_be_bytes()[1])
+}
+
+/// Name of an area, or the number of its format if it has none.
+pub fn describe_area(area: &BroadcastArea) -> String {
+    match area.format {
+        BroadcastArea::NAME => format!("{:?}", String::from_utf8_lossy(&area.details)),
+        format => format!("<format {format}>"),
+    }
 }
 
 fn describe_receipt(receipt: &DeliveryReceipt) -> String {
@@ -170,14 +265,17 @@ mod tests {
     fn message(text: &str, data_sm: bool) -> Message {
         Message {
             from: "12345".into(),
-            to: "33600000000".into(),
+            to: Destination::Phone {
+                number: "33600000000".into(),
+                data_sm,
+                version: SmppVersion::V3_4,
+            },
             text: text.into(),
-            data_sm,
         }
     }
 
     /// Sends a message to a mock that answers each part with a receipt.
-    async fn send(message: &Message) -> MockSmsc {
+    async fn send_to_mock(message: &Message) -> MockSmsc {
         let smsc = MockSmsc::start().await;
         let mut events = smsc.events();
         let stream = TcpStream::connect(smsc.addr()).await.unwrap();
@@ -185,7 +283,7 @@ mod tests {
             while let Some(event) = events.recv().await {
                 if let MockEvent::Sent {
                     pdu:
-                        Pdu::SubmitSmResp(SubmitSmResp { message_id })
+                        Pdu::SubmitSmResp(SubmitSmResp { message_id, .. })
                         | Pdu::DataSmResp(DataSmResp { message_id, .. }),
                     ..
                 } = event
@@ -206,7 +304,7 @@ mod tests {
         let long = "ê".repeat(200);
         for data_sm in [false, true] {
             for (text, parts) in [("Hello", 1), (long.as_str(), 3)] {
-                let submitted = send(&message(text, data_sm)).await.submitted();
+                let submitted = send_to_mock(&message(text, data_sm)).await.submitted();
                 assert_eq!(submitted.len(), parts);
                 for part in submitted {
                     assert_eq!(part.data_sm, data_sm);
@@ -225,6 +323,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn broadcast_to_an_area() {
+        let to_area = Message {
+            from: "12345".into(),
+            to: Destination::Area("Paris".into()),
+            text: "ê".into(),
+        };
+        let smsc = MockSmsc::start().await;
+        let stream = TcpStream::connect(smsc.addr()).await.unwrap();
+        run(stream, "esme", "secret", &to_area).await.unwrap();
+        let broadcasts = smsc.broadcasts();
+        let sent = &broadcasts[0].broadcast;
+        assert_eq!(sent.areas(), [BroadcastArea::name("Paris")]);
+        assert_eq!((sent.source_addr_ton, sent.source_addr_npi), (3, 0));
+        assert_eq!(
+            Encoding::from_data_coding(sent.data_coding)
+                .unwrap()
+                .decode(sent.content()),
+            "ê"
+        );
+
+        // An SMSC that says it is older gets nothing.
+        let smsc = MockSmsc::start_v34().await;
+        let stream = TcpStream::connect(smsc.addr()).await.unwrap();
+        let error = run(stream, "esme", "secret", &to_area).await.unwrap_err();
+        assert!(error.to_string().contains("SMPP 5.0"), "{error}");
+        assert!(smsc.broadcasts().is_empty());
     }
 
     #[tokio::test]

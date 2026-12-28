@@ -233,11 +233,11 @@ fn message_state_codes() {
         assert_eq!(state.code(), Some(code));
         assert_eq!(
             matches!(state, MessageState::Other(_)),
-            !(1..=8).contains(&code)
+            !(0..=9).contains(&code)
         );
     }
     assert_eq!(
-        Tlv::message_state(&MessageState::Other("SKIPPED".into())),
+        Tlv::message_state(&MessageState::Other("PENDING".into())),
         None
     );
 }

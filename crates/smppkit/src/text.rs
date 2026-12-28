@@ -98,6 +98,22 @@ impl Encoding {
         }
     }
 
+    /// Encodes a text, without splitting it: for the content of a `broadcast_sm` or
+    /// a `data_sm`. `None` if the alphabet lacks one of its characters, which never
+    /// happens with the encoding of [`Encoding::for_text`].
+    ///
+    /// ```
+    /// use smppkit::text::Encoding;
+    ///
+    /// let text = "10 €";
+    /// assert_eq!(Encoding::for_text(text).encode(text).unwrap(), b"10 \x1Be");
+    /// assert_eq!(Encoding::Gsm7.encode("ê"), None);
+    /// ```
+    pub fn encode(self, text: &str) -> Option<Vec<u8>> {
+        let chars: Option<Vec<_>> = text.chars().map(|c| self.encode_char(c)).collect();
+        chars.map(|chars| chars.concat())
+    }
+
     /// Decodes a message text, without its user data header if it has one.
     ///
     /// Never fails: what cannot be decoded becomes `U+FFFD`.

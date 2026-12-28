@@ -21,7 +21,7 @@
 
 use super::{
     CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, Tlv,
-    buf::{Reader, validate_cstr},
+    buf::{Reader, validate_cstr, write_tlvs},
     header::command_length,
 };
 
@@ -39,7 +39,7 @@ pub struct BindBody {
     pub password: String,
     /// ESME type or sub-type (§5.2.3). Max 12 chars.
     pub system_type: String,
-    /// SMPP version supported. `0x34` for SMPP 3.4 (§5.2.4).
+    /// SMPP version supported. `0x34` for SMPP 3.4 (§5.2.4), `0x50` for 5.0.
     pub interface_version: u8,
     /// TON for the ESME address (§5.2.5).
     pub addr_ton: u8,
@@ -222,9 +222,7 @@ impl BindResp {
         let mut body = Vec::new();
         body.extend_from_slice(self.system_id.as_bytes());
         body.push(0);
-        for tlv in &self.tlvs {
-            tlv.encode(&mut body)?;
-        }
+        write_tlvs(&mut body, &self.tlvs)?;
 
         Header {
             command_length: command_length(body.len())?,

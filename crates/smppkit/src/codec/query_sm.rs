@@ -28,12 +28,12 @@ impl QuerySm {
     /// on untrusted input.
     pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(body);
-        // Struct fields are evaluated in the order written: the wire order.
+        let (message_id, source_addr_ton, source_addr_npi, source_addr) = read_query(&mut r)?;
         let pdu = Self {
-            message_id: r.read_cstr("message_id")?,
-            source_addr_ton: r.read_u8("source_addr_ton")?,
-            source_addr_npi: r.read_u8("source_addr_npi")?,
-            source_addr: r.read_cstr("source_addr")?,
+            message_id,
+            source_addr_ton,
+            source_addr_npi,
+            source_addr,
         };
         r.ignore_unexpected_tlvs()?;
         Ok(pdu)
@@ -44,9 +44,12 @@ impl QuerySm {
     /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode(&self, sequence_number: u32, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         let mut body = Vec::new();
-        write_cstr(&mut body, "message_id", &self.message_id, 64)?;
-        body.extend([self.source_addr_ton, self.source_addr_npi]);
-        write_cstr(&mut body, "source_addr", &self.source_addr, 20)?;
+        write_query(
+            &mut body,
+            &self.message_id,
+            [self.source_addr_ton, self.source_addr_npi],
+            &self.source_addr,
+        )?;
         write_pdu(
             out,
             CommandId::QuerySm,
@@ -55,6 +58,31 @@ impl QuerySm {
             &body,
         )
     }
+}
+
+/// Reads the fields that name a submitted message, shared with `query_broadcast_sm`
+/// and `cancel_broadcast_sm`: `message_id`, then the TON, the NPI and the source
+/// address.
+pub(super) fn read_query(r: &mut Reader<'_>) -> Result<(String, u8, u8, String), DecodeError> {
+    // Evaluated in the order written: the wire order.
+    Ok((
+        r.read_cstr("message_id")?,
+        r.read_u8("source_addr_ton")?,
+        r.read_u8("source_addr_npi")?,
+        r.read_cstr("source_addr")?,
+    ))
+}
+
+/// The reverse of [`read_query`].
+pub(super) fn write_query(
+    out: &mut Vec<u8>,
+    message_id: &str,
+    ton_npi: [u8; 2],
+    source_addr: &str,
+) -> Result<(), EncodeError> {
+    write_cstr(out, "message_id", message_id, 64)?;
+    out.extend(ton_npi);
+    write_cstr(out, "source_addr", source_addr, 20)
 }
 
 /// `query_sm_resp` PDU body (§4.8.2).

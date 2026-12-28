@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// SMPP 3.4 `command_id` values (spec section 5.1.2.1).
+/// `command_id` values of SMPP 3.4 (§5.1.2.1) and 5.0 (its §4.7.5).
 ///
 /// Unknown values are kept as [`CommandId::Other`] so that the decoder never
 /// fails on them; the session layer answers with `generic_nack`.
@@ -34,6 +34,12 @@ pub enum CommandId {
     AlertNotification,
     DataSm,
     DataSmResp,
+    BroadcastSm,
+    BroadcastSmResp,
+    QueryBroadcastSm,
+    QueryBroadcastSmResp,
+    CancelBroadcastSm,
+    CancelBroadcastSmResp,
     /// Any value not listed in the spec.
     Other(u32),
 }
@@ -66,6 +72,12 @@ const TABLE: &[(CommandId, u32)] = &[
     (CommandId::AlertNotification, 0x0000_0102),
     (CommandId::DataSm, 0x0000_0103),
     (CommandId::DataSmResp, 0x8000_0103),
+    (CommandId::BroadcastSm, 0x0000_0111),
+    (CommandId::BroadcastSmResp, 0x8000_0111),
+    (CommandId::QueryBroadcastSm, 0x0000_0112),
+    (CommandId::QueryBroadcastSmResp, 0x8000_0112),
+    (CommandId::CancelBroadcastSm, 0x0000_0113),
+    (CommandId::CancelBroadcastSmResp, 0x8000_0113),
 ];
 
 impl From<u32> for CommandId {
@@ -95,9 +107,18 @@ impl CommandId {
     pub fn is_response(self) -> bool {
         u32::from(self) & 0x8000_0000 != 0
     }
+
+    /// True for the broadcast requests, which only exist in SMPP 5.0.
+    #[cfg(any(feature = "client", feature = "server", feature = "testkit"))]
+    pub(crate) fn is_broadcast_request(self) -> bool {
+        matches!(
+            self,
+            Self::BroadcastSm | Self::QueryBroadcastSm | Self::CancelBroadcastSm
+        )
+    }
 }
 
-/// SMPP `command_status` (spec section 5.1.3). Kept as a raw value with named
+/// SMPP `command_status` (§5.1.3, and §4.7.6 of SMPP 5.0). Kept as a raw value with named
 /// constants, because SMSCs use many vendor-specific codes.
 ///
 /// Displayed with its name when it has one: `0x00000058 (ESME_RTHROTTLED)`.
@@ -229,12 +250,56 @@ command_status! {
     ESME_RDELIVERYFAILURE = 0x0000_00FE;
     /// Unknown error.
     ESME_RUNKNOWNERR = 0x0000_00FF;
+    /// The ESME may not use this `service_type`. New in SMPP 5.0.
+    ESME_RSERTYPUNAUTH = 0x0000_0100;
+    /// The ESME may not use this operation. New in SMPP 5.0.
+    ESME_RPROHIBITED = 0x0000_0101;
+    /// This `service_type` is unavailable. New in SMPP 5.0.
+    ESME_RSERTYPUNAVAIL = 0x0000_0102;
+    /// This `service_type` is denied, because of the content of the message. New in SMPP 5.0.
+    ESME_RSERTYPDENIED = 0x0000_0103;
+    /// Invalid `data_coding`, or one that the SMSC does not support. New in SMPP 5.0.
+    ESME_RINVDCS = 0x0000_0104;
+    /// Invalid source address subunit. New in SMPP 5.0.
+    ESME_RINVSRCADDRSUBUNIT = 0x0000_0105;
+    /// Invalid destination address subunit. New in SMPP 5.0.
+    ESME_RINVDSTADDRSUBUNIT = 0x0000_0106;
+    /// Invalid broadcast frequency interval. New in SMPP 5.0.
+    ESME_RINVBCASTFREQINT = 0x0000_0107;
+    /// Invalid broadcast alias name. New in SMPP 5.0.
+    ESME_RINVBCASTALIAS_NAME = 0x0000_0108;
+    /// Invalid broadcast area format. New in SMPP 5.0.
+    ESME_RINVBCASTAREAFMT = 0x0000_0109;
+    /// Invalid number of broadcast areas. New in SMPP 5.0.
+    ESME_RINVNUMBCAST_AREAS = 0x0000_010A;
+    /// Invalid broadcast content type. New in SMPP 5.0.
+    ESME_RINVBCASTCNTTYPE = 0x0000_010B;
+    /// Invalid broadcast message class. New in SMPP 5.0.
+    ESME_RINVBCASTMSGCLASS = 0x0000_010C;
+    /// `broadcast_sm` failed. New in SMPP 5.0.
+    ESME_RBCASTFAIL = 0x0000_010D;
+    /// `query_broadcast_sm` failed. New in SMPP 5.0.
+    ESME_RBCASTQUERYFAIL = 0x0000_010E;
+    /// `cancel_broadcast_sm` failed. New in SMPP 5.0.
+    ESME_RBCASTCANCELFAIL = 0x0000_010F;
+    /// Invalid number of repeated broadcasts. New in SMPP 5.0.
+    ESME_RINVBCAST_REP = 0x0000_0110;
+    /// Invalid broadcast service group. New in SMPP 5.0.
+    ESME_RINVBCASTSRVGRP = 0x0000_0111;
+    /// Invalid broadcast channel indicator. New in SMPP 5.0.
+    ESME_RINVBCASTCHANIND = 0x0000_0112;
 }
 
 impl CommandStatus {
     /// True when the status is `ESME_ROK`.
     pub fn is_ok(self) -> bool {
         self == Self::ESME_ROK
+    }
+
+    /// True for a status that only exists since SMPP 5.0.
+    #[cfg(feature = "server")]
+    pub(crate) fn is_v5(self) -> bool {
+        (Self::ESME_RSERTYPUNAUTH.0..=Self::ESME_RINVBCASTCHANIND.0).contains(&self.0)
     }
 }
 
@@ -279,12 +344,15 @@ mod tests {
             (0x0000_0058, "ESME_RTHROTTLED"),
             (0x0000_00C4, "ESME_RINVOPTPARAMVAL"),
             (0x0000_00FF, "ESME_RUNKNOWNERR"),
+            (0x0000_0100, "ESME_RSERTYPUNAUTH"),
+            (0x0000_0112, "ESME_RINVBCASTCHANIND"),
         ] {
             assert_eq!(CommandStatus(raw).name(), Some(name));
             assert_eq!(CommandStatus::from_name(name), Some(CommandStatus(raw)));
         }
         // Reserved in the spec, then vendor-specific (0x0400 to 0x04FF).
         assert_eq!(CommandStatus(0x0000_0009).name(), None);
+        assert_eq!(CommandStatus(0x0000_0113).name(), None);
         assert_eq!(CommandStatus(0x0000_0400).name(), None);
         assert_eq!(CommandStatus::from_name("ESME_RTHROTLED"), None);
     }

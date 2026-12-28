@@ -1,6 +1,6 @@
 //! # smppkit
 //!
-//! Simple, testable SMPP 3.4 client for Rust, with a built-in mock SMSC.
+//! Simple, testable SMPP client for Rust (3.4 and 5.0), with a built-in mock SMSC.
 //!
 //! | You want to | Look at |
 //! |---|---|
@@ -45,7 +45,10 @@
 //! (logs in) as a transmitter, a receiver or both, then exchanges *PDUs*
 //! (protocol messages): `submit_sm` to send an SMS, `deliver_sm` to receive one,
 //! or to receive a delivery receipt. Section numbers such as §4.4.1 refer to the
-//! SMPP 3.4 specification.
+//! SMPP 3.4 specification, unless SMPP 5.0 is named.
+//!
+//! The version of a session is negotiated at bind time, see
+//! [`SmppVersion`](codec::SmppVersion).
 //!
 //! # Example
 //!

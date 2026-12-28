@@ -250,6 +250,7 @@ async fn refused_submits() {
         let (_, seq, _) = smsc.recv().await;
         let resp = SubmitSmResp {
             message_id: "42".into(),
+            tlvs: vec![],
         };
         smsc.send(Pdu::SubmitSmResp(resp), seq, OK).await;
     });
@@ -267,6 +268,7 @@ async fn smsc_request_is_not_a_response() {
         assert!(matches!(smsc.recv().await.0, Pdu::GenericNack(_)));
         let resp = SubmitSmResp {
             message_id: "1".into(),
+            tlvs: vec![],
         };
         smsc.send(Pdu::SubmitSmResp(resp), seq, OK).await;
     });
@@ -422,6 +424,7 @@ async fn buffered_stream_is_flushed() {
         let (_, seq, _) = smsc.recv().await;
         let resp = SubmitSmResp {
             message_id: "1".into(),
+            tlvs: vec![],
         };
         smsc.send(Pdu::SubmitSmResp(resp), seq, OK).await;
     });
@@ -484,6 +487,7 @@ async fn assumed_smsc_version() {
             assert_eq!(pdu, Pdu::SubmitSm(message), "{case}");
             let resp = SubmitSmResp {
                 message_id: "1".into(),
+                tlvs: vec![],
             };
             smsc.send(Pdu::SubmitSmResp(resp), seq, OK).await;
         });
@@ -535,6 +539,7 @@ async fn submit_respects_the_pdu_limit() {
             assert_eq!(pdu, Pdu::SubmitSm(message_of(limit)), "limit {limit}");
             let resp = SubmitSmResp {
                 message_id: "1".into(),
+                tlvs: vec![],
             };
             smsc.send(Pdu::SubmitSmResp(resp), seq, OK).await;
         });
@@ -809,6 +814,7 @@ async fn refused_submit_data() {
         let (_, seq, _) = smsc.recv().await;
         let resp = SubmitSmResp {
             message_id: "1".into(),
+            tlvs: vec![],
         };
         smsc.send(Pdu::SubmitSmResp(resp), seq, OK).await;
     });
@@ -832,6 +838,7 @@ async fn submit_data_waits_for_the_window() {
             assert!(early.is_err());
             let resp = SubmitSmResp {
                 message_id: "1".into(),
+                tlvs: vec![],
             };
             smsc.send(Pdu::SubmitSmResp(resp), seq, OK).await;
             let (pdu, seq, _) = smsc.recv().await;
@@ -857,6 +864,7 @@ async fn arrivals(smsc: &mut Smsc, start: Instant, count: usize) -> Vec<Duration
 fn submit_resp() -> Pdu {
     Pdu::SubmitSmResp(SubmitSmResp {
         message_id: "1".into(),
+        tlvs: vec![],
     })
 }
 
@@ -1003,6 +1011,50 @@ async fn throttled_messages_pause_the_session() {
         });
         result.unwrap();
         assert_eq!(start.elapsed(), Duration::from_millis(expected));
+    }
+}
+
+fn congested(percentage: u8) -> Pdu {
+    Pdu::SubmitSmResp(SubmitSmResp {
+        message_id: "1".into(),
+        tlvs: vec![Tlv::congestion_state(percentage)],
+    })
+}
+
+/// SMPP 5.0 §2.9: above 90, the session slows down before the SMSC refuses.
+#[tokio::test(start_paused = true)]
+async fn congestion_slows_the_session_down() {
+    use SmppVersion::{V3_4, V5_0};
+    for (version, pause, state, expected) in [
+        (V5_0, 1000, 0, 0),
+        (V5_0, 1000, 90, 0),
+        (V5_0, 1000, 91, 100),
+        (V5_0, 1000, 100, 1000),
+        (V5_0, 1000, 101, 0),
+        (V5_0, 3000, 95, 1500),
+        (V5_0, 0, 100, 0),
+        // It means nothing in 3.4.
+        (V3_4, 1000, 100, 0),
+    ] {
+        let (session, mut smsc) = bound_with(|c| {
+            c.version(version)
+                .assume_smsc_version(version)
+                .throttle_pause(Duration::from_millis(pause))
+        })
+        .await;
+        assert_eq!(session.congestion_state(), None);
+        let start = Instant::now();
+        for text in ["first", "second"] {
+            let (result, ()) = tokio::join!(session.submit(message(text)), async {
+                let (_, seq, _) = smsc.recv().await;
+                smsc.send(congested(state), seq, OK).await;
+            });
+            assert_eq!(result.unwrap().congestion_state(), Some(state));
+        }
+        let expected = Duration::from_millis(expected);
+        assert_eq!(start.elapsed(), expected, "{version} {pause} {state}");
+        let seen = (version == V5_0).then_some(state);
+        assert_eq!(session.congestion_state(), seen);
     }
 }
 

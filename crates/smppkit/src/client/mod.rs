@@ -101,8 +101,9 @@ use self::pace::Pacer;
 use self::state::Backoff;
 
 use crate::codec::{
-    BindBody, CommandId, CommandStatus, DEFAULT_MAX_PDU_LEN, DataSm, DataSmResp, DecodeError,
-    DeliverSmResp, DisplayTag, EncodeError, HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion,
+    BindBody, BroadcastSm, BroadcastSmResp, CancelBroadcastSm, CommandId, CommandStatus,
+    DEFAULT_MAX_PDU_LEN, DataSm, DataSmResp, DecodeError, DeliverSmResp, DisplayTag, EncodeError,
+    HeaderOnlyBody, MAX_PDU_LEN, Pdu, QueryBroadcastSm, QueryBroadcastSmResp, SmppVersion,
     SubmitSm, SubmitSmResp,
 };
 use crate::session::{
@@ -145,15 +146,19 @@ pub enum ClientError {
     /// The session is reconnecting, see [`Client::reconnecting`]. Nothing was
     /// sent: submit the message again after [`Session::wait_connected`].
     NotConnected,
-    /// The message has a TLV, but the session does not support them. Nothing
-    /// was sent. See [`Session::version`] and [`Client::assume_smsc_version`].
+    /// The message has a TLV that the session does not support: any of them in 3.3,
+    /// those of SMPP 5.0 in 3.4. Nothing was sent. See [`Session::version`] and
+    /// [`Client::assume_smsc_version`].
     TlvNotSupported {
-        /// Tag of the first TLV in the message.
+        /// Tag of the first TLV that is not supported.
         tag: u16,
     },
     /// `bind_transceiver` does not exist in SMPP 3.3. Use one transmitter and
     /// one receiver session.
     TransceiverNotSupported,
+    /// The broadcast requests need an SMPP 5.0 session, see [`Client::version`].
+    /// Nothing was sent.
+    BroadcastNotSupported,
 }
 
 impl fmt::Display for ClientError {
@@ -170,11 +175,15 @@ impl fmt::Display for ClientError {
             Self::NotConnected => write!(f, "not connected, nothing was sent"),
             Self::TlvNotSupported { tag } => write!(
                 f,
-                "TLV {} cannot be sent: the SMSC did not announce SMPP 3.4",
-                DisplayTag(*tag)
+                "TLV {} cannot be sent: the session is not in SMPP {} or later",
+                DisplayTag(*tag),
+                SmppVersion::required_by(*tag)
             ),
             Self::TransceiverNotSupported => {
                 write!(f, "bind_transceiver does not exist in SMPP 3.3")
+            }
+            Self::BroadcastNotSupported => {
+                write!(f, "a broadcast needs a session in SMPP 5.0")
             }
         }
     }
@@ -350,8 +359,8 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
         self
     }
 
-    /// Limit how many messages [`Session::submit`] and [`Session::submit_data`]
-    /// send per second, together. Default: no limit. 0 counts as 1.
+    /// Limit how many messages [`Session::submit`], [`Session::submit_data`] and the
+    /// broadcast requests send per second, together. Default: no limit. 0 counts as 1.
     ///
     /// Messages are spread evenly: with 50, one every 20 ms, and never a burst.
     /// Those above the limit wait for their turn. The limit is for this session
@@ -367,6 +376,10 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
     ///
     /// The refused message returns [`ClientError::Rejected`] and is not sent
     /// again. The next ones wait for the end of the pause.
+    ///
+    /// In SMPP 5.0, the SMSC can also give its load, see
+    /// [`Session::congestion_state`]. Above 90, each response makes the next
+    /// messages wait too: a tenth of this pause at 91, up to the whole pause at 100.
     pub fn throttle_pause(mut self, pause: Duration) -> Self {
         self.config.throttle_pause = pause;
         self
@@ -375,8 +388,9 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
     /// Choose the SMPP version to announce in the bind request. Default:
     /// [`SmppVersion::V3_4`].
     ///
-    /// Only needed for an SMSC that refuses 3.4 binds: a 3.3 SMSC that accepts
-    /// them is detected from its response, see [`Session::version`].
+    /// Set [`SmppVersion::V5_0`] to use the features of SMPP 5.0: an older SMSC that
+    /// accepts the bind gives a 3.4 or 3.3 session, see [`Session::version`].
+    /// [`SmppVersion::V3_3`] is only needed for an SMSC that refuses 3.4 binds.
     pub fn version(mut self, version: SmppVersion) -> Self {
         self.config.version = version;
         self
@@ -386,9 +400,9 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
     /// bind response. Default: [`SmppVersion::V3_3`], as the spec asks (§3.4),
     /// so TLVs are refused.
     ///
-    /// Some 3.4 SMSCs do not announce their version. If yours accepts TLVs, set
-    /// [`SmppVersion::V3_4`] to send them. A version that the SMSC announces
-    /// always wins over this setting.
+    /// Some SMSCs do not announce their version. If yours accepts TLVs, set
+    /// [`SmppVersion::V3_4`] to send them, or [`SmppVersion::V5_0`]. A version that
+    /// the SMSC announces always wins over this setting.
     pub fn assume_smsc_version(mut self, version: SmppVersion) -> Self {
         self.config.assumed_smsc_version = version;
         self
@@ -522,6 +536,8 @@ struct Shared {
     link: Mutex<Arc<Link>>,
     state: watch::Sender<ConnectionState>,
     pacer: Pacer,
+    /// Last `congestion_state` of the SMSC on this connection.
+    congestion: Mutex<Option<u8>>,
     /// Whether the session reconnects.
     reconnects: bool,
     /// The application is ending the session: do not reconnect.
@@ -548,6 +564,13 @@ impl Shared {
         });
     }
 
+    fn set_congestion(&self, state: Option<u8>) {
+        *self
+            .congestion
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = state;
+    }
+
     fn error(&self, error: RequestError) -> ClientError {
         match error {
             RequestError::Encode(e) => ClientError::Encode(e),
@@ -559,8 +582,16 @@ impl Shared {
     }
 
     /// Sends a message when the window and the rate limit allow it.
-    async fn send_message(&self, pdu: &Pdu) -> Result<Response, RequestError> {
+    async fn send_message(&self, pdu: &Pdu) -> Result<Response, ClientError> {
         let link = self.link();
+        // On this link: the next connection can be in another version.
+        if pdu.command_id().is_broadcast_request() && !link.version().supports_broadcast() {
+            return Err(ClientError::BroadcastNotSupported);
+        }
+        self.send_on(&link, pdu).await.map_err(|e| self.error(e))
+    }
+
+    async fn send_on(&self, link: &Link, pdu: &Pdu) -> Result<Response, RequestError> {
         if let Pdu::SubmitSm(SubmitSm { tlvs, .. }) | Pdu::DataSm(DataSm { tlvs, .. }) = pdu {
             link.check_tlvs(tlvs)?;
         }
@@ -576,6 +607,12 @@ impl Shared {
         if response.1 == CommandStatus::ESME_RTHROTTLED {
             self.pacer.throttled();
         }
+        if link.version() >= SmppVersion::V5_0 {
+            if let Some(state) = response.0.congestion_state() {
+                self.set_congestion(Some(state));
+                self.pacer.congestion(state);
+            }
+        }
         Ok(response)
     }
 }
@@ -589,15 +626,15 @@ impl Drop for Session {
 }
 
 impl Session {
-    /// SMPP version of the current connection, or of the last one: the lower of the one announced in the bind
-    /// request and the one announced by the SMSC.
+    /// SMPP version of the current connection, or of the last one: the lower of the
+    /// one announced in the bind request and the one announced by the SMSC.
     ///
     /// An SMSC that does not send `sc_interface_version` is assumed not to
     /// support TLVs, so the session is [`SmppVersion::V3_3`] (§3.4), unless
     /// [`Client::assume_smsc_version`] says otherwise. On a 3.3 session,
     /// [`Session::submit`] and [`Session::submit_data`] refuse messages with
-    /// TLVs. TLVs received anyway do not cause an error: they stay readable in
-    /// the message.
+    /// TLVs, and on a 3.4 session, those with a TLV of SMPP 5.0. TLVs received
+    /// anyway do not cause an error: they stay readable in the message.
     pub fn version(&self) -> SmppVersion {
         self.shared.link().version()
     }
@@ -667,10 +704,7 @@ impl Session {
     }
 
     async fn send_message(&self, pdu: Pdu) -> Result<Response, ClientError> {
-        self.shared
-            .send_message(&pdu)
-            .await
-            .map_err(|e| self.shared.error(e))
+        self.shared.send_message(&pdu).await
     }
 
     /// Submit a message as a `data_sm` (§4.7) and wait for `data_sm_resp`.
@@ -705,6 +739,86 @@ impl Session {
             }
             _ => Err(ClientError::UnexpectedResponse),
         }
+    }
+
+    /// Send a message to all the phones of an area (`broadcast_sm`, SMPP 5.0
+    /// §4.4.1) and wait for the response.
+    ///
+    /// Same behaviour and same errors as [`Session::submit`]. Needs an SMPP 5.0
+    /// session: otherwise, returns [`ClientError::BroadcastNotSupported`].
+    ///
+    /// ```no_run
+    /// use smppkit::client::{Client, ClientError};
+    /// use smppkit::codec::{
+    ///     BroadcastArea, BroadcastContentType, BroadcastInterval, BroadcastSm, SmppVersion,
+    /// };
+    ///
+    /// # async fn example() -> Result<(), ClientError> {
+    /// let session = Client::connect("127.0.0.1:2775")
+    ///     .await?
+    ///     .version(SmppVersion::V5_0)
+    ///     .bind_transceiver("esme", "secret")
+    ///     .await?;
+    /// let area = BroadcastArea::name("Paris");
+    /// let message = BroadcastSm::new("12345", area, BroadcastContentType::WEATHER, b"Storm")
+    ///     .repeat(6, BroadcastInterval::minutes(10));
+    /// let resp = session.broadcast(message).await?;
+    /// println!("message_id: {}", resp.message_id);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn broadcast(&self, message: BroadcastSm) -> Result<BroadcastSmResp, ClientError> {
+        match self.send_message(Pdu::BroadcastSm(message)).await? {
+            (Pdu::BroadcastSmResp(r), CommandStatus::ESME_ROK) => Ok(r),
+            (Pdu::BroadcastSmResp(_) | Pdu::GenericNack(_), status) => {
+                Err(ClientError::Rejected(status))
+            }
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Ask for the state of a broadcast (`query_broadcast_sm`, SMPP 5.0 §4.6.1).
+    /// See [`QueryBroadcastSmResp::state`] and [`QueryBroadcastSmResp::areas`].
+    ///
+    /// `source_addr`, its TON and its NPI must be those of the broadcast.
+    pub async fn query_broadcast(
+        &self,
+        query: QueryBroadcastSm,
+    ) -> Result<QueryBroadcastSmResp, ClientError> {
+        match self.send_message(Pdu::QueryBroadcastSm(query)).await? {
+            (Pdu::QueryBroadcastSmResp(r), CommandStatus::ESME_ROK) => Ok(r),
+            (Pdu::QueryBroadcastSmResp(_) | Pdu::GenericNack(_), status) => {
+                Err(ClientError::Rejected(status))
+            }
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Stop a broadcast (`cancel_broadcast_sm`, SMPP 5.0 §4.6.2).
+    ///
+    /// `source_addr`, its TON and its NPI must be those of the broadcast.
+    pub async fn cancel_broadcast(&self, cancel: CancelBroadcastSm) -> Result<(), ClientError> {
+        match self.send_message(Pdu::CancelBroadcastSm(cancel)).await? {
+            (Pdu::CancelBroadcastSmResp(_), CommandStatus::ESME_ROK) => Ok(()),
+            (Pdu::CancelBroadcastSmResp(_) | Pdu::GenericNack(_), status) => {
+                Err(ClientError::Rejected(status))
+            }
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Load of the SMSC in its last response to a message, from 0 (idle) to 100
+    /// (congested). `None` if it does not give it: only an SMPP 5.0 SMSC can.
+    ///
+    /// The session already slows down when the SMSC is nearly congested, see
+    /// [`Client::throttle_pause`]. For the highest rate, the spec advises to stay
+    /// between 80 and 90 (SMPP 5.0 §2.9).
+    pub fn congestion_state(&self) -> Option<u8> {
+        *self
+            .shared
+            .congestion
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Return a [`DeliverReceiver`] for incoming `deliver_sm` and `data_sm`
@@ -897,6 +1011,7 @@ async fn bind<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
         link: Mutex::new(Arc::clone(&bound.link)),
         state: watch::channel(ConnectionState::Connected).0,
         pacer: Pacer::new(bind.config.messages_per_second, bind.config.throttle_pause),
+        congestion: Mutex::new(None),
         reconnects: client.connector.is_some(),
         unbinding: AtomicBool::new(false),
     });
@@ -963,6 +1078,7 @@ async fn run<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static>(
                 }
             }
         };
+        shared.set_congestion(None);
         shared.set_link(Arc::clone(&bound.link));
         shared.set_state(ConnectionState::Connected);
     }
@@ -1010,10 +1126,8 @@ async fn read_loop<R: AsyncReadExt + Unpin>(
         };
         match pdu {
             Pdu::DeliverSm(sm) => {
-                let resp = DeliverSmResp {
-                    message_id: String::new(),
-                };
-                link.respond(&Pdu::DeliverSmResp(resp), seq, enqueue(deliver_tx, sm));
+                let status = enqueue(deliver_tx, sm);
+                link.respond(&Pdu::DeliverSmResp(DeliverSmResp::default()), seq, status);
             }
             Pdu::DataSm(data) => {
                 let status = enqueue(deliver_tx, data.into());
@@ -1035,6 +1149,9 @@ async fn read_loop<R: AsyncReadExt + Unpin>(
             | Pdu::CancelSmResp(_)
             | Pdu::ReplaceSmResp(_)
             | Pdu::SubmitMultiResp(_)
+            | Pdu::BroadcastSmResp(_)
+            | Pdu::QueryBroadcastSmResp(_)
+            | Pdu::CancelBroadcastSmResp(_)
             | Pdu::BindTransmitterResp(_)
             | Pdu::BindReceiverResp(_)
             | Pdu::BindTransceiverResp(_) => link.complete(seq, (pdu, status)),
@@ -1049,6 +1166,9 @@ async fn read_loop<R: AsyncReadExt + Unpin>(
             | Pdu::CancelSm(_)
             | Pdu::ReplaceSm(_)
             | Pdu::SubmitMulti(_)
+            | Pdu::BroadcastSm(_)
+            | Pdu::QueryBroadcastSm(_)
+            | Pdu::CancelBroadcastSm(_)
             | Pdu::BindTransmitter(_)
             | Pdu::BindReceiver(_)
             | Pdu::BindTransceiver(_) => link.respond(

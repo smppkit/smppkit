@@ -1,6 +1,6 @@
 # smppkit: rules for coding agents
 
-smppkit is a simple, testable SMPP 3.4 client for Rust, with a built-in mock SMSC.
+smppkit is a simple, testable SMPP client for Rust (3.4 and 5.0), with a built-in mock SMSC.
 
 ## Layout
 
@@ -25,7 +25,7 @@ smppkit is a simple, testable SMPP 3.4 client for Rust, with a built-in mock SMS
 
 ## Codec rules
 
-- SMPP 3.4, plus a 3.3 compatibility mode (`SmppVersion`, §3.4 of the spec), not a second codec. Cite the spec section in doc comments when implementing a PDU or field, and check the number against the spec (`submit_sm` is §4.4, not §4.2).
+- SMPP 3.4 and 5.0, plus a 3.3 compatibility mode (`SmppVersion`, §3.4 of the spec): one codec, not three. The version is negotiated at bind time, and a peer never receives anything that its version does not have (PDU, TLV, status). A section number alone is one of SMPP 3.4; write "SMPP 5.0 §4.4.1" for the other spec. Cite the spec section in doc comments when implementing a PDU or field, and check the number against the spec (`submit_sm` is §4.4, not §4.2).
 - Decoding never panics on untrusted bytes: no `unwrap`, indexing or slicing that can fail on input data. Return `DecodeError`.
 - A PDU body is fully consumed. For PDUs that accept optional parameters (see `.claude/smpp-pdu-reference.md`), bytes after the mandatory fields are TLV parameters (§3.2.4, §5.3) — parse them, never ignore them. For PDUs without optional parameters, trailing bytes must still be well-formed TLVs, which are ignored (§3.3: a receiver ignores optional parameters it does not expect); anything else is a decode error. Header-only PDUs are the one exception: whatever follows the header is ignored.
 - Running out of bytes inside a body is a malformed PDU, not `Incomplete`. `Incomplete` is for framing only.

@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use smppkit::codec::{
-    AlertNotification, BindBody, BindResp, CommandId, CommandStatus, DataSm, DataSmResp,
-    DeliverSmResp, EncodeError, Header, HeaderOnlyBody, Pdu, QuerySm, SmppVersion, SubmitSm,
-    SubmitSmResp, Tlv,
+    AlertNotification, BindBody, BindResp, BroadcastArea, BroadcastContentType, BroadcastSm,
+    BroadcastSmResp, CancelBroadcastSm, CommandId, CommandStatus, DataSm, DataSmResp,
+    DeliverSmResp, EncodeError, Header, HeaderOnlyBody, Pdu, QueryBroadcastSm,
+    QueryBroadcastSmResp, QuerySm, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
 use smppkit::receipt::{DeliveryReceipt, MessageState};
 use smppkit::server::{
@@ -29,6 +30,7 @@ struct TestSmsc {
     /// A `wait` message ends when it gets a permit.
     gate: Arc<Semaphore>,
     stored: Arc<Mutex<Vec<(SmppVersion, SubmitSm)>>>,
+    congestion: Option<u8>,
 }
 
 impl TestSmsc {
@@ -37,6 +39,7 @@ impl TestSmsc {
             limits: Limits::new(),
             gate: Arc::new(Semaphore::new(0)),
             stored: Arc::default(),
+            congestion: None,
         }
     }
 
@@ -55,6 +58,7 @@ impl Handler for TestSmsc {
             }
             ("bug", _) => Err(OK),
             ("esme", _) => Err(CommandStatus::ESME_RINVPASWD),
+            ("refuse 5.0", _) => Err(CommandStatus::ESME_RPROHIBITED),
             _ => Err(CommandStatus::ESME_RINVSYSID),
         }
     }
@@ -67,6 +71,7 @@ impl Handler for TestSmsc {
                 Ok("waited".to_owned())
             }
             "refuse" => Err(CommandStatus::ESME_RINVDSTADR),
+            "refuse 5.0" => Err(CommandStatus::ESME_RPROHIBITED),
             "bug" => Err(OK),
             "panic" => panic!("a bug in the application, on purpose"),
             _ => Ok(text),
@@ -76,6 +81,44 @@ impl Handler for TestSmsc {
             .unwrap()
             .push((session.version(), message));
         result
+    }
+
+    async fn broadcast(&self, _: &Session, message: BroadcastSm) -> Result<String, CommandStatus> {
+        match message.content() {
+            b"refuse" => Err(CommandStatus::ESME_RBCASTFAIL),
+            _ => Ok("b1".to_owned()),
+        }
+    }
+
+    async fn query_broadcast(
+        &self,
+        _: &Session,
+        query: QueryBroadcastSm,
+    ) -> Result<QueryBroadcastSmResp, CommandStatus> {
+        if query.message_id != "b1" {
+            return Err(CommandStatus::ESME_RBCASTQUERYFAIL);
+        }
+        Ok(QueryBroadcastSmResp {
+            message_id: query.message_id,
+            tlvs: Tlv::message_state(&MessageState::Enroute)
+                .into_iter()
+                .collect(),
+        })
+    }
+
+    async fn cancel_broadcast(
+        &self,
+        _: &Session,
+        cancel: CancelBroadcastSm,
+    ) -> Result<(), CommandStatus> {
+        match cancel.message_id.as_str() {
+            "b1" => Ok(()),
+            _ => Err(CommandStatus::ESME_RBCASTCANCELFAIL),
+        }
+    }
+
+    fn congestion_state(&self, _: &Session) -> Option<u8> {
+        self.congestion
     }
 }
 
@@ -172,6 +215,7 @@ fn submit(text: &str) -> Pdu {
 fn submit_resp(message_id: &str) -> Pdu {
     Pdu::SubmitSmResp(SubmitSmResp {
         message_id: message_id.into(),
+        tlvs: vec![],
     })
 }
 
@@ -727,6 +771,7 @@ fn sm(text: &str) -> SubmitSm {
 fn deliver_resp() -> Pdu {
     Pdu::DeliverSmResp(DeliverSmResp {
         message_id: String::new(),
+        tlvs: vec![],
     })
 }
 
@@ -1158,4 +1203,269 @@ async fn both_ends_unbind() {
         .await;
     esme.check_closed().await;
     assert_eq!(stopping.await.unwrap(), 0);
+}
+
+// ── SMPP 5.0 ──────────────────────────────────────────────────────────────────
+
+fn broadcast(text: &str) -> Pdu {
+    let area = BroadcastArea::name("Paris");
+    Pdu::BroadcastSm(BroadcastSm::new(
+        "12345",
+        area,
+        BroadcastContentType::INDEX,
+        text,
+    ))
+}
+
+fn broadcast_resp(message_id: &str, tlvs: Vec<Tlv>) -> Pdu {
+    Pdu::BroadcastSmResp(BroadcastSmResp {
+        message_id: message_id.into(),
+        tlvs,
+    })
+}
+
+fn query_broadcast(message_id: &str) -> Pdu {
+    Pdu::QueryBroadcastSm(QueryBroadcastSm {
+        message_id: message_id.into(),
+        ..Default::default()
+    })
+}
+
+fn query_broadcast_resp(message_id: &str, tlvs: Vec<Tlv>) -> Pdu {
+    Pdu::QueryBroadcastSmResp(QueryBroadcastSmResp {
+        message_id: message_id.into(),
+        tlvs,
+    })
+}
+
+fn cancel_broadcast(message_id: &str) -> Pdu {
+    Pdu::CancelBroadcastSm(CancelBroadcastSm {
+        message_id: message_id.into(),
+        ..Default::default()
+    })
+}
+
+fn cancel_broadcast_resp() -> Pdu {
+    Pdu::CancelBroadcastSmResp(HeaderOnlyBody)
+}
+
+/// The server answers with the version of the ESME, never above.
+#[tokio::test]
+async fn announced_version() {
+    let server = start(|s| s).await;
+    for (esme_version, announced) in [(0x34, 0x34), (0x4F, 0x34), (0x50, 0x50), (0x51, 0x50)] {
+        let mut esme = Esme::connect(&server).await;
+        esme.send(&Pdu::BindReceiver(body("esme", "secret", esme_version)), 1)
+            .await;
+        let (Pdu::BindReceiverResp(resp), ..) = esme.recv().await else {
+            panic!("not a bind response");
+        };
+        assert_eq!(resp.tlvs.len(), 1);
+        assert_eq!(resp.tlvs[0].value, [announced], "{esme_version:#x}");
+    }
+}
+
+#[tokio::test]
+async fn broadcast_requests() {
+    let server = start(|s| s).await;
+    let mut esme = Esme::bound(&server, Pdu::BindTransceiver, 0x50).await;
+    let state = Tlv::message_state(&MessageState::Enroute).unwrap();
+    for (request, response, status) in [
+        (broadcast("hi"), broadcast_resp("b1", vec![]), OK),
+        (
+            broadcast("refuse"),
+            broadcast_resp("", vec![]),
+            CommandStatus::ESME_RBCASTFAIL,
+        ),
+        (
+            query_broadcast("b1"),
+            query_broadcast_resp("b1", vec![state]),
+            OK,
+        ),
+        (
+            query_broadcast("b2"),
+            query_broadcast_resp("", vec![]),
+            CommandStatus::ESME_RBCASTQUERYFAIL,
+        ),
+        (cancel_broadcast("b1"), cancel_broadcast_resp(), OK),
+        (
+            cancel_broadcast("b2"),
+            cancel_broadcast_resp(),
+            CommandStatus::ESME_RBCASTCANCELFAIL,
+        ),
+    ] {
+        esme.check(request, response, status).await;
+    }
+
+    // Not on a receiver session.
+    let mut esme = Esme::bound(&server, Pdu::BindReceiver, 0x50).await;
+    let refused = CommandStatus::ESME_RINVBNDSTS;
+    esme.check(broadcast("hi"), broadcast_resp("", vec![]), refused)
+        .await;
+}
+
+/// Before 5.0, the broadcast requests are unknown commands, even with an invalid
+/// body.
+#[tokio::test]
+async fn no_broadcast_before_50() {
+    let server = start(|s| s).await;
+    for (version, bind) in [
+        (0x33, Pdu::BindTransmitter as fn(BindBody) -> Pdu),
+        (0x34, Pdu::BindTransceiver),
+        (0x34, Pdu::BindReceiver),
+    ] {
+        let mut esme = Esme::bound(&server, bind, version).await;
+        for request in [
+            broadcast("hi"),
+            query_broadcast("b1"),
+            cancel_broadcast("b1"),
+        ] {
+            esme.check(request, nack(), CommandStatus::ESME_RINVCMDID)
+                .await;
+        }
+        let mut invalid = Vec::new();
+        broadcast("hi").encode(8, OK, &mut invalid).unwrap();
+        invalid.truncate(20);
+        invalid[3] = 20;
+        esme.0.write_all(&invalid).await.unwrap();
+        assert_eq!(
+            esme.recv().await,
+            (nack(), 8, CommandStatus::ESME_RINVCMDID)
+        );
+    }
+}
+
+/// An application that does not handle broadcasts.
+#[tokio::test]
+async fn broadcast_is_refused_by_default() {
+    struct Minimal;
+    impl Handler for Minimal {
+        async fn bind(&self, _: &BindRequest) -> Result<Limits, CommandStatus> {
+            Ok(Limits::new())
+        }
+        async fn submit(&self, _: &Session, _: SubmitSm) -> Result<String, CommandStatus> {
+            Ok("1".to_owned())
+        }
+    }
+    let server = Server::new(Minimal).start("127.0.0.1:0").await.unwrap();
+    let mut esme = Esme::bound(&server, Pdu::BindTransmitter, 0x50).await;
+    let unknown = CommandStatus::ESME_RINVCMDID;
+    for (request, response) in [
+        (broadcast("hi"), broadcast_resp("", vec![])),
+        (query_broadcast("b1"), query_broadcast_resp("", vec![])),
+        (cancel_broadcast("b1"), cancel_broadcast_resp()),
+    ] {
+        esme.check(request, response, unknown).await;
+    }
+    esme.check(submit("Hi"), submit_resp("1"), OK).await;
+}
+
+/// `congestion_state` is for 5.0 sessions only, on accepted and refused messages.
+#[tokio::test]
+async fn congestion_state_in_the_responses() {
+    for (given, sent) in [(0, 0), (100, 100), (101, 100)] {
+        let smsc = TestSmsc {
+            congestion: Some(given),
+            ..TestSmsc::new()
+        };
+        let server = start_with(smsc, |s| s).await;
+        let mut esme = Esme::bound(&server, Pdu::BindTransceiver, 0x50).await;
+        let tlvs = || vec![Tlv::congestion_state(sent)];
+        let resp = |message_id: &str| {
+            Pdu::SubmitSmResp(SubmitSmResp {
+                message_id: message_id.into(),
+                tlvs: tlvs(),
+            })
+        };
+        esme.check(submit("Hi"), resp("Hi"), OK).await;
+        let refused = CommandStatus::ESME_RINVDSTADR;
+        esme.check(submit("refuse"), resp(""), refused).await;
+        esme.check(broadcast("hi"), broadcast_resp("b1", tlvs()), OK)
+            .await;
+        // No optional parameter in this one.
+        esme.check(cancel_broadcast("b1"), cancel_broadcast_resp(), OK)
+            .await;
+
+        let mut esme = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
+        esme.check(submit("Hi"), submit_resp("Hi"), OK).await;
+    }
+}
+
+/// A 3.4 ESME would not know a status of SMPP 5.0.
+#[tokio::test]
+async fn statuses_of_50() {
+    let server = start(|s| s).await;
+    let prohibited = CommandStatus::ESME_RPROHIBITED;
+    for (version, bind_status, submit_status) in [
+        (0x50, prohibited, prohibited),
+        (
+            0x34,
+            CommandStatus::ESME_RBINDFAIL,
+            CommandStatus::ESME_RSUBMITFAIL,
+        ),
+    ] {
+        let mut esme = Esme::connect(&server).await;
+        let bind = Pdu::BindTransmitter(body("refuse 5.0", "", version));
+        let response = Pdu::BindTransmitterResp(no_bind_resp());
+        esme.check(bind, response, bind_status).await;
+
+        let mut esme = Esme::bound(&server, Pdu::BindTransmitter, version).await;
+        esme.check(submit("refuse 5.0"), submit_resp(""), submit_status)
+            .await;
+    }
+}
+
+/// A query or a cancellation is not a message.
+#[tokio::test]
+async fn queries_do_not_count_in_the_rate() {
+    let smsc = TestSmsc {
+        limits: Limits::new().messages_per_second(1),
+        ..TestSmsc::new()
+    };
+    let server = start_with(smsc, |s| s).await;
+    let mut esme = Esme::bound(&server, Pdu::BindTransmitter, 0x50).await;
+    for _ in 0..3 {
+        esme.check(cancel_broadcast("b1"), cancel_broadcast_resp(), OK)
+            .await;
+    }
+    esme.check(broadcast("hi"), broadcast_resp("b1", vec![]), OK)
+        .await;
+    let throttled = CommandStatus::ESME_RTHROTTLED;
+    esme.check(broadcast("hi"), broadcast_resp("", vec![]), throttled)
+        .await;
+}
+
+/// The TLVs of SMPP 5.0 only go to a 5.0 ESME, in both types of messages.
+#[tokio::test]
+async fn tlvs_of_50_are_not_delivered_to_34() {
+    let server = start(|s| s).await;
+    let tag = Tlv::BILLING_IDENTIFICATION;
+    let sm = SubmitSm::new("1", "2", "hi").tlv(tag, "x");
+    let mut data = DataSm::new("1", "2", "hi");
+    data.tlvs.push(Tlv {
+        tag,
+        value: b"x".to_vec(),
+    });
+
+    let _old = Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
+    for result in [
+        server.deliver("esme", sm.clone()).await,
+        server.deliver_data("esme", data).await,
+    ] {
+        let Err(error @ DeliverError::TlvNotSupported { tag: refused }) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(refused, tag);
+        assert!(error.to_string().contains("SMPP 5.0"), "{error}");
+    }
+
+    let server = start(|s| s).await;
+    let mut new = Esme::bound(&server, Pdu::BindReceiver, 0x50).await;
+    let (result, ()) = tokio::join!(server.deliver("esme", sm.clone()), async {
+        let (pdu, seq, _) = new.recv().await;
+        assert_eq!(pdu, Pdu::DeliverSm(sm.clone()));
+        new.send(&Pdu::DeliverSmResp(DeliverSmResp::default()), seq)
+            .await;
+    });
+    result.unwrap();
 }

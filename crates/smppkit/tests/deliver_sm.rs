@@ -3,7 +3,7 @@
 //! `deliver_sm` shares the wire body with `submit_sm`; `deliver_sm_resp` has
 //! only a `message_id` field (always empty per spec) and no TLV parameters.
 
-use smppkit::codec::{CommandStatus, DecodeError, DeliverSmResp, EncodeError, Pdu, SubmitSm};
+use smppkit::codec::{CommandStatus, DecodeError, DeliverSmResp, EncodeError, Pdu, SubmitSm, Tlv};
 
 // ── wire fixtures ─────────────────────────────────────────────────────────────
 
@@ -122,6 +122,7 @@ fn deliver_sm_resp_empty_body() {
 fn deliver_sm_resp_encode() {
     let resp = DeliverSmResp {
         message_id: String::new(),
+        tlvs: vec![],
     };
     let mut out = Vec::new();
     resp.encode(1, CommandStatus::ESME_ROK, &mut out).unwrap();
@@ -142,6 +143,7 @@ fn deliver_sm_resp_round_trip() {
 fn deliver_sm_resp_message_id_at_max_len_ok() {
     let resp = DeliverSmResp {
         message_id: "A".repeat(64),
+        tlvs: vec![],
     };
     let mut out = Vec::new();
     assert!(resp.encode(1, CommandStatus::ESME_ROK, &mut out).is_ok());
@@ -151,6 +153,7 @@ fn deliver_sm_resp_message_id_at_max_len_ok() {
 fn deliver_sm_resp_message_id_over_max_len_errors() {
     let resp = DeliverSmResp {
         message_id: "A".repeat(65),
+        tlvs: vec![],
     };
     let mut out = Vec::new();
     assert!(matches!(
@@ -166,6 +169,7 @@ fn deliver_sm_resp_message_id_over_max_len_errors() {
 fn deliver_sm_resp_nul_in_message_id_errors() {
     let resp = DeliverSmResp {
         message_id: "foo\0bar".to_owned(),
+        tlvs: vec![],
     };
     let mut out = Vec::new();
     assert!(matches!(
@@ -192,8 +196,8 @@ fn truncate_deliver_sm_resp_no_panic() {
     }
 }
 
-/// `deliver_sm_resp` has no optional parameters: well-formed TLVs are ignored
-/// (§3.3), other trailing bytes are an error.
+/// `deliver_sm_resp` has no optional parameters before SMPP 5.0: well-formed TLVs are
+/// accepted, other trailing bytes are an error.
 #[test]
 fn deliver_sm_resp_trailing_bytes() {
     let tlv = [
@@ -202,7 +206,8 @@ fn deliver_sm_resp_trailing_bytes() {
         0x00, 0x01, // length = 1
         0x00, // value
     ];
-    assert!(DeliverSmResp::decode_body(&tlv).is_ok());
+    let resp = DeliverSmResp::decode_body(&tlv).unwrap();
+    assert_eq!(resp.tlvs[0].tag, Tlv::DELIVERY_FAILURE_REASON);
     assert_eq!(
         DeliverSmResp::decode_body(&tlv[..5]),
         Err(DecodeError::Tlv { tag: Some(0x0425) })

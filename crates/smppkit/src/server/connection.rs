@@ -13,8 +13,8 @@ use super::{
     Accepted, BindRequest, BindType, Config, Handler, Session, SessionInfo, Stop, Transport,
 };
 use crate::codec::{
-    BindResp, CommandId, CommandStatus, DataSmResp, DecodeError, Header, HeaderOnlyBody, Pdu,
-    SmppVersion, SubmitSmResp, Tlv,
+    BindResp, BroadcastSmResp, CommandId, CommandStatus, DataSmResp, DecodeError, EncodeError,
+    Header, HeaderOnlyBody, Pdu, QueryBroadcastSmResp, SmppVersion, SubmitSmResp, Tlv,
 };
 use crate::session::{Incoming, Link, LinkSettings, encode_pdu, read_pdu};
 
@@ -170,7 +170,11 @@ where
                         .map(|slot| (slot, limits.window.unwrap_or(config.window)))
                         .ok_or(CommandStatus::ESME_RALYBND),
                     Err(_) if config.silent_refusals => return None,
-                    Err(status) => Err(error(status)),
+                    Err(status) => Err(error(
+                        status,
+                        request.version,
+                        CommandStatus::ESME_RBINDFAIL,
+                    )),
                 };
                 let status = result.as_ref().err().copied();
                 let mut system_id = String::new();
@@ -178,7 +182,7 @@ where
                 if let Ok((slot, window)) = result {
                     system_id.clone_from(&config.system_id);
                     if request.version.supports_tlvs() {
-                        tlvs.push(Tlv::sc_interface_version(SmppVersion::V3_4));
+                        tlvs.push(Tlv::sc_interface_version(request.version));
                     }
                     bound = Some(Bound {
                         info: SessionInfo {
@@ -276,7 +280,8 @@ impl<H: Handler> Connection<H> {
                 Pdu::SubmitSm(message) => {
                     let (handler, session) = (Arc::clone(&self.handler), self.session.clone());
                     self.run(CommandId::SubmitSm, seq, async move {
-                        handler.submit(&session, message).await
+                        let message_id = handler.submit(&session, message).await?;
+                        Ok(message_response(CommandId::SubmitSm, message_id))
                     });
                 }
                 // `data_sm` does not exist in 3.3.
@@ -287,7 +292,30 @@ impl<H: Handler> Connection<H> {
                 Pdu::DataSm(message) => {
                     let (handler, session) = (Arc::clone(&self.handler), self.session.clone());
                     self.run(CommandId::DataSm, seq, async move {
-                        handler.submit_data(&session, message).await
+                        let message_id = handler.submit_data(&session, message).await?;
+                        Ok(message_response(CommandId::DataSm, message_id))
+                    });
+                }
+                // Older than SMPP 5.0: refused below, as an unknown command.
+                Pdu::BroadcastSm(message) if self.session.version().supports_broadcast() => {
+                    let (handler, session) = (Arc::clone(&self.handler), self.session.clone());
+                    self.run(CommandId::BroadcastSm, seq, async move {
+                        let message_id = handler.broadcast(&session, message).await?;
+                        Ok(message_response(CommandId::BroadcastSm, message_id))
+                    });
+                }
+                Pdu::QueryBroadcastSm(query) if self.session.version().supports_broadcast() => {
+                    let (handler, session) = (Arc::clone(&self.handler), self.session.clone());
+                    self.run(CommandId::QueryBroadcastSm, seq, async move {
+                        let response = handler.query_broadcast(&session, query).await?;
+                        Ok(Pdu::QueryBroadcastSmResp(response))
+                    });
+                }
+                Pdu::CancelBroadcastSm(cancel) if self.session.version().supports_broadcast() => {
+                    let (handler, session) = (Arc::clone(&self.handler), self.session.clone());
+                    self.run(CommandId::CancelBroadcastSm, seq, async move {
+                        handler.cancel_broadcast(&session, cancel).await?;
+                        Ok(Pdu::CancelBroadcastSmResp(HeaderOnlyBody))
                     });
                 }
                 Pdu::EnquireLink(_) => self.session.link().respond(
@@ -318,10 +346,10 @@ impl<H: Handler> Connection<H> {
         }
     }
 
-    /// Runs the handler on a message, in its own task, and sends the answer.
-    fn run<F>(&self, command: CommandId, seq: u32, handler: F)
+    /// Runs the handler on a request, in its own task, and sends the answer.
+    fn run<F>(&self, command: CommandId, seq: u32, response: F)
     where
-        F: Future<Output = Result<String, CommandStatus>> + Send + 'static,
+        F: Future<Output = Result<Pdu, CommandStatus>> + Send + 'static,
     {
         if !self.session.bind_type().can_submit() {
             return self.refuse(command, seq, CommandStatus::ESME_RINVBNDSTS);
@@ -329,7 +357,12 @@ impl<H: Handler> Connection<H> {
         let Ok(permit) = Arc::clone(&self.in_progress).try_acquire_owned() else {
             return self.refuse(command, seq, CommandStatus::ESME_RTHROTTLED);
         };
-        if !self.slot.throttle.allow(time::Instant::now()) {
+        // The limit is on messages: a query or a cancellation is not one.
+        let is_message = !matches!(
+            command,
+            CommandId::QueryBroadcastSm | CommandId::CancelBroadcastSm
+        );
+        if is_message && !self.slot.throttle.allow(time::Instant::now()) {
             return self.refuse(command, seq, CommandStatus::ESME_RTHROTTLED);
         }
         let answer = Answer {
@@ -338,12 +371,28 @@ impl<H: Handler> Connection<H> {
             seq,
             // If the handler panics.
             result: Err(CommandStatus::ESME_RSYSERR),
+            congestion: None,
             _permit: permit,
         };
-        tokio::spawn(async move { answer.send(handler.await) });
+        let handler = Arc::clone(&self.handler);
+        tokio::spawn(async move {
+            let result = response.await;
+            let session = &answer.session;
+            let congestion = if session.version() >= SmppVersion::V5_0 {
+                handler.congestion_state(session)
+            } else {
+                None
+            };
+            answer.send(result, congestion);
+        });
     }
 
     fn refuse(&self, command: CommandId, seq: u32, status: CommandStatus) {
+        if command.is_broadcast_request() && !self.session.version().supports_broadcast() {
+            // Its own response does not exist either before SMPP 5.0.
+            let (nack, status) = nack(CommandStatus::ESME_RINVCMDID);
+            return self.session.link().respond(&nack, seq, status);
+        }
         if let Some((response, status)) = refuse(command, status) {
             self.session.link().respond(&response, seq, status);
         }
@@ -387,36 +436,47 @@ struct Answer {
     session: Session,
     command: CommandId,
     seq: u32,
-    result: Result<String, CommandStatus>,
+    result: Result<Pdu, CommandStatus>,
+    /// Load of the SMSC to give to the ESME.
+    congestion: Option<u8>,
     /// Released after the answer is sent.
     _permit: OwnedSemaphorePermit,
 }
 
 impl Answer {
-    fn send(mut self, result: Result<String, CommandStatus>) {
+    fn send(mut self, result: Result<Pdu, CommandStatus>, congestion: Option<u8>) {
         self.result = result;
+        self.congestion = congestion;
+    }
+
+    fn try_respond(&self, mut response: Pdu, status: CommandStatus) -> Result<(), EncodeError> {
+        if let Some(percentage) = self.congestion {
+            response.add_congestion_state(percentage);
+        }
+        self.session.link().try_respond(&response, self.seq, status)
     }
 }
 
 impl Drop for Answer {
     fn drop(&mut self) {
         let status = match std::mem::replace(&mut self.result, Err(CommandStatus::ESME_RSYSERR)) {
-            Ok(message_id) => {
-                let response = message_response(self.command, message_id);
-                let sent =
-                    self.session
-                        .link()
-                        .try_respond(&response, self.seq, CommandStatus::ESME_ROK);
-                if sent.is_ok() {
+            Ok(response) => {
+                if self.try_respond(response, CommandStatus::ESME_ROK).is_ok() {
                     return;
                 }
                 // The handler gave an invalid `message_id`.
                 CommandStatus::ESME_RSYSERR
             }
-            Err(status) => error(status),
+            Err(status) => error(
+                status,
+                self.session.version(),
+                CommandStatus::ESME_RSUBMITFAIL,
+            ),
         };
-        let response = message_response(self.command, String::new());
-        self.session.link().respond(&response, self.seq, status);
+        if let Some((response, status)) = refuse(self.command, status) {
+            // Always valid: there is no `message_id`.
+            let _ = self.try_respond(response, status);
+        }
     }
 }
 
@@ -428,7 +488,14 @@ fn message_response(command: CommandId, message_id: String) -> Pdu {
             message_id,
             tlvs: vec![],
         }),
-        _ => Pdu::SubmitSmResp(SubmitSmResp { message_id }),
+        CommandId::BroadcastSm => Pdu::BroadcastSmResp(BroadcastSmResp {
+            message_id,
+            tlvs: vec![],
+        }),
+        _ => Pdu::SubmitSmResp(SubmitSmResp {
+            message_id,
+            tlvs: vec![],
+        }),
     }
 }
 
@@ -443,7 +510,11 @@ fn refuse(command: CommandId, status: CommandStatus) -> Option<(Pdu, CommandStat
         CommandId::BindTransmitter => Pdu::BindTransmitterResp(bind_resp()),
         CommandId::BindReceiver => Pdu::BindReceiverResp(bind_resp()),
         CommandId::BindTransceiver => Pdu::BindTransceiverResp(bind_resp()),
-        CommandId::SubmitSm | CommandId::DataSm => message_response(command, String::new()),
+        CommandId::SubmitSm | CommandId::DataSm | CommandId::BroadcastSm => {
+            message_response(command, String::new())
+        }
+        CommandId::QueryBroadcastSm => Pdu::QueryBroadcastSmResp(QueryBroadcastSmResp::default()),
+        CommandId::CancelBroadcastSm => Pdu::CancelBroadcastSmResp(HeaderOnlyBody),
         CommandId::EnquireLink => Pdu::EnquireLinkResp(HeaderOnlyBody),
         CommandId::Unbind => Pdu::UnbindResp(HeaderOnlyBody),
         // These have no response (§4.1.7, §4.12).
@@ -470,10 +541,14 @@ fn body_error(e: &DecodeError) -> CommandStatus {
     }
 }
 
-/// `ESME_ROK` is not an error: the ESME would think that the request succeeded.
-fn error(status: CommandStatus) -> CommandStatus {
+/// The error of the handler, as the ESME can understand it: `fallback` replaces a
+/// status that its version does not have.
+fn error(status: CommandStatus, version: SmppVersion, fallback: CommandStatus) -> CommandStatus {
     if status.is_ok() {
+        // Not an error: the ESME would think that the request succeeded.
         CommandStatus::ESME_RSYSERR
+    } else if status.is_v5() && version < SmppVersion::V5_0 {
+        fallback
     } else {
         status
     }

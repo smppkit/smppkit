@@ -1,12 +1,14 @@
 //! Top-level [`Pdu`] enum: one decoded SMPP frame ready for the session layer.
 
 use super::{
-    AlertNotification, BindBody, BindResp, CancelSm, CommandId, CommandStatus, DataSm, DataSmResp,
-    DecodeError, DeliverSmResp, EncodeError, HEADER_LEN, Header, HeaderOnlyBody, Outbind, QuerySm,
-    QuerySmResp, ReplaceSm, SubmitMulti, SubmitMultiResp, SubmitSm, SubmitSmResp, header,
+    AlertNotification, BindBody, BindResp, BroadcastSm, BroadcastSmResp, CancelBroadcastSm,
+    CancelSm, CommandId, CommandStatus, DataSm, DataSmResp, DecodeError, DeliverSmResp,
+    EncodeError, HEADER_LEN, Header, HeaderOnlyBody, Outbind, QueryBroadcastSm,
+    QueryBroadcastSmResp, QuerySm, QuerySmResp, ReplaceSm, SubmitMulti, SubmitMultiResp, SubmitSm,
+    SubmitSmResp, Tlv, header, tlv,
 };
 
-/// A fully-decoded SMPP 3.4 PDU — header dispatched to the right body type.
+/// A fully-decoded SMPP PDU — header dispatched to the right body type.
 ///
 /// `sequence_number` and `command_status` are returned separately by
 /// [`Pdu::decode`] so that callers can correlate responses with requests
@@ -71,7 +73,19 @@ pub enum Pdu {
     Outbind(Outbind),
     /// `alert_notification` request, without a response (§4.12.1).
     AlertNotification(AlertNotification),
-    /// A PDU with a `command_id` that SMPP 3.4 does not define.
+    /// `broadcast_sm` request (SMPP 5.0 §4.4.1.1).
+    BroadcastSm(BroadcastSm),
+    /// `broadcast_sm_resp` response (SMPP 5.0 §4.4.1.2).
+    BroadcastSmResp(BroadcastSmResp),
+    /// `query_broadcast_sm` request (SMPP 5.0 §4.6.1.1).
+    QueryBroadcastSm(QueryBroadcastSm),
+    /// `query_broadcast_sm_resp` response (SMPP 5.0 §4.6.1.3).
+    QueryBroadcastSmResp(QueryBroadcastSmResp),
+    /// `cancel_broadcast_sm` request (SMPP 5.0 §4.6.2.1).
+    CancelBroadcastSm(CancelBroadcastSm),
+    /// `cancel_broadcast_sm_resp` response (SMPP 5.0 §4.6.2.3).
+    CancelBroadcastSmResp(HeaderOnlyBody),
+    /// A PDU with a `command_id` that SMPP does not define.
     ///
     /// The session layer should reply with `generic_nack` and
     /// `ESME_RINVCMDID` (§4.3).
@@ -143,6 +157,22 @@ impl Pdu {
             CommandId::AlertNotification => {
                 Self::AlertNotification(AlertNotification::decode_body(body)?)
             }
+            CommandId::BroadcastSm => Self::BroadcastSm(BroadcastSm::decode_body(body)?),
+            CommandId::BroadcastSmResp => {
+                Self::BroadcastSmResp(BroadcastSmResp::decode_body(body)?)
+            }
+            CommandId::QueryBroadcastSm => {
+                Self::QueryBroadcastSm(QueryBroadcastSm::decode_body(body)?)
+            }
+            CommandId::QueryBroadcastSmResp => {
+                Self::QueryBroadcastSmResp(QueryBroadcastSmResp::decode_body(body)?)
+            }
+            CommandId::CancelBroadcastSm => {
+                Self::CancelBroadcastSm(CancelBroadcastSm::decode_body(body)?)
+            }
+            CommandId::CancelBroadcastSmResp => {
+                Self::CancelBroadcastSmResp(HeaderOnlyBody::decode_body(body)?)
+            }
             CommandId::Other(_) => Self::Unknown {
                 header,
                 body: body.to_vec(),
@@ -181,7 +211,44 @@ impl Pdu {
             Self::SubmitMultiResp(_) => CommandId::SubmitMultiResp,
             Self::Outbind(_) => CommandId::Outbind,
             Self::AlertNotification(_) => CommandId::AlertNotification,
+            Self::BroadcastSm(_) => CommandId::BroadcastSm,
+            Self::BroadcastSmResp(_) => CommandId::BroadcastSmResp,
+            Self::QueryBroadcastSm(_) => CommandId::QueryBroadcastSm,
+            Self::QueryBroadcastSmResp(_) => CommandId::QueryBroadcastSmResp,
+            Self::CancelBroadcastSm(_) => CommandId::CancelBroadcastSm,
+            Self::CancelBroadcastSmResp(_) => CommandId::CancelBroadcastSmResp,
             Self::Unknown { header, .. } => header.command_id,
+        }
+    }
+
+    /// Value of the `congestion_state` TLV of a response to a message (SMPP 5.0
+    /// §4.8.4.18): load of the peer, from 0 (idle) to 100 (congested). `None` if the
+    /// PDU does not give it, or is not such a response.
+    pub fn congestion_state(&self) -> Option<u8> {
+        self.response_tlvs().and_then(tlv::congestion_state)
+    }
+
+    fn response_tlvs(&self) -> Option<&[Tlv]> {
+        match self {
+            Self::SubmitSmResp(SubmitSmResp { tlvs, .. })
+            | Self::DeliverSmResp(DeliverSmResp { tlvs, .. })
+            | Self::DataSmResp(DataSmResp { tlvs, .. })
+            | Self::SubmitMultiResp(SubmitMultiResp { tlvs, .. })
+            | Self::BroadcastSmResp(BroadcastSmResp { tlvs, .. })
+            | Self::QueryBroadcastSmResp(QueryBroadcastSmResp { tlvs, .. }) => Some(tlvs),
+            _ => None,
+        }
+    }
+
+    /// Adds a `congestion_state` TLV to a response that takes one.
+    #[cfg(any(feature = "server", feature = "testkit"))]
+    pub(crate) fn add_congestion_state(&mut self, percentage: u8) {
+        if let Self::SubmitSmResp(SubmitSmResp { tlvs, .. })
+        | Self::DataSmResp(DataSmResp { tlvs, .. })
+        | Self::BroadcastSmResp(BroadcastSmResp { tlvs, .. })
+        | Self::QueryBroadcastSmResp(QueryBroadcastSmResp { tlvs, .. }) = self
+        {
+            tlvs.push(Tlv::congestion_state(percentage.min(100)));
         }
     }
 
@@ -238,6 +305,14 @@ impl Pdu {
             Self::SubmitMultiResp(p) => p.encode(sequence_number, command_status, out),
             Self::Outbind(p) => p.encode(sequence_number, out),
             Self::AlertNotification(p) => p.encode(sequence_number, out),
+            Self::BroadcastSm(p) => p.encode(sequence_number, out),
+            Self::BroadcastSmResp(p) => p.encode(sequence_number, command_status, out),
+            Self::QueryBroadcastSm(p) => p.encode(sequence_number, out),
+            Self::QueryBroadcastSmResp(p) => p.encode(sequence_number, command_status, out),
+            Self::CancelBroadcastSm(p) => p.encode(sequence_number, out),
+            Self::CancelBroadcastSmResp(p) => {
+                p.encode_cancel_broadcast_sm_resp(sequence_number, command_status, out)
+            }
             Self::Unknown {
                 header: Header { command_id, .. },
                 body,

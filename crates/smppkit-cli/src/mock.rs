@@ -6,13 +6,15 @@
 //! Stdin commands:
 //! - `receipt <message_id>` — send a receipt to the ESME that submitted
 //!   the message, now or after its next bind.
+//! - `congestion <0-100|off>` — give this load to the SMPP 5.0 ESMEs, in the
+//!   responses to their messages.
 //! - `help`                 — list commands.
 
 use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-use smppkit::codec::{DataSmResp, Pdu, SubmitSm, SubmitSmResp};
+use smppkit::codec::{BroadcastArea, DataCoding, DataSmResp, Pdu, SubmitSm, SubmitSmResp};
 use smppkit::privacy::{mask_number, mask_receipt_text};
 use smppkit::receipt::DeliveryReceipt;
 use smppkit::testkit::{MockEvent, MockSmsc};
@@ -20,6 +22,7 @@ use smppkit::text::Encoding;
 use smppkit::tokio_rustls::rustls::ServerConfig;
 
 use crate::script::Script;
+use crate::send::describe_area;
 
 /// What to hide in the log.
 #[derive(Debug, Clone, Copy, Default)]
@@ -51,7 +54,7 @@ pub async fn run(
     if let Some(script) = &script {
         println!("script: {} rule(s)", script.len());
     }
-    println!("stdin commands: receipt <message_id> | help");
+    println!("stdin commands: receipt <message_id> | congestion <0-100|off> | help");
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
 
@@ -78,13 +81,28 @@ async fn handle_stdin(line: &str, smsc: &MockSmsc) {
                 eprintln!("[mock] receipt: {e}");
             }
         }
+        Some("congestion") => match parse_congestion(parts.next()) {
+            Some(percentage) => smsc.congestion_state(percentage),
+            None => eprintln!("usage: congestion <0-100|off>"),
+        },
         Some("help") | Some("?") => {
             println!("commands:");
-            println!("  receipt <message_id>  send a delivery receipt, now or after the next bind");
-            println!("  help                  show this message");
+            println!(
+                "  receipt <message_id>    send a delivery receipt, now or after the next bind"
+            );
+            println!("  congestion <0-100|off>  give this load to the SMPP 5.0 ESMEs");
+            println!("  help                    show this message");
         }
         Some(cmd) => eprintln!("[mock] unknown command {cmd:?}  (try: help)"),
         None => {}
+    }
+}
+
+/// Reads the argument of `congestion`. `Some(None)`: do not give the load anymore.
+fn parse_congestion(arg: Option<&str>) -> Option<Option<u8>> {
+    match arg? {
+        "off" => Some(None),
+        arg => arg.parse().ok().filter(|p| *p <= 100).map(Some),
     }
 }
 
@@ -102,7 +120,7 @@ fn describe(event: &MockEvent, mask: Mask) -> String {
             let mut line = format!("[{peer}] → {}", describe_pdu(pdu, mask));
             if !status.is_ok() {
                 line += &format!("  command_status={status}");
-            } else if let Pdu::SubmitSmResp(SubmitSmResp { message_id })
+            } else if let Pdu::SubmitSmResp(SubmitSmResp { message_id, .. })
             | Pdu::DataSmResp(DataSmResp { message_id, .. }) = pdu
             {
                 line +=
@@ -201,6 +219,25 @@ fn describe_pdu(pdu: &Pdu, mask: Mask) -> String {
             r.message_id,
             r.unsuccessful.len()
         ),
+        Pdu::BroadcastSm(b) => format!(
+            "broadcast_sm  from={:?} areas={} msg={:?}",
+            mask_number(&b.source_addr, mask.digits),
+            describe_areas(&b.areas()),
+            if mask.text {
+                "XXXXX".to_owned()
+            } else {
+                decode_text(b.data_coding, b.content())
+            }
+        ),
+        Pdu::BroadcastSmResp(r) => format!("broadcast_sm_resp  message_id={:?}", r.message_id),
+        Pdu::QueryBroadcastSm(q) => format!("query_broadcast_sm  message_id={:?}", q.message_id),
+        Pdu::QueryBroadcastSmResp(r) => format!(
+            "query_broadcast_sm_resp  message_id={:?} state={:?}",
+            r.message_id,
+            r.state()
+        ),
+        Pdu::CancelBroadcastSm(c) => format!("cancel_broadcast_sm  message_id={:?}", c.message_id),
+        Pdu::CancelBroadcastSmResp(_) => "cancel_broadcast_sm_resp".to_owned(),
         Pdu::Outbind(o) => format!("outbind  system_id={:?}", o.system_id),
         Pdu::AlertNotification(a) => format!(
             "alert_notification  from={:?}",
@@ -217,10 +254,19 @@ fn message_text(sm: &SubmitSm) -> String {
         let header_len = bytes.first().map_or(0, |&len| usize::from(len) + 1);
         bytes = bytes.get(header_len..).unwrap_or_default();
     }
-    match Encoding::from_data_coding(sm.data_coding) {
+    decode_text(sm.data_coding, bytes)
+}
+
+fn decode_text(data_coding: DataCoding, bytes: &[u8]) -> String {
+    match Encoding::from_data_coding(data_coding) {
         Some(encoding) => encoding.decode(bytes),
         None => String::from_utf8_lossy(bytes).into_owned(),
     }
+}
+
+fn describe_areas(areas: &[BroadcastArea]) -> String {
+    let areas: Vec<String> = areas.iter().map(describe_area).collect();
+    format!("[{}]", areas.join(", "))
 }
 
 /// Text of a `deliver_sm` to log when texts are hidden: a receipt keeps its other
@@ -239,8 +285,8 @@ fn masked_deliver_text(sm: &SubmitSm) -> String {
 mod tests {
     use super::*;
     use smppkit::codec::{
-        AlertNotification, BindBody, CommandStatus, DataSm, EsmClass, Outbind, SubmitMulti,
-        SubmitSmResp,
+        AlertNotification, BindBody, BroadcastContentType, BroadcastSm, CommandStatus, DataSm,
+        EsmClass, Outbind, SubmitMulti, SubmitSmResp,
     };
 
     #[test]
@@ -267,6 +313,7 @@ mod tests {
                 peer: "127.0.0.1:1".parse().unwrap(),
                 pdu: Pdu::SubmitSmResp(SubmitSmResp {
                     message_id: message_id.into(),
+                    tlvs: vec![],
                 }),
                 sequence_number: 1,
                 status,
@@ -406,6 +453,44 @@ mod tests {
             assert!(describe_pdu(&pdu, Mask::default()).contains("secret"));
             let line = describe_pdu(&pdu, mask);
             assert!(line.contains(hidden), "{line}");
+        }
+    }
+
+    #[test]
+    fn broadcast_is_described_and_masked() {
+        let area = BroadcastArea::name("Paris");
+        let other = BroadcastArea {
+            format: BroadcastArea::POLYGON,
+            details: vec![1],
+        };
+        let broadcast =
+            BroadcastSm::new("12345678", area, BroadcastContentType::WEATHER, "hi").area(other);
+        let pdu = Pdu::BroadcastSm(broadcast);
+        assert_eq!(
+            describe_pdu(&pdu, Mask::default()),
+            r#"broadcast_sm  from="12345678" areas=["Paris", <format 2>] msg="hi""#
+        );
+        let mask = Mask {
+            digits: 5,
+            text: true,
+        };
+        assert_eq!(
+            describe_pdu(&pdu, mask),
+            r#"broadcast_sm  from="123XXXXX" areas=["Paris", <format 2>] msg="XXXXX""#
+        );
+    }
+
+    #[test]
+    fn congestion_argument() {
+        for (arg, expected) in [
+            (Some("0"), Some(Some(0))),
+            (Some("100"), Some(Some(100))),
+            (Some("off"), Some(None)),
+            (Some("101"), None),
+            (Some("-1"), None),
+            (None, None),
+        ] {
+            assert_eq!(parse_congestion(arg), expected, "{arg:?}");
         }
     }
 

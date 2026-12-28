@@ -1,4 +1,4 @@
-//! I/O-free SMPP 3.4 codec.
+//! I/O-free SMPP 3.4 and 5.0 codec.
 //!
 //! Golden rule: decoding untrusted bytes never panics. Every failure is a
 //! [`DecodeError`].
@@ -23,6 +23,7 @@
 mod address;
 mod alert_notification;
 mod bind;
+mod broadcast;
 mod buf;
 mod cancel_sm;
 mod data_sm;
@@ -31,6 +32,7 @@ mod fields;
 mod header;
 mod header_only;
 mod ids;
+mod message_resp;
 mod outbind;
 mod pdu;
 mod query_sm;
@@ -43,6 +45,10 @@ mod version;
 pub use address::{npi, ton};
 pub use alert_notification::AlertNotification;
 pub use bind::{BindBody, BindResp};
+pub use broadcast::{
+    BroadcastArea, BroadcastContentType, BroadcastInterval, BroadcastSm, BroadcastSmResp,
+    CancelBroadcastSm, QueryBroadcastSm, QueryBroadcastSmResp,
+};
 pub use cancel_sm::CancelSm;
 pub use data_sm::{DataSm, DataSmResp};
 pub use error::{DecodeError, EncodeError};

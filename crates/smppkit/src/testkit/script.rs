@@ -11,6 +11,7 @@ enum RequestKind {
     Bind,
     SubmitSm,
     DataSm,
+    BroadcastSm,
     EnquireLink,
     Unbind,
 }
@@ -23,6 +24,7 @@ impl RequestKind {
             }
             Pdu::SubmitSm(_) => Some(Self::SubmitSm),
             Pdu::DataSm(_) => Some(Self::DataSm),
+            Pdu::BroadcastSm(_) => Some(Self::BroadcastSm),
             Pdu::EnquireLink(_) => Some(Self::EnquireLink),
             Pdu::Unbind(_) => Some(Self::Unbind),
             _ => None,
@@ -210,6 +212,12 @@ impl MockSmsc {
     /// [`on_submit`](Self::on_submit), nor a `submit_sm` here.
     pub fn on_submit_data(&self) -> MockRule<'_> {
         self.rule(RequestKind::DataSm)
+    }
+
+    /// Scripts the answer to `broadcast_sm` (SMPP 5.0). An accepted one is in
+    /// [`MockSmsc::broadcasts`].
+    pub fn on_broadcast(&self) -> MockRule<'_> {
+        self.rule(RequestKind::BroadcastSm)
     }
 
     /// Scripts the answer to `bind_transmitter`, `bind_receiver` and

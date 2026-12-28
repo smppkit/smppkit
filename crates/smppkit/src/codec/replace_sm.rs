@@ -2,8 +2,8 @@
 //! [`HeaderOnlyBody`](super::HeaderOnlyBody).
 
 use super::{
-    CommandId, CommandStatus, DecodeError, EncodeError, RegisteredDelivery,
-    buf::{Reader, write_cstr, write_short_message},
+    CommandId, CommandStatus, DecodeError, EncodeError, RegisteredDelivery, Tlv,
+    buf::{Reader, write_cstr, write_short_message, write_tlvs},
     header::write_pdu,
 };
 
@@ -12,9 +12,6 @@ use super::{
 ///
 /// There is no `data_coding` nor `esm_class`: the new text uses those of the
 /// original message.
-///
-/// No optional parameters in SMPP 3.4. TLVs sent by a peer anyway are ignored on
-/// decode (§3.3).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReplaceSm {
     /// Identifier of the message to replace (§5.2.23). Max 64 chars.
@@ -35,6 +32,9 @@ pub struct ReplaceSm {
     pub sm_default_msg_id: u8,
     /// New content of the message (§5.2.22). Max 254 bytes.
     pub short_message: Vec<u8>,
+    /// Optional TLV parameters, only in SMPP 5.0 (its §4.5.3.3): `message_payload`,
+    /// instead of `short_message`. Leave it empty for a 3.4 peer.
+    pub tlvs: Vec<Tlv>,
 }
 
 impl ReplaceSm {
@@ -43,7 +43,7 @@ impl ReplaceSm {
     pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(body);
         // Struct fields are evaluated in the order written: the wire order.
-        let pdu = Self {
+        Ok(Self {
             message_id: r.read_cstr("message_id")?,
             source_addr_ton: r.read_u8("source_addr_ton")?,
             source_addr_npi: r.read_u8("source_addr_npi")?,
@@ -53,9 +53,8 @@ impl ReplaceSm {
             registered_delivery: RegisteredDelivery(r.read_u8("registered_delivery")?),
             sm_default_msg_id: r.read_u8("sm_default_msg_id")?,
             short_message: r.read_short_message()?,
-        };
-        r.ignore_unexpected_tlvs()?;
-        Ok(pdu)
+            tlvs: r.read_tlvs()?,
+        })
     }
 
     /// Serialises the full PDU (header + body) into `out`.
@@ -75,6 +74,7 @@ impl ReplaceSm {
         write_cstr(&mut body, "validity_period", &self.validity_period, 16)?;
         body.extend([self.registered_delivery.0, self.sm_default_msg_id]);
         write_short_message(&mut body, &self.short_message)?;
+        write_tlvs(&mut body, &self.tlvs)?;
         write_pdu(
             out,
             CommandId::ReplaceSm,
