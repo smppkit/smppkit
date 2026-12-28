@@ -10,7 +10,7 @@
 //! Then type `receipt 1` in the first one.
 
 use smppkit::client::Client;
-use smppkit::codec::SubmitSm;
+use smppkit::codec::{RegisteredDelivery, SubmitSm};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -27,7 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // One part per SMS, in GSM 7-bit or UCS-2 depending on the text.
     let parts = SubmitSm::new("12345", to, "")
-        .registered_delivery(1)
+        .registered_delivery(RegisteredDelivery::RECEIPT)
         .split_text(&text, 1)?;
     let mut waiting = parts.len();
     for part in parts {

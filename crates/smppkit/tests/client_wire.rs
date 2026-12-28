@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use smppkit::client::{Client, ClientError, ConnectionState, Session};
 use smppkit::codec::{
-    AlertNotification, BindBody, BindResp, CommandId, CommandStatus, DataSm, DataSmResp,
-    DecodeError, EncodeError, HEADER_LEN, Header, HeaderOnlyBody, MAX_PDU_LEN, Outbind, Pdu,
-    SmppVersion, SubmitSm, SubmitSmResp, Tlv,
+    AlertNotification, BindBody, BindResp, CommandId, CommandStatus, DataCoding, DataSm,
+    DataSmResp, DecodeError, EncodeError, EsmClass, HEADER_LEN, Header, HeaderOnlyBody,
+    MAX_PDU_LEN, Outbind, Pdu, RegisteredDelivery, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
 use smppkit::receipt::MessageState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, DuplexStream};
@@ -661,7 +661,7 @@ async fn data_sm_is_delivered() {
     let data = DataSm {
         source_addr_ton: 1,
         source_addr_npi: 1,
-        data_coding: 8,
+        data_coding: DataCoding(8),
         ..DataSm::new("33600000000", "12345", [0x00, 0xE9])
     };
     smsc.send(Pdu::DataSm(data), 777, OK).await;
@@ -677,7 +677,7 @@ async fn data_sm_is_delivered() {
         ("33600000000", "12345")
     );
     assert_eq!((sm.source_addr_ton, sm.source_addr_npi), (1, 1));
-    assert_eq!(sm.data_coding, 8);
+    assert_eq!(sm.data_coding, DataCoding(8));
     assert_eq!(sm.content(), [0x00, 0xE9]);
     assert_eq!(sm.delivery_receipt(), None);
     assert_eq!(delivers.recv().await.unwrap().content(), b"second");
@@ -693,7 +693,7 @@ async fn receipt_in_a_data_sm() {
     let data = DataSm {
         source_addr: "33600000000".into(),
         destination_addr: "12345".into(),
-        esm_class: 0x04,
+        esm_class: EsmClass(0x04),
         tlvs: vec![
             tlv(Tlv::RECEIPTED_MESSAGE_ID, b"42\0"),
             tlv(Tlv::MESSAGE_STATE, &[2]),
@@ -736,7 +736,7 @@ async fn data_sm_is_refused_when_the_queue_is_full() {
 async fn submit_data_with_a_receipt() {
     let (session, mut smsc) = bound_with_limit(None).await;
     let data = DataSm {
-        registered_delivery: 1,
+        registered_delivery: RegisteredDelivery(1),
         ..DataSm::new("12345", "33600000000", "hi")
     };
     let (result, ()) = tokio::join!(session.submit_data(data.clone()), async {
@@ -747,7 +747,7 @@ async fn submit_data_with_a_receipt() {
     assert_eq!(result.unwrap().message_id, "42");
 
     let receipt = DataSm {
-        esm_class: 0x04,
+        esm_class: EsmClass(0x04),
         tlvs: vec![
             Tlv {
                 tag: Tlv::RECEIPTED_MESSAGE_ID,

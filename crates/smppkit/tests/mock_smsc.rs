@@ -5,7 +5,8 @@
 //! deliver_sm delivery, and session-rule enforcement.
 
 use smppkit::codec::{
-    BindBody, CommandStatus, DecodeError, DeliverSmResp, HeaderOnlyBody, MAX_PDU_LEN, Pdu, SubmitSm,
+    BindBody, CommandStatus, DecodeError, DeliverSmResp, EsmClass, HeaderOnlyBody, MAX_PDU_LEN,
+    Pdu, SubmitSm,
 };
 use smppkit::testkit::{MockError, MockEvent, MockEvents, MockSmsc};
 use std::time::Duration;
@@ -414,7 +415,7 @@ async fn rx_and_tx_on_separate_connections_receipt_arrives_on_rx() {
     let Pdu::DeliverSm(deliver) = pdu else {
         panic!("expected deliver_sm on RX connection")
     };
-    assert_eq!(deliver.esm_class, 0x04);
+    assert_eq!(deliver.esm_class, EsmClass(0x04));
     assert_eq!(deliver.source_addr, "67890");
     assert_eq!(deliver.destination_addr, "12345");
 }
@@ -477,7 +478,7 @@ async fn trx_survives_other_connection_close() {
     let Pdu::DeliverSm(deliver) = pdu else {
         panic!("expected deliver_sm on TRX connection after other connection closed")
     };
-    assert_eq!(deliver.esm_class, 0x04);
+    assert_eq!(deliver.esm_class, EsmClass(0x04));
 }
 
 // ── deliver_receipt ───────────────────────────────────────────────────────────
@@ -520,7 +521,7 @@ async fn deliver_receipt_sent_to_trx_session() {
     let Pdu::DeliverSm(deliver) = pdu else {
         panic!("expected deliver_sm")
     };
-    assert_eq!(deliver.esm_class, 0x04);
+    assert_eq!(deliver.esm_class, EsmClass(0x04));
     // Addresses are swapped: original dst→src, original src→dst.
     assert_eq!(deliver.source_addr, "67890");
     assert_eq!(deliver.destination_addr, "12345");

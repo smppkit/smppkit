@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{Duration, Instant, timeout, timeout_at};
 
 use smppkit::client::{Client, ClientError, Session};
-use smppkit::codec::{DataSm, SmppVersion, SubmitSm, npi, ton};
+use smppkit::codec::{DataSm, RegisteredDelivery, SmppVersion, SubmitSm, npi, ton};
 use smppkit::receipt::DeliveryReceipt;
 
 /// How long to wait for a response, then for the receipts.
@@ -44,7 +44,7 @@ pub async fn run(
     let parts = SubmitSm::new(&message.from, &message.to, "")
         .source_ton_npi(source_ton, source_npi)
         .dest_ton_npi(ton::INTERNATIONAL, npi::ISDN)
-        .registered_delivery(1) // request delivery receipt
+        .registered_delivery(RegisteredDelivery::RECEIPT)
         .split_text(&message.text, message_reference())?;
     let total = parts.len();
     if total > 1 {
@@ -147,7 +147,7 @@ fn data_sm_from(sm: SubmitSm) -> DataSm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smppkit::codec::{CommandStatus, DataSmResp, Pdu, SubmitSmResp};
+    use smppkit::codec::{CommandStatus, DataSmResp, EsmClass, Pdu, SubmitSmResp};
     use smppkit::testkit::{MockEvent, MockSmsc};
     use tokio::net::TcpStream;
 
@@ -213,7 +213,14 @@ mod tests {
                     assert_eq!((part.source_addr_ton, part.source_addr_npi), (3, 0));
                     assert_eq!((part.dest_addr_ton, part.dest_addr_npi), (1, 1));
                     assert_eq!(part.destination_addr, "33600000000");
-                    assert_eq!(part.esm_class, if parts > 1 { 0x40 } else { 0 });
+                    assert_eq!(
+                        part.esm_class,
+                        if parts > 1 {
+                            EsmClass::UDHI
+                        } else {
+                            EsmClass::DEFAULT
+                        }
+                    );
                     assert!(!part.short_message.is_empty());
                 }
             }

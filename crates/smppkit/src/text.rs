@@ -8,23 +8,21 @@
 //! [`SubmitSm::split_text`] takes care of all this:
 //!
 //! ```
-//! use smppkit::codec::SubmitSm;
+//! use smppkit::codec::{DataCoding, SubmitSm};
 //!
 //! let template = SubmitSm::new("12345", "33600000000", "");
 //! // Pick a new reference for each long message sent to the same phone.
 //! let parts = template.split_text("It works, even with emoji 🎉", 1)?;
 //! assert_eq!(parts.len(), 1);
-//! assert_eq!(parts[0].data_coding, 8); // `🎉` is not in the GSM alphabet
+//! assert_eq!(parts[0].data_coding, DataCoding::UCS2); // `🎉` is not in the GSM alphabet
 //! // for part in parts { session.submit(part).await?; }
 //! # Ok::<(), smppkit::text::TextError>(())
 //! ```
 
 use std::fmt;
 
-use crate::codec::SubmitSm;
+use crate::codec::{DataCoding, EsmClass, SubmitSm};
 
-/// `esm_class` flag: `short_message` starts with a user data header (§5.2.12).
-pub(crate) const UDHI: u8 = 0b0100_0000;
 /// Escape to the GSM extension table.
 const ESC: u8 = 0x1B;
 
@@ -83,19 +81,19 @@ impl Encoding {
     }
 
     /// Value of the `data_coding` field.
-    pub fn data_coding(self) -> u8 {
+    pub fn data_coding(self) -> DataCoding {
         match self {
-            Self::Gsm7 => 0x00,
-            Self::Ucs2 => 0x08,
+            Self::Gsm7 => DataCoding::DEFAULT,
+            Self::Ucs2 => DataCoding::UCS2,
         }
     }
 
     /// Encoding for a received `data_coding`, or `None` if smppkit does not
     /// handle it.
-    pub fn from_data_coding(data_coding: u8) -> Option<Self> {
+    pub fn from_data_coding(data_coding: DataCoding) -> Option<Self> {
         match data_coding {
-            0x00 => Some(Self::Gsm7),
-            0x08 => Some(Self::Ucs2),
+            DataCoding::DEFAULT => Some(Self::Gsm7),
+            DataCoding::UCS2 => Some(Self::Ucs2),
             _ => None,
         }
     }
@@ -203,11 +201,11 @@ impl std::error::Error for TextError {}
 /// One SMS worth of text, ready for the fields of a [`SubmitSm`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextPart {
-    /// Value for `esm_class`: `0x40` if `short_message` starts with a header,
-    /// else 0.
-    pub esm_class: u8,
+    /// Value for `esm_class`: [`EsmClass::UDHI`] if `short_message` starts with a
+    /// header, else [`EsmClass::DEFAULT`].
+    pub esm_class: EsmClass,
     /// Value for `data_coding`.
-    pub data_coding: u8,
+    pub data_coding: DataCoding,
     /// Value for `short_message`: the header, if any, then the encoded text.
     pub short_message: Vec<u8>,
 }
@@ -230,7 +228,7 @@ pub fn split(text: &str, reference: u8) -> Result<Vec<TextPart>, TextError> {
 
     if chars.iter().map(Vec::len).sum::<usize>() <= single {
         return Ok(vec![TextPart {
-            esm_class: 0,
+            esm_class: EsmClass::DEFAULT,
             data_coding,
             short_message: chars.concat(),
         }]);
@@ -254,7 +252,7 @@ pub fn split(text: &str, reference: u8) -> Result<Vec<TextPart>, TextError> {
             let mut short_message = vec![0x05, 0x00, 0x03, reference, total, number];
             short_message.extend(chunk);
             TextPart {
-                esm_class: UDHI,
+                esm_class: EsmClass::UDHI,
                 data_coding,
                 short_message,
             }
@@ -273,7 +271,7 @@ impl SubmitSm {
         Ok(parts
             .into_iter()
             .map(|part| Self {
-                esm_class: (self.esm_class & !UDHI) | part.esm_class,
+                esm_class: self.esm_class.without_udh() | part.esm_class,
                 data_coding: part.data_coding,
                 short_message: part.short_message,
                 ..self.clone()

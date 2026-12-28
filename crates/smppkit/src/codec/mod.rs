@@ -27,6 +27,7 @@ mod buf;
 mod cancel_sm;
 mod data_sm;
 mod error;
+mod fields;
 mod header;
 mod header_only;
 mod ids;
@@ -45,6 +46,7 @@ pub use bind::{BindBody, BindResp};
 pub use cancel_sm::CancelSm;
 pub use data_sm::{DataSm, DataSmResp};
 pub use error::{DecodeError, EncodeError};
+pub use fields::{DataCoding, EsmClass, RegisteredDelivery};
 pub use header::{DEFAULT_MAX_PDU_LEN, HEADER_LEN, Header, MAX_PDU_LEN};
 pub use header_only::HeaderOnlyBody;
 pub use ids::{CommandId, CommandStatus};
@@ -56,5 +58,5 @@ pub use submit_multi::{Destination, SubmitMulti, SubmitMultiResp, UnsuccessfulSm
 pub use submit_sm::{DeliverSmResp, SubmitSm, SubmitSmResp};
 #[cfg(any(feature = "client", feature = "server"))]
 pub(crate) use tlv::DisplayTag;
-pub use tlv::Tlv;
+pub use tlv::{Sar, Tlv};
 pub use version::SmppVersion;

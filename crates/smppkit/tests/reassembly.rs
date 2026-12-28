@@ -1,13 +1,13 @@
 //! Reassembly of long incoming messages.
 
-use smppkit::codec::{SubmitSm, Tlv};
+use smppkit::codec::{DataCoding, EsmClass, SubmitSm, Tlv};
 use smppkit::reassembly::{Reassembled, Reassembler};
 use smppkit::text::Encoding;
 
 /// A `deliver_sm` whose `short_message` starts with a header.
 fn with_udh(short_message: &[u8]) -> SubmitSm {
     let mut sm = SubmitSm::new("33600000000", "12345", short_message);
-    sm.esm_class = 0x40;
+    sm.esm_class = EsmClass(0x40);
     sm
 }
 
@@ -115,7 +115,7 @@ fn any_order_and_duplicates() {
         let sm = join(twice.take(2 * parts.len() - 1));
         let encoding = Encoding::from_data_coding(sm.data_coding).unwrap();
         assert_eq!(encoding.decode(&sm.short_message), text);
-        assert_eq!(sm.esm_class, 0);
+        assert_eq!(sm.esm_class, EsmClass(0));
     }
 }
 
@@ -127,7 +127,7 @@ fn surrogate_pair_cut_between_parts() {
         with_udh(&[0x05, 0x00, 0x03, 0x01, 0x02, 0x02, 0xDF, 0x89]),
     ];
     for part in &mut parts {
-        part.data_coding = 8;
+        part.data_coding = DataCoding(8);
     }
     assert_eq!(Encoding::Ucs2.decode(&join(parts).short_message), "🎉");
 }
@@ -147,7 +147,7 @@ fn messages_are_not_mixed_up() {
     let mut other_destination = part(2);
     other_destination.destination_addr = "54321".into();
     let mut other_encoding = part(2);
-    other_encoding.data_coding = 8;
+    other_encoding.data_coding = DataCoding(8);
 
     let mut reassembler = Reassembler::new();
     let others = [
@@ -216,7 +216,7 @@ fn what_is_not_a_part_is_unchanged() {
     assert_unchanged(with_udh(&[0x06, 0x05, 0x04, 0x0B, 0x84, 0x23, 0xF0, b'a']));
     // Receipt that repeats the fields of the message it is about.
     let mut receipt = with_sar(1, 2, 1, b"id:42 stat:DELIVRD");
-    receipt.esm_class = 0x04;
+    receipt.esm_class = EsmClass(0x04);
     assert_unchanged(receipt);
 }
 

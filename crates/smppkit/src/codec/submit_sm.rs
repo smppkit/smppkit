@@ -4,7 +4,8 @@
 //! `deliver_sm` has the same wire body as `submit_sm`; both use [`SubmitSm`].
 
 use super::{
-    CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, Tlv,
+    CommandId, CommandStatus, DataCoding, DecodeError, EncodeError, EsmClass, HEADER_LEN, Header,
+    RegisteredDelivery, Tlv,
     buf::{Reader, validate_cstr, write_short_message},
     header::command_length,
 };
@@ -23,12 +24,12 @@ use super::{
 /// until set, either with a method or directly.
 ///
 /// ```
-/// use smppkit::codec::{SubmitSm, npi, ton};
+/// use smppkit::codec::{RegisteredDelivery, SubmitSm, npi, ton};
 ///
 /// let sm = SubmitSm::new("12345", "33600000000", b"hello")
 ///     .source_ton_npi(ton::NETWORK_SPECIFIC, npi::UNKNOWN) // short code
 ///     .dest_ton_npi(ton::INTERNATIONAL, npi::ISDN)
-///     .registered_delivery(1); // ask for a delivery receipt
+///     .registered_delivery(RegisteredDelivery::RECEIPT);
 /// ```
 ///
 /// For text with accents or longer than one SMS, see
@@ -59,7 +60,7 @@ pub struct SubmitSm {
     /// Destination address (§5.2.9). Max 20 chars.
     pub destination_addr: String,
     /// Encoding/delivery characteristics of the message (§5.2.12).
-    pub esm_class: u8,
+    pub esm_class: EsmClass,
     /// Protocol identifier — GSM/TDMA/CDMA specific (§5.2.13).
     pub protocol_id: u8,
     /// Message priority (§5.2.14).
@@ -69,11 +70,11 @@ pub struct SubmitSm {
     /// Validity period (§5.2.16). Empty string means SMSC default.
     pub validity_period: String,
     /// Delivery receipt and acknowledgement request flags (§5.2.17).
-    pub registered_delivery: u8,
+    pub registered_delivery: RegisteredDelivery,
     /// Replace-if-present flag (§5.2.18).
     pub replace_if_present_flag: u8,
     /// Data coding scheme (§5.2.19).
-    pub data_coding: u8,
+    pub data_coding: DataCoding,
     /// Pre-defined message number. `0` means not used (§5.2.20).
     pub sm_default_msg_id: u8,
     /// Content of the short message (§5.2.22). Max 254 bytes.
@@ -117,11 +118,11 @@ impl SubmitSm {
         self
     }
 
-    /// Sets `registered_delivery` (§5.2.17). `1` asks for a delivery receipt,
-    /// whatever the outcome.
+    /// Sets `registered_delivery` (§5.2.17). [`RegisteredDelivery::RECEIPT`], or
+    /// `1`, asks for a delivery receipt, whatever the outcome.
     #[must_use]
-    pub fn registered_delivery(mut self, value: u8) -> Self {
-        self.registered_delivery = value;
+    pub fn registered_delivery(mut self, value: impl Into<RegisteredDelivery>) -> Self {
+        self.registered_delivery = value.into();
         self
     }
 
@@ -161,14 +162,14 @@ impl SubmitSm {
         let dest_addr_ton = r.read_u8("dest_addr_ton")?;
         let dest_addr_npi = r.read_u8("dest_addr_npi")?;
         let destination_addr = r.read_cstr("destination_addr")?;
-        let esm_class = r.read_u8("esm_class")?;
+        let esm_class = EsmClass(r.read_u8("esm_class")?);
         let protocol_id = r.read_u8("protocol_id")?;
         let priority_flag = r.read_u8("priority_flag")?;
         let schedule_delivery_time = r.read_cstr("schedule_delivery_time")?;
         let validity_period = r.read_cstr("validity_period")?;
-        let registered_delivery = r.read_u8("registered_delivery")?;
+        let registered_delivery = RegisteredDelivery(r.read_u8("registered_delivery")?);
         let replace_if_present_flag = r.read_u8("replace_if_present_flag")?;
-        let data_coding = r.read_u8("data_coding")?;
+        let data_coding = DataCoding(r.read_u8("data_coding")?);
         let sm_default_msg_id = r.read_u8("sm_default_msg_id")?;
         let short_message = r.read_short_message()?;
         let tlvs = r.read_tlvs()?;
@@ -235,16 +236,16 @@ impl SubmitSm {
         body.push(self.dest_addr_npi);
         body.extend_from_slice(self.destination_addr.as_bytes());
         body.push(0);
-        body.push(self.esm_class);
+        body.push(self.esm_class.0);
         body.push(self.protocol_id);
         body.push(self.priority_flag);
         body.extend_from_slice(self.schedule_delivery_time.as_bytes());
         body.push(0);
         body.extend_from_slice(self.validity_period.as_bytes());
         body.push(0);
-        body.push(self.registered_delivery);
+        body.push(self.registered_delivery.0);
         body.push(self.replace_if_present_flag);
-        body.push(self.data_coding);
+        body.push(self.data_coding.0);
         body.push(self.sm_default_msg_id);
         write_short_message(&mut body, &self.short_message)?;
         for tlv in &self.tlvs {

@@ -6,7 +6,8 @@ mod common;
 
 use common::{check_text_limit, check_trailing_bytes, check_wire, with_body};
 use smppkit::codec::{
-    CancelSm, CommandStatus, EncodeError, HeaderOnlyBody, Pdu, QuerySm, QuerySmResp, ReplaceSm,
+    CancelSm, CommandStatus, EncodeError, HeaderOnlyBody, Pdu, QuerySm, QuerySmResp,
+    RegisteredDelivery, ReplaceSm,
 };
 use smppkit::receipt::MessageState;
 
@@ -145,7 +146,7 @@ fn replace_sm_wire() {
         source_addr: "123".into(),
         schedule_delivery_time: String::new(),
         validity_period: "000001000000000R".into(),
-        registered_delivery: 1,
+        registered_delivery: RegisteredDelivery(1),
         sm_default_msg_id: 6,
         short_message: b"bye!".to_vec(),
     });

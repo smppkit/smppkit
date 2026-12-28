@@ -5,12 +5,12 @@
 //! parsing is lenient, and each field that may be missing is an `Option`.
 //!
 //! ```
-//! use smppkit::codec::SubmitSm;
+//! use smppkit::codec::{EsmClass, SubmitSm};
 //! use smppkit::receipt::MessageState;
 //!
 //! // Usually comes from `DeliverReceiver::recv`.
 //! let deliver = SubmitSm {
-//!     esm_class: 0x04,
+//!     esm_class: EsmClass::DELIVERY_RECEIPT,
 //!     short_message: b"id:42 sub:001 dlvrd:001 submit date:2612271502 \
 //!         done date:2612271503 stat:DELIVRD err:000 text:Hello".to_vec(),
 //!     ..Default::default()
@@ -26,12 +26,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::codec::{QuerySmResp, SubmitSm, Tlv};
-
-/// Mask and values of the message type in `esm_class` (§5.2.12).
-const MESSAGE_TYPE_MASK: u8 = 0b0011_1100;
-const DELIVERY_RECEIPT: u8 = 0b0000_0100;
-const INTERMEDIATE_NOTIFICATION: u8 = 0b0010_0000;
+use crate::codec::{EsmClass, QuerySmResp, Sar, SubmitSm, Tlv};
 
 /// A delivery receipt: parsed with [`SubmitSm::delivery_receipt`], or created with
 /// [`DeliveryReceipt::new`].
@@ -87,7 +82,10 @@ pub enum MessageState {
 
 impl MessageState {
     /// Value of `message_state`, in the TLV (§5.3.2.35) or in `query_sm_resp`.
-    fn from_code(code: u8) -> Self {
+    ///
+    /// A value that is not in the spec gives [`MessageState::Other`], with the
+    /// number as text.
+    pub fn from_code(code: u8) -> Self {
         match code {
             1 => Self::Enroute,
             2 => Self::Delivered,
@@ -103,7 +101,7 @@ impl MessageState {
 
     /// The reverse of [`MessageState::from_code`]. `None` for a word that is not in
     /// the spec.
-    fn code(&self) -> Option<u8> {
+    pub fn code(&self) -> Option<u8> {
         Some(match self {
             Self::Enroute => 1,
             Self::Delivered => 2,
@@ -156,6 +154,17 @@ impl QuerySmResp {
     }
 }
 
+impl Tlv {
+    /// `message_state` (§5.3.2.35): the state of the message in a receipt. `None`
+    /// for a [`MessageState::Other`] that is not a number.
+    pub fn message_state(state: &MessageState) -> Option<Self> {
+        Some(Self {
+            tag: Self::MESSAGE_STATE,
+            value: vec![state.code()?],
+        })
+    }
+}
+
 impl SubmitSm {
     /// Reads this `deliver_sm` as a delivery receipt.
     ///
@@ -176,8 +185,8 @@ impl SubmitSm {
         if let Some(id) = self.receipted_message_id() {
             receipt.message_id = id;
         }
-        if let Some(&code) = self.tlv_value(Tlv::MESSAGE_STATE).and_then(<[u8]>::first) {
-            receipt.state = Some(MessageState::from_code(code));
+        if let Some(state) = self.message_state() {
+            receipt.state = Some(state);
         }
         (!receipt.message_id.is_empty()).then_some(receipt)
     }
@@ -185,17 +194,47 @@ impl SubmitSm {
     /// Whether this is marked as a receipt, even one that cannot be read.
     pub(crate) fn is_receipt(&self) -> bool {
         matches!(
-            self.esm_class & MESSAGE_TYPE_MASK,
-            DELIVERY_RECEIPT | INTERMEDIATE_NOTIFICATION
+            self.esm_class.message_type(),
+            EsmClass::DELIVERY_RECEIPT | EsmClass::INTERMEDIATE_NOTIFICATION
         ) || self.receipted_message_id().is_some()
     }
 
-    /// Value of the `receipted_message_id` TLV, unless it is empty.
-    fn receipted_message_id(&self) -> Option<String> {
+    /// Value of the `receipted_message_id` TLV (§5.3.2.12), unless it is empty.
+    pub fn receipted_message_id(&self) -> Option<String> {
         self.tlv_value(Tlv::RECEIPTED_MESSAGE_ID)
             .map(|v| v.split(|&b| b == 0).next().unwrap_or_default())
             .map(|v| String::from_utf8_lossy(v).trim().to_owned())
             .filter(|id| !id.is_empty())
+    }
+
+    /// Value of the `message_state` TLV (§5.3.2.35).
+    ///
+    /// [`SubmitSm::delivery_receipt`] also reads the state in the text.
+    pub fn message_state(&self) -> Option<MessageState> {
+        let &code = self.tlv_value(Tlv::MESSAGE_STATE)?.first()?;
+        Some(MessageState::from_code(code))
+    }
+
+    /// Values of the `sar_*` TLVs (§5.3.2.22 to §5.3.2.24), as received. `None` if
+    /// one is missing, or does not have the right length.
+    ///
+    /// A [`Reassembler`](crate::reassembly::Reassembler) uses them to join the
+    /// parts.
+    pub fn sar(&self) -> Option<Sar> {
+        let &[high, low] = self.tlv_value(Tlv::SAR_MSG_REF_NUM)? else {
+            return None;
+        };
+        let &[total_segments] = self.tlv_value(Tlv::SAR_TOTAL_SEGMENTS)? else {
+            return None;
+        };
+        let &[segment_seqnum] = self.tlv_value(Tlv::SAR_SEGMENT_SEQNUM)? else {
+            return None;
+        };
+        Some(Sar {
+            msg_ref_num: u16::from_be_bytes([high, low]),
+            total_segments,
+            segment_seqnum,
+        })
     }
 
     /// Content of the message: `short_message` or, when it is empty, the
@@ -218,7 +257,16 @@ impl SubmitSm {
         }
     }
 
-    pub(crate) fn tlv_value(&self, tag: u16) -> Option<&[u8]> {
+    /// Raw value of the first optional parameter with this tag (§5.3), including a
+    /// vendor-specific one.
+    ///
+    /// ```
+    /// use smppkit::codec::SubmitSm;
+    ///
+    /// let sm = SubmitSm::new("12345", "33600000000", b"hello").tlv(0x1400, [7]);
+    /// assert_eq!(sm.tlv_value(0x1400), Some(&[7][..]));
+    /// ```
+    pub fn tlv_value(&self, tag: u16) -> Option<&[u8]> {
         self.tlvs
             .iter()
             .find(|t| t.tag == tag)
@@ -298,16 +346,8 @@ impl DeliveryReceipt {
     /// The `receipted_message_id` and `message_state` TLVs (§5.3.2.12, §5.3.2.35)
     /// repeat the text. The server leaves them out for an SMPP 3.3 ESME.
     pub fn to_deliver_sm(&self, message: &SubmitSm) -> SubmitSm {
-        let mut tlvs = vec![Tlv {
-            tag: Tlv::RECEIPTED_MESSAGE_ID,
-            value: [self.message_id.as_bytes(), b"\0"].concat(),
-        }];
-        if let Some(code) = self.state.as_ref().and_then(MessageState::code) {
-            tlvs.push(Tlv {
-                tag: Tlv::MESSAGE_STATE,
-                value: vec![code],
-            });
-        }
+        let mut tlvs = vec![Tlv::receipted_message_id(&self.message_id)];
+        tlvs.extend(self.state.as_ref().and_then(Tlv::message_state));
         SubmitSm {
             source_addr_ton: message.dest_addr_ton,
             source_addr_npi: message.dest_addr_npi,
@@ -315,7 +355,7 @@ impl DeliveryReceipt {
             dest_addr_ton: message.source_addr_ton,
             dest_addr_npi: message.source_addr_npi,
             destination_addr: message.source_addr.clone(),
-            esm_class: DELIVERY_RECEIPT,
+            esm_class: EsmClass::DELIVERY_RECEIPT,
             short_message: self.to_text(),
             tlvs,
             ..SubmitSm::default()

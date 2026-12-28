@@ -5,8 +5,8 @@ mod common;
 
 use common::{check_text_limit, check_trailing_bytes, check_wire, with_body};
 use smppkit::codec::{
-    CommandStatus, DecodeError, Destination, EncodeError, HEADER_LEN, Pdu, SubmitMulti,
-    SubmitMultiResp, Tlv, UnsuccessfulSme,
+    CommandStatus, DataCoding, DecodeError, Destination, EncodeError, EsmClass, HEADER_LEN, Pdu,
+    RegisteredDelivery, SubmitMulti, SubmitMultiResp, Tlv, UnsuccessfulSme,
 };
 
 const OK: CommandStatus = CommandStatus::ESME_ROK;
@@ -98,14 +98,14 @@ fn submit_multi_wire() {
         source_addr_npi: 4,
         source_addr: "123".into(),
         destinations: vec![address("456"), Destination::DistributionList("ab".into())],
-        esm_class: 0x40,
+        esm_class: EsmClass(0x40),
         protocol_id: 5,
         priority_flag: 6,
         schedule_delivery_time: String::new(),
         validity_period: String::new(),
-        registered_delivery: 1,
+        registered_delivery: RegisteredDelivery(1),
         replace_if_present_flag: 0,
-        data_coding: 8,
+        data_coding: DataCoding(8),
         sm_default_msg_id: 9,
         short_message: b"hi".to_vec(),
         tlvs: vec![Tlv {

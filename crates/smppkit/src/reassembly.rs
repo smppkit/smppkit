@@ -40,8 +40,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 
-use crate::codec::{SubmitSm, Tlv};
-use crate::text::UDHI;
+use crate::codec::{DataCoding, SubmitSm, Tlv};
 
 /// Information elements for concatenation (3GPP TS 23.040 §9.2.3.24.1 and
 /// §9.2.3.24.8).
@@ -261,7 +260,7 @@ struct Key {
     /// TON, NPI and address.
     source: (u8, u8, String),
     destination: (u8, u8, String),
-    data_coding: u8,
+    data_coding: DataCoding,
     reference: Reference,
     total: u8,
 }
@@ -324,26 +323,18 @@ fn concat_element((id, data): (u8, &[u8])) -> Option<Concat> {
 }
 
 fn concat_tlvs(sm: &SubmitSm) -> Option<Concat> {
-    let &[high, low] = sm.tlv_value(Tlv::SAR_MSG_REF_NUM)? else {
-        return None;
-    };
-    let &[total] = sm.tlv_value(Tlv::SAR_TOTAL_SEGMENTS)? else {
-        return None;
-    };
-    let &[number] = sm.tlv_value(Tlv::SAR_SEGMENT_SEQNUM)? else {
-        return None;
-    };
+    let sar = sm.sar()?;
     Some(Concat {
-        reference: Reference::Sar(u16::from_be_bytes([high, low])),
-        total,
-        number,
+        reference: Reference::Sar(sar.msg_ref_num),
+        total: sar.total_segments,
+        number: sar.segment_seqnum,
     })
 }
 
 /// Splits the content into the elements of its header and the text. `None` if
 /// there is no header, or if it is longer than the content.
 fn split_header(sm: &SubmitSm) -> Option<(&[u8], &[u8])> {
-    if sm.esm_class & UDHI == 0 {
+    if !sm.esm_class.has_udh() {
         return None;
     }
     let (&len, rest) = sm.content().split_first()?;
@@ -390,7 +381,7 @@ fn join(parts: BTreeMap<u8, SubmitSm>) -> Option<SubmitSm> {
 
     let mut sm = parts.into_values().next()?;
     if header.is_empty() {
-        sm.esm_class &= !UDHI;
+        sm.esm_class = sm.esm_class.without_udh();
     }
     if sm.short_message.is_empty() {
         // The content was there, and is now in `short_message`.
@@ -428,6 +419,7 @@ fn size_of_part(sm: &SubmitSm) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::EsmClass;
 
     const SECOND: Duration = Duration::from_secs(1);
 
@@ -435,7 +427,7 @@ mod tests {
     fn part(reference: u8, number: u8) -> SubmitSm {
         let header = [0x05, 0x00, 0x03, reference, 2, number];
         let mut sm = SubmitSm::new("33600000000", "12345", header);
-        sm.esm_class = UDHI;
+        sm.esm_class = EsmClass::UDHI;
         sm
     }
 

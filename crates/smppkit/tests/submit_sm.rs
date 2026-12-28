@@ -1,7 +1,8 @@
 //! submit_sm and submit_sm_resp tests on raw wire bytes.
 
 use smppkit::codec::{
-    CommandId, CommandStatus, DecodeError, EncodeError, Header, SubmitSm, SubmitSmResp, Tlv,
+    CommandId, CommandStatus, DataCoding, DecodeError, EncodeError, EsmClass, Header,
+    RegisteredDelivery, SubmitSm, SubmitSmResp, Tlv,
 };
 
 // submit_sm: service_type="", src=TON1/NPI1/"12345", dst=TON1/NPI1/"67890",
@@ -75,14 +76,14 @@ fn decodes_submit_sm_body() {
     assert_eq!(pdu.dest_addr_ton, 1);
     assert_eq!(pdu.dest_addr_npi, 1);
     assert_eq!(pdu.destination_addr, "67890");
-    assert_eq!(pdu.esm_class, 0);
+    assert_eq!(pdu.esm_class, EsmClass(0));
     assert_eq!(pdu.protocol_id, 0);
     assert_eq!(pdu.priority_flag, 0);
     assert_eq!(pdu.schedule_delivery_time, "");
     assert_eq!(pdu.validity_period, "");
-    assert_eq!(pdu.registered_delivery, 0);
+    assert_eq!(pdu.registered_delivery, RegisteredDelivery(0));
     assert_eq!(pdu.replace_if_present_flag, 0);
-    assert_eq!(pdu.data_coding, 0);
+    assert_eq!(pdu.data_coding, DataCoding(0));
     assert_eq!(pdu.sm_default_msg_id, 0);
     assert_eq!(pdu.short_message, b"Hello");
     assert_eq!(pdu.tlvs, vec![]);
@@ -164,14 +165,14 @@ fn encode_rejects_message_too_long() {
         dest_addr_ton: 0,
         dest_addr_npi: 0,
         destination_addr: String::new(),
-        esm_class: 0,
+        esm_class: EsmClass(0),
         protocol_id: 0,
         priority_flag: 0,
         schedule_delivery_time: String::new(),
         validity_period: String::new(),
-        registered_delivery: 0,
+        registered_delivery: RegisteredDelivery(0),
         replace_if_present_flag: 0,
-        data_coding: 0,
+        data_coding: DataCoding(0),
         sm_default_msg_id: 0,
         short_message: vec![0u8; 255],
         tlvs: vec![],
@@ -193,14 +194,14 @@ fn encode_accepts_message_max_len() {
         dest_addr_ton: 0,
         dest_addr_npi: 0,
         destination_addr: String::new(),
-        esm_class: 0,
+        esm_class: EsmClass(0),
         protocol_id: 0,
         priority_flag: 0,
         schedule_delivery_time: String::new(),
         validity_period: String::new(),
-        registered_delivery: 0,
+        registered_delivery: RegisteredDelivery(0),
         replace_if_present_flag: 0,
-        data_coding: 0,
+        data_coding: DataCoding(0),
         sm_default_msg_id: 0,
         short_message: vec![0u8; 254],
         tlvs: vec![],
@@ -308,7 +309,7 @@ fn builder_sets_the_right_fields() {
         dest_addr_npi: 2,
         destination_addr: "33600000000".into(),
         validity_period: "000001000000000R".into(),
-        registered_delivery: 1,
+        registered_delivery: RegisteredDelivery(1),
         short_message: b"hello".to_vec(),
         tlvs: vec![
             Tlv {

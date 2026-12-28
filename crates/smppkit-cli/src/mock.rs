@@ -213,7 +213,7 @@ fn describe_pdu(pdu: &Pdu, mask: Mask) -> String {
 /// Readable text of a message, without its user data header.
 fn message_text(sm: &SubmitSm) -> String {
     let mut bytes = sm.content();
-    if sm.esm_class & 0x40 != 0 {
+    if sm.esm_class.has_udh() {
         let header_len = bytes.first().map_or(0, |&len| usize::from(len) + 1);
         bytes = bytes.get(header_len..).unwrap_or_default();
     }
@@ -239,7 +239,8 @@ fn masked_deliver_text(sm: &SubmitSm) -> String {
 mod tests {
     use super::*;
     use smppkit::codec::{
-        AlertNotification, BindBody, CommandStatus, DataSm, Outbind, SubmitMulti, SubmitSmResp,
+        AlertNotification, BindBody, CommandStatus, DataSm, EsmClass, Outbind, SubmitMulti,
+        SubmitSmResp,
     };
 
     #[test]
@@ -251,7 +252,7 @@ mod tests {
 
         // A header longer than the message does not panic.
         let broken = SubmitSm {
-            esm_class: 0x40,
+            esm_class: EsmClass::UDHI,
             short_message: vec![0xFF, 0x00],
             ..Default::default()
         };
@@ -394,7 +395,7 @@ mod tests {
             text: true,
         };
         let receipt = DataSm {
-            esm_class: 0x04,
+            esm_class: EsmClass::DELIVERY_RECEIPT,
             ..DataSm::new("1", "2", "id:1 stat:DELIVRD text:secret")
         };
         for (data, hidden) in [
