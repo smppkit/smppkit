@@ -163,7 +163,7 @@ To replay failures with an application in any language, give the mock a script:
 |---|---|---|
 | `client` | yes | Async client, on tokio |
 | `testkit` | no | Mock SMSC for tests, on tokio |
-| `tls` | no | TLS for the client and the mock SMSC, on rustls |
+| `tls` | no | TLS for `client` and `testkit`, on rustls. Does not turn them on |
 
 The PDU codec, text encoding, reassembly and receipt parsing are always there. For
 those alone, without tokio: `default-features = false`.

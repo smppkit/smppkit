@@ -9,12 +9,12 @@
 //! | Join the parts of long incoming messages | [`reassembly`] |
 //! | Know if a message was delivered | [`receipt`], [`SubmitSm::delivery_receipt`](codec::SubmitSm::delivery_receipt) |
 #![cfg_attr(
-    feature = "tls",
+    all(feature = "client", feature = "tls"),
     doc = "| Connect over TLS | [`Client::connect_tls`](client::Client::connect_tls), [`TlsConfig`](client::TlsConfig) |"
 )]
 #![cfg_attr(
-    not(feature = "tls"),
-    doc = "| Connect over TLS | `Client::connect_tls`, with the `tls` feature |"
+    not(all(feature = "client", feature = "tls")),
+    doc = "| Connect over TLS | `Client::connect_tls`, with the `client` and `tls` features |"
 )]
 //! | Hide phone numbers and texts in your logs | [`privacy`] |
 //! | Test your application without an SMSC | `testkit` |
@@ -24,7 +24,7 @@
 //!
 //! - `client` (default): the async client, on tokio.
 //! - `testkit`: the mock SMSC, on tokio. Enable it in `[dev-dependencies]`.
-//! - `tls`: TLS for the client and the mock SMSC, on rustls. Turns `client` on.
+//! - `tls`: TLS for the client and the mock SMSC, on rustls. Does not turn them on.
 //!
 //! Without any of them, there is no dependency at all.
 //!
