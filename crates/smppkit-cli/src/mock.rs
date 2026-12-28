@@ -4,7 +4,8 @@
 //! prints its events and forwards the stdin commands.
 //!
 //! Stdin commands:
-//! - `receipt <message_id>` — send a `deliver_sm` receipt to the active RX/TRX session.
+//! - `receipt <message_id>` — send a `deliver_sm` receipt to the ESME that submitted
+//!   the message, now or after its next bind.
 //! - `help`                 — list commands.
 
 use std::sync::Arc;
@@ -66,9 +67,7 @@ async fn handle_stdin(line: &str, smsc: &MockSmsc) {
         }
         Some("help") | Some("?") => {
             println!("commands:");
-            println!(
-                "  receipt <message_id>  send a delivery receipt to the active RX/TRX session"
-            );
+            println!("  receipt <message_id>  send a delivery receipt, now or after the next bind");
             println!("  help                  show this message");
         }
         Some(cmd) => eprintln!("[mock] unknown command {cmd:?}  (try: help)"),
@@ -101,6 +100,10 @@ fn describe(event: &MockEvent) -> String {
             peer,
             sequence_number,
         } => format!("[{peer}] unexpected deliver_sm_resp, sequence_number={sequence_number}"),
+        MockEvent::ReceiptQueued {
+            system_id,
+            message_id,
+        } => format!("receipt {message_id} waits for {system_id:?} to bind as RX or TRX"),
         MockEvent::TlsFailed { peer, error } => format!("[{peer}] TLS handshake failed: {error}"),
         MockEvent::Disconnected { peer } => format!("[{peer}] disconnected"),
         other => format!("{other:?}"),

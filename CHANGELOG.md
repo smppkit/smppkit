@@ -7,6 +7,7 @@
 - `Client::assume_smsc_version` allows TLVs with an SMSC that supports them but does not announce its version (#68).
 - `MockSmsc` is scriptable: `on_submit`, `on_bind`, `on_enquire_link` and `on_unbind` choose an error status, a delay, no answer or a disconnection, for example `smsc.on_submit().nth(2).reply(CommandStatus::ESME_RTHROTTLED)` (#40).
 - `MockSmsc` refuses a request with its own response type, for example `submit_sm_resp` on a receiver session. Before, it sent `generic_nack` (#67).
+- `MockSmsc::deliver_receipt` sends the receipt to the `system_id` that submitted the message. It waits for the next bind if this ESME is disconnected (`MockEvent::ReceiptQueued`), and is sent again until acknowledged. `MockError::NoActiveSession` and `SendFailed` are gone, `SubmittedMessage` has a `system_id` (#75).
 
 ## 0.1.0 - 2026-12-27
 

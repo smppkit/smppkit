@@ -92,6 +92,10 @@ assert_eq!(smsc.submitted().len(), 1);
 smsc.deliver_receipt("1").await?;
 ```
 
+A receipt goes to the `system_id` that submitted the message. If this account is
+disconnected, or drops the connection before it answers, the receipt arrives after
+its next bind.
+
 The mock can also misbehave, to test how your application copes:
 
 ```rust
