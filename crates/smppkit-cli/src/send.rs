@@ -12,7 +12,6 @@ use smppkit::codec::{
     SmppVersion, SubmitSm, npi, ton,
 };
 use smppkit::receipt::DeliveryReceipt;
-use smppkit::text::Encoding;
 
 /// How long to wait for a response, then for the receipts.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -82,18 +81,16 @@ async fn broadcast(
     area: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (source_addr_ton, source_addr_npi) = source_ton_npi(&message.from);
-    let encoding = Encoding::for_text(&message.text);
-    let payload = encoding.encode(&message.text).unwrap_or_default();
     let request = BroadcastSm {
         source_addr_ton,
         source_addr_npi,
-        data_coding: encoding.data_coding(),
         ..BroadcastSm::new(
             &message.from,
             BroadcastArea::name(area),
             BroadcastContentType::INDEX,
-            payload,
+            "",
         )
+        .text(&message.text)
     };
     let resp = session.broadcast(request).await?;
     println!("broadcast  message_id={:?}", resp.message_id);
@@ -339,12 +336,7 @@ mod tests {
         let sent = &broadcasts[0].broadcast;
         assert_eq!(sent.areas(), [BroadcastArea::name("Paris")]);
         assert_eq!((sent.source_addr_ton, sent.source_addr_npi), (3, 0));
-        assert_eq!(
-            Encoding::from_data_coding(sent.data_coding)
-                .unwrap()
-                .decode(sent.content()),
-            "ê"
-        );
+        assert_eq!(sent.decode_text().unwrap(), "ê");
 
         // An SMSC that says it is older gets nothing.
         let smsc = MockSmsc::start_v34().await;

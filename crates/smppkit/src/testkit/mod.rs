@@ -52,9 +52,9 @@ use tokio::time::sleep;
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
 use crate::codec::{
-    BindResp, BroadcastSm, BroadcastSmResp, CommandStatus, DataCoding, DataSm, DataSmResp,
-    DecodeError, EncodeError, EsmClass, HeaderOnlyBody, MAX_PDU_LEN, Pdu, QueryBroadcastSmResp,
-    SmppVersion, SubmitSm, SubmitSmResp, Tlv,
+    BindResp, BroadcastSm, BroadcastSmResp, CancelBroadcastSm, CommandStatus, DataCoding, DataSm,
+    DataSmResp, DecodeError, EncodeError, EsmClass, HeaderOnlyBody, MAX_PDU_LEN, Pdu,
+    QueryBroadcastSmResp, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
 use crate::privacy::mask_receipt_text;
 use crate::receipt::{MessageState, format_date};
@@ -113,8 +113,8 @@ pub struct SubmittedBroadcast {
 }
 
 impl SubmittedBroadcast {
-    /// Whether a query or a cancellation is about this broadcast: same
-    /// `message_id`, or same `user_message_reference` without one, and same source
+    /// Whether a query or a cancellation names this broadcast: same `message_id`, or
+    /// same `user_message_reference` without one, and same source
     /// address.
     fn matches(&self, message_id: &str, source: (u8, u8, &str), tlvs: &[Tlv]) -> bool {
         let sm = &self.broadcast;
@@ -124,7 +124,26 @@ impl SubmittedBroadcast {
         } else {
             self.message_id == message_id
         };
-        found && source == (sm.source_addr_ton, sm.source_addr_npi, &sm.source_addr)
+        found && self.is_from(source)
+    }
+
+    fn is_from(&self, source: (u8, u8, &str)) -> bool {
+        let sm = &self.broadcast;
+        source == (sm.source_addr_ton, sm.source_addr_npi, &sm.source_addr)
+    }
+
+    /// Whether a cancellation that names no broadcast is about this one (SMPP 5.0
+    /// §4.6.2).
+    fn is_in_group(&self, cancel: &CancelBroadcastSm) -> bool {
+        let sm = &self.broadcast;
+        let content_type = cancel
+            .tlvs
+            .iter()
+            .find(|t| t.tag == Tlv::BROADCAST_CONTENT_TYPE);
+        !self.cancelled
+            && self.is_from(cancel_source(cancel))
+            && (cancel.service_type.is_empty() || cancel.service_type == sm.service_type)
+            && content_type.is_none_or(|t| sm.tlv_value(t.tag) == Some(&t.value))
     }
 
     /// The answer to a query: the message is on air in every cell.
@@ -362,8 +381,8 @@ impl MockState {
         message_id
     }
 
-    /// The broadcast that a query or a cancellation is about, if the same ESME sent
-    /// it.
+    /// The broadcast that a query or a cancellation names, if the same ESME sent it. The
+    /// latest one if a reference was used twice (SMPP 5.0 §4.6.1).
     fn find_broadcast(
         &mut self,
         conn_id: u64,
@@ -374,7 +393,30 @@ impl MockState {
         let system_id = self.system_id_of(conn_id);
         self.broadcasts
             .iter_mut()
+            .rev()
             .find(|b| b.system_id == system_id && b.matches(message_id, source, tlvs))
+    }
+
+    /// Cancels the broadcasts that a request is about. `false` if there is none.
+    fn cancel_broadcasts(&mut self, conn_id: u64, cancel: &CancelBroadcastSm) -> bool {
+        let has_reference = cancel
+            .tlvs
+            .iter()
+            .any(|t| t.tag == Tlv::USER_MESSAGE_REFERENCE);
+        if !cancel.message_id.is_empty() || has_reference {
+            let source = cancel_source(cancel);
+            let found = self.find_broadcast(conn_id, &cancel.message_id, source, &cancel.tlvs);
+            return found.map(|b| b.cancelled = true).is_some();
+        }
+        let system_id = self.system_id_of(conn_id);
+        let mut any = false;
+        for broadcast in &mut self.broadcasts {
+            if broadcast.system_id == system_id && broadcast.is_in_group(cancel) {
+                broadcast.cancelled = true;
+                any = true;
+            }
+        }
+        any
     }
 
     /// Records a message that is accepted, and returns its new `message_id`.
@@ -553,7 +595,12 @@ impl MockSmsc {
     /// The mock answers `query_broadcast_sm` and `cancel_broadcast_sm` by itself. A
     /// broadcast is on air (`ENROUTE`) in all its areas until it is cancelled
     /// (`DELETED`). It is found by its `message_id`, or by its
-    /// `user_message_reference`, for the ESME that sent it.
+    /// `user_message_reference`, for the ESME that sent it. A cancellation without any
+    /// of them is for all the broadcasts of its source address.
+    ///
+    /// A broadcast without one of its mandatory TLVs is refused with
+    /// `ESME_RMISSINGOPTPARAM`. `replace_if_present_flag` is ignored: a replacement is
+    /// one more broadcast.
     pub fn broadcasts(&self) -> Vec<SubmittedBroadcast> {
         self.state.lock().unwrap().broadcasts.clone()
     }
@@ -922,6 +969,9 @@ fn accept(
             message_id: s.record(conn_id, data.into(), true),
             tlvs: vec![],
         }),
+        Pdu::BroadcastSm(ref broadcast) if misses_a_tlv(broadcast) => {
+            return refusal(&pdu, CommandStatus::ESME_RMISSINGOPTPARAM);
+        }
         Pdu::BroadcastSm(broadcast) => Pdu::BroadcastSmResp(BroadcastSmResp {
             message_id: s.record_broadcast(conn_id, broadcast),
             tlvs: vec![],
@@ -934,10 +984,8 @@ fn accept(
             }
         }
         Pdu::CancelBroadcastSm(ref c) => {
-            let source = (c.source_addr_ton, c.source_addr_npi, &*c.source_addr);
-            match s.find_broadcast(conn_id, &c.message_id, source, &c.tlvs) {
-                Some(broadcast) => broadcast.cancelled = true,
-                None => return refusal(&pdu, CommandStatus::ESME_RBCASTCANCELFAIL),
+            if !s.cancel_broadcasts(conn_id, c) {
+                return refusal(&pdu, CommandStatus::ESME_RBCASTCANCELFAIL);
             }
             Pdu::CancelBroadcastSmResp(HeaderOnlyBody)
         }
@@ -998,6 +1046,28 @@ fn data_sm_receipt(message_id: &str, deliver: SubmitSm) -> DataSm {
         ],
         ..DataSm::new(deliver.source_addr, deliver.destination_addr, "")
     }
+}
+
+fn cancel_source(cancel: &CancelBroadcastSm) -> (u8, u8, &str) {
+    (
+        cancel.source_addr_ton,
+        cancel.source_addr_npi,
+        &cancel.source_addr,
+    )
+}
+
+/// Whether a mandatory TLV is missing (SMPP 5.0 §4.4.1.1). An immediate broadcast,
+/// `priority_flag` 1, has no `broadcast_rep_num` (§4.8.4.13).
+fn misses_a_tlv(broadcast: &BroadcastSm) -> bool {
+    [
+        Tlv::BROADCAST_AREA_IDENTIFIER,
+        Tlv::BROADCAST_CONTENT_TYPE,
+        Tlv::BROADCAST_REP_NUM,
+        Tlv::BROADCAST_FREQUENCY_INTERVAL,
+    ]
+    .into_iter()
+    .filter(|&tag| broadcast.priority_flag != 1 || tag != Tlv::BROADCAST_REP_NUM)
+    .any(|tag| broadcast.tlv_value(tag).is_none())
 }
 
 /// At most 8 characters on a 3.3 session (§3.4).

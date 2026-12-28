@@ -198,7 +198,8 @@ pub trait Handler: Send + Sync + 'static {
     /// Accepts or refuses a message for all the phones of an area (`broadcast_sm`,
     /// SMPP 5.0 §4.4.1). Returns its `message_id`, as [`Handler::submit`] does.
     ///
-    /// Only called for an SMPP 5.0 ESME. By default, refuses with
+    /// Its mandatory TLVs can be missing: check them, and answer
+    /// `ESME_RMISSINGOPTPARAM`. Only called for an SMPP 5.0 ESME. By default, refuses with
     /// `ESME_RINVCMDID`.
     fn broadcast(
         &self,
