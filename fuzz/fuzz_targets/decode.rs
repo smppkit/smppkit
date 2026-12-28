@@ -18,10 +18,17 @@ fuzz_target!(|data: &[u8]| {
         match Pdu::decode(buf) {
             Ok((pdu, sequence_number, status)) => {
                 check_round_trip(&pdu, sequence_number, status);
+                pdu.congestion_state();
                 match pdu {
                     Pdu::SubmitSm(sm) | Pdu::DeliverSm(sm) => read_message(sm, &mut reassembler),
                     Pdu::DataSm(sm) => read_message(sm.into(), &mut reassembler),
                     Pdu::QuerySmResp(resp) => drop(resp.state()),
+                    Pdu::BroadcastSm(sm) => {
+                        drop(sm.areas());
+                        let _ = (sm.content_type(), sm.rep_num(), sm.frequency_interval());
+                    }
+                    Pdu::BroadcastSmResp(resp) => drop(resp.failed_areas()),
+                    Pdu::QueryBroadcastSmResp(resp) => drop((resp.state(), resp.areas())),
                     _ => {}
                 }
             }

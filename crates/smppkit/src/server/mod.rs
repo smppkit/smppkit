@@ -132,8 +132,9 @@ use tokio_rustls::{
 };
 
 use crate::codec::{
-    BindBody, BindResp, CommandStatus, DEFAULT_MAX_PDU_LEN, DataSm, DisplayTag, EncodeError,
-    MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, Tlv,
+    BindBody, BindResp, BroadcastSm, CancelBroadcastSm, CommandStatus, DEFAULT_MAX_PDU_LEN, DataSm,
+    DisplayTag, EncodeError, MAX_PDU_LEN, Pdu, QueryBroadcastSm, QueryBroadcastSmResp, SmppVersion,
+    SubmitSm, Tlv,
 };
 use crate::session::{Link, RequestError};
 
@@ -154,7 +155,8 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// sessions, and for the requests of one session up to [`Server::window`].
 ///
 /// An error is a [`CommandStatus`], sent to the ESME as is. A panic is answered
-/// with `ESME_RSYSERR`.
+/// with `ESME_RSYSERR`. A status that only exists in SMPP 5.0 is sent to an older ESME
+/// as `ESME_RSUBMITFAIL`, or `ESME_RBINDFAIL` for a bind.
 pub trait Handler: Send + Sync + 'static {
     /// Accepts or refuses an ESME that binds, and sets the limits of its account:
     /// `Ok(Limits::new())` for none.
@@ -191,6 +193,59 @@ pub trait Handler: Send + Sync + 'static {
         message: DataSm,
     ) -> impl Future<Output = Result<String, CommandStatus>> + Send {
         self.submit(session, message.into())
+    }
+
+    /// Accepts or refuses a message for all the phones of an area (`broadcast_sm`,
+    /// SMPP 5.0 §4.4.1). Returns its `message_id`, as [`Handler::submit`] does.
+    ///
+    /// Only called for an SMPP 5.0 ESME. By default, refuses with
+    /// `ESME_RINVCMDID`.
+    fn broadcast(
+        &self,
+        session: &Session,
+        message: BroadcastSm,
+    ) -> impl Future<Output = Result<String, CommandStatus>> + Send {
+        let _ = (session, message);
+        async { Err(CommandStatus::ESME_RINVCMDID) }
+    }
+
+    /// Gives the state of a broadcast (`query_broadcast_sm`, SMPP 5.0 §4.6.1). By
+    /// default, refuses with `ESME_RINVCMDID`.
+    ///
+    /// Usual error: `ESME_RBCASTQUERYFAIL`. The ESME must be the one that sent the
+    /// broadcast: check it.
+    fn query_broadcast(
+        &self,
+        session: &Session,
+        query: QueryBroadcastSm,
+    ) -> impl Future<Output = Result<QueryBroadcastSmResp, CommandStatus>> + Send {
+        let _ = (session, query);
+        async { Err(CommandStatus::ESME_RINVCMDID) }
+    }
+
+    /// Stops a broadcast (`cancel_broadcast_sm`, SMPP 5.0 §4.6.2). By default,
+    /// refuses with `ESME_RINVCMDID`.
+    ///
+    /// Usual error: `ESME_RBCASTCANCELFAIL`. The ESME must be the one that sent the
+    /// broadcast: check it.
+    fn cancel_broadcast(
+        &self,
+        session: &Session,
+        cancel: CancelBroadcastSm,
+    ) -> impl Future<Output = Result<(), CommandStatus>> + Send {
+        let _ = (session, cancel);
+        async { Err(CommandStatus::ESME_RINVCMDID) }
+    }
+
+    /// Load of your SMSC, from 0 (idle) to 100 (congested), so that the ESME can
+    /// slow down before you refuse its messages. By default, `None`: not given.
+    ///
+    /// Called after each message of an SMPP 5.0 ESME, to add `congestion_state` to
+    /// the response (SMPP 5.0 §4.8.4.18): it must be quick. A value above 100 counts
+    /// as 100.
+    fn congestion_state(&self, session: &Session) -> Option<u8> {
+        let _ = session;
+        None
     }
 
     /// Called when a session is bound and ready. By default, does nothing.
@@ -538,12 +593,13 @@ impl Session {
         }
     }
 
-    /// Same with a `data_sm` (§4.7), which needs a 3.4 session. See
+    /// Same with a `data_sm` (§4.7), which needs a session in 3.4 or later. See
     /// [`ServerHandle::deliver_data`].
     pub async fn deliver_data(&self, message: DataSm) -> Result<(), DeliverError> {
         if !self.can_take_data() {
             return Err(DeliverError::NoReceiver);
         }
+        self.link().check_tlvs(&message.tlvs)?;
         let request = Pdu::DataSm(message);
         match self.link().request_in_window(&request).await? {
             (Pdu::DataSmResp(_), CommandStatus::ESME_ROK) => Ok(()),
@@ -593,9 +649,10 @@ pub enum DeliverError {
     /// The message cannot be encoded, for example because an address is too long.
     /// Nothing was sent.
     Encode(EncodeError),
-    /// The message has a TLV, but the ESME only speaks SMPP 3.3. Nothing was sent.
+    /// The message has a TLV that the ESME does not support: any of them in 3.3,
+    /// those of SMPP 5.0 in 3.4. Nothing was sent.
     TlvNotSupported {
-        /// Tag of the first TLV in the message.
+        /// Tag of the first TLV that is not supported.
         tag: u16,
     },
 }
@@ -611,8 +668,9 @@ impl fmt::Display for DeliverError {
             Self::Encode(e) => write!(f, "encode error: {e}"),
             Self::TlvNotSupported { tag } => write!(
                 f,
-                "TLV {} cannot be sent: the ESME did not announce SMPP 3.4",
-                DisplayTag(*tag)
+                "TLV {} cannot be sent: the ESME did not announce SMPP {}",
+                DisplayTag(*tag),
+                SmppVersion::required_by(*tag)
             ),
         }
     }
@@ -919,7 +977,7 @@ impl ServerHandle {
             .await
     }
 
-    /// Same with a `data_sm` (§4.7). Only goes to an SMPP 3.4 session.
+    /// Same with a `data_sm` (§4.7). Only goes to a session in SMPP 3.4 or later.
     pub async fn deliver_data(&self, system_id: &str, message: DataSm) -> Result<(), DeliverError> {
         let session = self.sessions.pick(system_id, Session::can_take_data);
         session

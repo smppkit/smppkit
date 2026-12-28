@@ -592,6 +592,7 @@ async fn receive(s: &mut TcpStream, status: CommandStatus) -> String {
     };
     let resp = Pdu::DeliverSmResp(DeliverSmResp {
         message_id: String::new(),
+        tlvs: vec![],
     });
     send_pdu(s, resp, seq, status).await;
     sm.delivery_receipt().unwrap().message_id
@@ -910,6 +911,7 @@ async fn deliver_sm_resp_must_match_a_deliver_sm() {
     let resp = || {
         Pdu::DeliverSmResp(DeliverSmResp {
             message_id: String::new(),
+            tlvs: vec![],
         })
     };
     // Wrong number, right one, right one again.

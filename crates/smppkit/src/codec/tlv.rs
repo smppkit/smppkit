@@ -23,8 +23,8 @@ macro_rules! tags {
         impl Tlv {
             $($(#[$doc])* pub const $name: u16 = $value;)*
 
-            /// Name of a tag in the SMPP 3.4 spec, for example `message_payload`, or
-            /// `None` for a tag it does not define (SMPP 5.0 or vendor-specific).
+            /// Name of a tag in the SMPP spec, for example `message_payload`, or
+            /// `None` for a tag it does not define, such as a vendor-specific one.
             pub fn tag_name(tag: u16) -> Option<&'static str> {
                 match tag {
                     $($value => Some($spec_name),)*
@@ -124,6 +124,47 @@ tags! {
     ITS_SESSION_INFO = 0x1383, "its_session_info";
     /// Tag of `ussd_service_op`: USSD service operation (§5.3.2.44).
     USSD_SERVICE_OP = 0x0501, "ussd_service_op";
+    /// Tag of `congestion_state`: load of the peer that answers (SMPP 5.0 §4.8.4.18).
+    CONGESTION_STATE = 0x0428, "congestion_state";
+    /// Tag of `broadcast_channel_indicator`: basic or extended broadcast channel (SMPP 5.0 §4.8.4.7).
+    BROADCAST_CHANNEL_INDICATOR = 0x0600, "broadcast_channel_indicator";
+    /// Tag of `broadcast_content_type`: kind of content (SMPP 5.0 §4.8.4.8).
+    BROADCAST_CONTENT_TYPE = 0x0601, "broadcast_content_type";
+    /// Tag of `broadcast_content_type_info`: more about the kind of content (SMPP 5.0 §4.8.4.6).
+    BROADCAST_CONTENT_TYPE_INFO = 0x0602, "broadcast_content_type_info";
+    /// Tag of `broadcast_message_class`: class of the message on the phone (SMPP 5.0 §4.8.4.12).
+    BROADCAST_MESSAGE_CLASS = 0x0603, "broadcast_message_class";
+    /// Tag of `broadcast_rep_num`: how many times to broadcast (SMPP 5.0 §4.8.4.13).
+    BROADCAST_REP_NUM = 0x0604, "broadcast_rep_num";
+    /// Tag of `broadcast_frequency_interval`: time between two broadcasts (SMPP 5.0 §4.8.4.11).
+    BROADCAST_FREQUENCY_INTERVAL = 0x0605, "broadcast_frequency_interval";
+    /// Tag of `broadcast_area_identifier`: area of a broadcast. Also
+    /// `failed_broadcast_area_identifier`, in a `broadcast_sm_resp` (SMPP 5.0 §4.8.4.4).
+    BROADCAST_AREA_IDENTIFIER = 0x0606, "broadcast_area_identifier";
+    /// Tag of `broadcast_error_status`: why an area failed (SMPP 5.0 §4.8.4.10).
+    BROADCAST_ERROR_STATUS = 0x0607, "broadcast_error_status";
+    /// Tag of `broadcast_area_success`: percentage of the cells of an area that accepted the message (SMPP 5.0 §4.8.4.5).
+    BROADCAST_AREA_SUCCESS = 0x0608, "broadcast_area_success";
+    /// Tag of `broadcast_end_time`: when the broadcast ended (SMPP 5.0 §4.8.4.9).
+    BROADCAST_END_TIME = 0x0609, "broadcast_end_time";
+    /// Tag of `broadcast_service_group`: group of phones to reach (SMPP 5.0 §4.8.4.14).
+    BROADCAST_SERVICE_GROUP = 0x060A, "broadcast_service_group";
+    /// Tag of `billing_identification`: billing information for the SMSC (SMPP 5.0 §4.8.4.3).
+    BILLING_IDENTIFICATION = 0x060B, "billing_identification";
+    /// Tag of `source_network_id`: network of the source (SMPP 5.0 §4.8.4.56).
+    SOURCE_NETWORK_ID = 0x060D, "source_network_id";
+    /// Tag of `dest_network_id`: network of the destination (SMPP 5.0 §4.8.4.25).
+    DEST_NETWORK_ID = 0x060E, "dest_network_id";
+    /// Tag of `source_node_id`: node of the source (SMPP 5.0 §4.8.4.58).
+    SOURCE_NODE_ID = 0x060F, "source_node_id";
+    /// Tag of `dest_node_id`: node of the destination (SMPP 5.0 §4.8.4.27).
+    DEST_NODE_ID = 0x0610, "dest_node_id";
+    /// Tag of `dest_addr_np_resolution`: whether number portability was checked (SMPP 5.0 §4.8.4.22).
+    DEST_ADDR_NP_RESOLUTION = 0x0611, "dest_addr_np_resolution";
+    /// Tag of `dest_addr_np_information`: number portability information (SMPP 5.0 §4.8.4.21).
+    DEST_ADDR_NP_INFORMATION = 0x0612, "dest_addr_np_information";
+    /// Tag of `dest_addr_np_country`: country of the operator of the destination (SMPP 5.0 §4.8.4.20).
+    DEST_ADDR_NP_COUNTRY = 0x0613, "dest_addr_np_country";
 }
 
 /// Displays a tag with its name when it has one: `0x0424 (message_payload)`.
@@ -209,6 +250,27 @@ impl Tlv {
             value: vec![version.interface_version()],
         }
     }
+
+    /// `congestion_state` (SMPP 5.0 §4.8.4.18): load of the peer that answers, from
+    /// 0 (idle) to 100 (congested). Best kept from 80 to 90. Only for a 5.0 peer.
+    pub fn congestion_state(percentage: u8) -> Self {
+        Self {
+            tag: Self::CONGESTION_STATE,
+            value: vec![percentage],
+        }
+    }
+}
+
+/// Values of all the TLVs with this tag.
+pub(super) fn values(tlvs: &[Tlv], tag: u16) -> impl Iterator<Item = &[u8]> {
+    tlvs.iter()
+        .filter(move |tlv| tlv.tag == tag)
+        .map(|tlv| tlv.value.as_slice())
+}
+
+/// Value of the `congestion_state` TLV.
+pub(super) fn congestion_state(tlvs: &[Tlv]) -> Option<u8> {
+    values(tlvs, Tlv::CONGESTION_STATE).next()?.first().copied()
 }
 
 impl Tlv {
@@ -391,11 +453,13 @@ mod tests {
             (0x0005, "dest_addr_subunit"),
             (0x0424, "message_payload"),
             (0x1383, "its_session_info"),
+            (0x0428, "congestion_state"),
+            (0x0613, "dest_addr_np_country"),
         ] {
             assert_eq!(Tlv::tag_name(tag), Some(name));
         }
-        // SMPP 5.0 (congestion_state), then vendor-specific (0x1400 to 0x3FFF).
-        assert_eq!(Tlv::tag_name(0x0428), None);
+        // Skipped by SMPP 5.0, then vendor-specific (0x1400 to 0x3FFF).
+        assert_eq!(Tlv::tag_name(0x060C), None);
         assert_eq!(Tlv::tag_name(0x1400), None);
     }
 

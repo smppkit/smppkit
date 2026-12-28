@@ -282,6 +282,7 @@ async fn receipt_needs_the_right_response() {
 
     let wrong = Pdu::DeliverSmResp(DeliverSmResp {
         message_id: String::new(),
+        tlvs: vec![],
     });
     let (pdu, got, _) = esme.exchange(wrong, seq).await;
     assert!(matches!(pdu, Pdu::GenericNack(_)));

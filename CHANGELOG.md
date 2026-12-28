@@ -20,6 +20,18 @@
 - `MessageState::from_code` and `MessageState::code` convert a state from and to its number (#45).
 - `DeliveryReceipt::new`, `to_text` and `to_deliver_sm` create a receipt, and `receipt::format_date` its dates (#101).
 - `Pdu::command_id` gives the `command_id` of any PDU (#100).
+- SMPP 5.0: `Client::version(SmppVersion::V5_0)` asks for it. The session is in the lower version of both sides, and nothing of 5.0 is sent to an older peer. 3.4 stays the default (#50).
+- Broadcast to an area, in SMPP 5.0: `Session::broadcast`, `query_broadcast` and `cancel_broadcast` in the client, the same methods in `server::Handler`. In the codec: `BroadcastSm`, `QueryBroadcastSm`, `CancelBroadcastSm` and their responses (#50).
+- `congestion_state`, in SMPP 5.0: `Session::congestion_state` gives the load of the SMSC, and above 90 the client slows down, up to `Client::throttle_pause` per response. `server::Handler::congestion_state` sends it (#50).
+- The error codes, TLV tags and message states of SMPP 5.0 have a named constant. `SmppVersion::supports_tlv` tells if a TLV can go to a peer (#50).
+- Mock SMSC: `broadcasts`, `on_broadcast`, `congestion_state`, and `start_v34` for an SMSC without SMPP 5.0 (#50).
+- Command line: `smppkit send --broadcast-area` and `--smpp-version`, `congestion` in the mock, and `broadcast_sm` in its script (#50).
+- `Encoding::encode` encodes a text without splitting it (#50).
+- **Breaking**: `SubmitSmResp`, `DeliverSmResp`, `SubmitMultiResp` and `ReplaceSm` have a new field `tlvs`, for the TLVs that SMPP 5.0 allows there. Before, they were ignored. To update your code, add `tlvs: vec![]` (#50).
+- **Breaking**: `Pdu` and `CommandId` have new variants for the broadcast PDUs: a `match` without a `_` arm needs them (#50).
+- **Breaking**: an ESME that binds to the mock SMSC with `interface_version` `0x50` now gets a 5.0 session instead of 3.4 (#50).
+- **Breaking**: a TLV that only exists in SMPP 5.0, such as `billing_identification`, is refused with `TlvNotSupported` on a 3.4 session (#50).
+- **Breaking**: `MessageState::from_code` gives `Scheduled` for 0 and `Skipped` for 9, instead of `Other` (#50).
 - Internal: the decoder is fuzzed, every week in CI and by hand with `cargo fuzz` (#12).
 
 ## 0.1.0 - 2026-12-28

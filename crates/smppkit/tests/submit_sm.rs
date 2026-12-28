@@ -245,15 +245,22 @@ const SUBMIT_SM_RESP_WITH_TLV: [u8; 28] = [
     0x4F, 0x4B, // value  = "OK"
 ];
 
-/// Not allowed in 3.4, but 5.0 SMSCs send some: ignored (§3.3), and never sent
-/// back on encode.
+/// Only in SMPP 5.0 (its §4.2.5). Some 3.4 SMSCs send them too.
 #[test]
-fn submit_sm_resp_ignores_tlvs() {
+fn submit_sm_resp_keeps_tlvs() {
     let pdu = SubmitSmResp::decode_body(&SUBMIT_SM_RESP_WITH_TLV[16..]).unwrap();
     assert_eq!(pdu.message_id, "msgid");
+    assert_eq!(
+        pdu.tlvs,
+        [Tlv {
+            tag: Tlv::ADDITIONAL_STATUS_INFO_TEXT,
+            value: b"OK".to_vec(),
+        }]
+    );
+    assert_eq!(pdu.congestion_state(), None);
     let mut out = Vec::new();
     pdu.encode(1, CommandStatus::ESME_ROK, &mut out).unwrap();
-    assert_eq!(&out[16..], b"msgid\0");
+    assert_eq!(out, SUBMIT_SM_RESP_WITH_TLV);
 }
 
 /// `submit_sm` does have optional parameters: they are kept.

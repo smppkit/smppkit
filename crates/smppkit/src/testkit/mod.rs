@@ -7,7 +7,7 @@
 //!
 //! To test how the application reacts to failures, script the answers with
 //! [`MockSmsc::on_submit`], [`MockSmsc::on_bind`], [`MockSmsc::on_enquire_link`]
-//! and [`MockSmsc::on_unbind`]: error status, delay, no answer, disconnection.
+//! and the other `on_*` methods: error status, delay, no answer, disconnection.
 //!
 #![cfg_attr(feature = "client", doc = "```")]
 #![cfg_attr(not(feature = "client"), doc = "```ignore")]
@@ -52,11 +52,12 @@ use tokio::time::sleep;
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
 use crate::codec::{
-    BindResp, CommandStatus, DataCoding, DataSm, DataSmResp, DecodeError, EncodeError, EsmClass,
-    HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
+    BindResp, BroadcastSm, BroadcastSmResp, CommandStatus, DataCoding, DataSm, DataSmResp,
+    DecodeError, EncodeError, EsmClass, HeaderOnlyBody, MAX_PDU_LEN, Pdu, QueryBroadcastSmResp,
+    SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
 use crate::privacy::mask_receipt_text;
-use crate::receipt::format_date;
+use crate::receipt::{MessageState, format_date};
 use crate::session::{Incoming, encode_pdu, read_pdu};
 
 use receipts::ReceiptQueue;
@@ -96,6 +97,53 @@ pub struct SubmittedMessage {
     pub short_message: Vec<u8>,
     /// When the mock received it, as `YYMMDDhhmm` in UTC.
     pub submit_date: String,
+}
+
+/// A `broadcast_sm` recorded by the mock SMSC.
+#[derive(Debug, Clone)]
+pub struct SubmittedBroadcast {
+    /// SMSC-assigned message identifier, given in the response.
+    pub message_id: String,
+    /// `system_id` of the ESME that submitted it, from its bind request.
+    pub system_id: String,
+    /// The message, as received.
+    pub broadcast: BroadcastSm,
+    /// Whether the ESME cancelled it.
+    pub cancelled: bool,
+}
+
+impl SubmittedBroadcast {
+    /// Whether a query or a cancellation is about this broadcast: same
+    /// `message_id`, or same `user_message_reference` without one, and same source
+    /// address.
+    fn matches(&self, message_id: &str, source: (u8, u8, &str), tlvs: &[Tlv]) -> bool {
+        let sm = &self.broadcast;
+        let found = if message_id.is_empty() {
+            let reference = tlvs.iter().find(|t| t.tag == Tlv::USER_MESSAGE_REFERENCE);
+            reference.is_some_and(|t| sm.tlv_value(t.tag) == Some(&t.value))
+        } else {
+            self.message_id == message_id
+        };
+        found && source == (sm.source_addr_ton, sm.source_addr_npi, &sm.source_addr)
+    }
+
+    /// The answer to a query: the message is on air in every cell.
+    fn status(&self) -> QueryBroadcastSmResp {
+        let state = if self.cancelled {
+            MessageState::Deleted
+        } else {
+            MessageState::Enroute
+        };
+        let areas = self.broadcast.areas();
+        QueryBroadcastSmResp {
+            message_id: self.message_id.clone(),
+            tlvs: Tlv::message_state(&state)
+                .into_iter()
+                .chain(areas.iter().map(Tlv::broadcast_area_identifier))
+                .chain(areas.iter().map(|_| Tlv::broadcast_area_success(Some(100))))
+                .collect(),
+        }
+    }
 }
 
 /// Errors returned by [`MockSmsc`] operations.
@@ -253,6 +301,8 @@ struct Session {
 struct MockState {
     version: SmppVersion,
     submitted: Vec<SubmittedMessage>,
+    broadcasts: Vec<SubmittedBroadcast>,
+    congestion: Option<u8>,
     next_message_id: u32,
     receipts: ReceiptQueue,
     /// Active sessions keyed by connection ID. Multiple connections may be
@@ -288,14 +338,48 @@ impl MockState {
             .map_or(self.version, |s| s.version)
     }
 
-    /// Records a message that is accepted, and returns its new `message_id`.
-    fn record(&mut self, conn_id: u64, sm: SubmitSm, data_sm: bool) -> String {
-        let system_id = self
-            .sessions
+    fn system_id_of(&self, conn_id: u64) -> String {
+        self.sessions
             .get(&conn_id)
-            .map_or(String::new(), |s| s.system_id.clone());
+            .map_or(String::new(), |s| s.system_id.clone())
+    }
+
+    fn next_message_id(&mut self, conn_id: u64) -> String {
         let message_id = message_id(self.next_message_id, self.version_of(conn_id));
         self.next_message_id += 1;
+        message_id
+    }
+
+    /// Records a broadcast that is accepted, and returns its new `message_id`.
+    fn record_broadcast(&mut self, conn_id: u64, broadcast: BroadcastSm) -> String {
+        let (message_id, system_id) = (self.next_message_id(conn_id), self.system_id_of(conn_id));
+        self.broadcasts.push(SubmittedBroadcast {
+            message_id: message_id.clone(),
+            system_id,
+            broadcast,
+            cancelled: false,
+        });
+        message_id
+    }
+
+    /// The broadcast that a query or a cancellation is about, if the same ESME sent
+    /// it.
+    fn find_broadcast(
+        &mut self,
+        conn_id: u64,
+        message_id: &str,
+        source: (u8, u8, &str),
+        tlvs: &[Tlv],
+    ) -> Option<&mut SubmittedBroadcast> {
+        let system_id = self.system_id_of(conn_id);
+        self.broadcasts
+            .iter_mut()
+            .find(|b| b.system_id == system_id && b.matches(message_id, source, tlvs))
+    }
+
+    /// Records a message that is accepted, and returns its new `message_id`.
+    fn record(&mut self, conn_id: u64, sm: SubmitSm, data_sm: bool) -> String {
+        let (message_id, system_id) = (self.next_message_id(conn_id), self.system_id_of(conn_id));
         let short_message = if data_sm {
             sm.content().to_vec()
         } else {
@@ -332,7 +416,8 @@ impl MockState {
 ///
 /// Accepts `bind_transmitter`, `bind_receiver`, and `bind_transceiver` and
 /// enforces SMPP 3.4 session rules (§2.1):
-/// - TX sessions send messages (`submit_sm`, `data_sm`) but receive nothing.
+/// - TX sessions send messages (`submit_sm`, `data_sm`, and in SMPP 5.0
+///   `broadcast_sm`) but receive nothing.
 /// - RX sessions receive receipts (`deliver_sm`, `data_sm`) but may not send
 ///   messages.
 /// - TRX sessions do both.
@@ -340,6 +425,10 @@ impl MockState {
 /// Automatically answers each message with an incrementing `message_id` and
 /// answers `enquire_link`, unless scripted otherwise, see [`MockRule`]. Use
 /// [`MockSmsc::deliver_receipt`] to push a delivery receipt to the bound ESME.
+///
+/// It speaks SMPP 5.0, 3.4 and 3.3: each session is in the version that the ESME
+/// asks for. See [`MockSmsc::start_v34`] and [`MockSmsc::start_v33`] for an older
+/// SMSC.
 pub struct MockSmsc {
     addr: SocketAddr,
     state: Arc<Mutex<MockState>>,
@@ -358,7 +447,17 @@ impl MockSmsc {
     ///
     /// Returns an error if the address cannot be bound.
     pub async fn start_on<A: ToSocketAddrs>(addr: A) -> std::io::Result<Self> {
-        Self::start_with(addr, SmppVersion::V3_4, Transport::Tcp).await
+        Self::start_with(addr, SmppVersion::V5_0, Transport::Tcp).await
+    }
+
+    /// Starts a mock SMSC that does not know SMPP 5.0, on a random localhost port.
+    ///
+    /// An ESME that asks for SMPP 5.0 gets a 3.4 session, and the broadcast requests
+    /// are unknown commands.
+    pub async fn start_v34() -> Self {
+        Self::start_with("127.0.0.1:0", SmppVersion::V3_4, Transport::Tcp)
+            .await
+            .expect("mock SMSC: bind failed")
     }
 
     /// Starts a mock SMSC that only speaks SMPP 3.3, on a random localhost port.
@@ -386,7 +485,7 @@ impl MockSmsc {
         addr: A,
         config: Arc<ServerConfig>,
     ) -> std::io::Result<Self> {
-        Self::start_with(addr, SmppVersion::V3_4, Transport::Tls(config.into())).await
+        Self::start_with(addr, SmppVersion::V5_0, Transport::Tls(config.into())).await
     }
 
     async fn start_with<A: ToSocketAddrs>(
@@ -399,6 +498,8 @@ impl MockSmsc {
         let state = Arc::new(Mutex::new(MockState {
             version,
             submitted: Vec::new(),
+            broadcasts: Vec::new(),
+            congestion: None,
             next_message_id: 1,
             receipts: ReceiptQueue::default(),
             sessions: BTreeMap::new(),
@@ -445,6 +546,25 @@ impl MockSmsc {
     /// is not one of them.
     pub fn submitted(&self) -> Vec<SubmittedMessage> {
         self.state.lock().unwrap().submitted.clone()
+    }
+
+    /// Returns all broadcasts accepted so far, cancelled ones included.
+    ///
+    /// The mock answers `query_broadcast_sm` and `cancel_broadcast_sm` by itself. A
+    /// broadcast is on air (`ENROUTE`) in all its areas until it is cancelled
+    /// (`DELETED`). It is found by its `message_id`, or by its
+    /// `user_message_reference`, for the ESME that sent it.
+    pub fn broadcasts(&self) -> Vec<SubmittedBroadcast> {
+        self.state.lock().unwrap().broadcasts.clone()
+    }
+
+    /// Adds `congestion_state` to the next responses to messages, on SMPP 5.0
+    /// sessions: from 0 (idle) to 100 (congested), see
+    /// [`Tlv::congestion_state`]. `None`, the default, stops.
+    ///
+    /// This is only what the mock says: it still accepts every message.
+    pub fn congestion_state(&self, percentage: impl Into<Option<u8>>) {
+        self.state.lock().unwrap().congestion = percentage.into();
     }
 
     /// With `true`, the next receipts carry `text:XXXXX` instead of the start of
@@ -664,11 +784,13 @@ async fn read_loop<R: AsyncRead + Unpin>(
             sleep(step.delay).await;
         }
         let command = match step.action {
-            Action::Reply(status) if !status.is_ok() => Some(send(refusal(&pdu, status))),
+            Action::Reply(status) if !status.is_ok() => {
+                Some(send(with_congestion(refusal(&pdu, status), state, conn_id)))
+            }
             action => {
-                let response = accept(pdu, &mut bind_kind, state, &tx, conn_id);
+                let answer = accept(pdu, &mut bind_kind, state, &tx, conn_id);
                 match action {
-                    Action::Reply(status) => Some(send((response, status))),
+                    Action::Reply(_) => Some(send(with_congestion(answer, state, conn_id))),
                     Action::NoReply => None,
                     Action::Disconnect => Some(WriteCommand::Close),
                 }
@@ -744,24 +866,32 @@ fn check_session_rules(
         (Pdu::DataSm(_), Some(_)) if !version.supports_tlvs() => {
             return Some(nack(CommandStatus::ESME_RINVCMDID));
         }
+        // The broadcast requests do not exist before 5.0.
+        (pdu, Some(_))
+            if pdu.command_id().is_broadcast_request() && !version.supports_broadcast() =>
+        {
+            return Some(nack(CommandStatus::ESME_RINVCMDID));
+        }
         (Pdu::SubmitSm(_) | Pdu::DataSm(_), Some(kind)) if kind.can_submit() => return None,
+        (pdu, Some(kind)) if pdu.command_id().is_broadcast_request() && kind.can_submit() => {
+            return None;
+        }
         (Pdu::EnquireLink(_) | Pdu::Unbind(_), Some(_)) => return None,
         _ => CommandStatus::ESME_RINVBNDSTS,
     };
     Some(refusal(pdu, status))
 }
 
-/// Applies a request that passed [`check_session_rules`], and returns its
-/// response.
+/// Applies a request that passed [`check_session_rules`], and returns its answer.
 fn accept(
     pdu: Pdu,
     bind_kind: &mut Option<BindKind>,
     state: &Mutex<MockState>,
     tx: &mpsc::UnboundedSender<WriteCommand>,
     conn_id: u64,
-) -> Pdu {
+) -> (Pdu, CommandStatus) {
     let mut s = state.lock().unwrap();
-    match pdu {
+    let response = match pdu {
         Pdu::BindTransmitter(ref b) | Pdu::BindReceiver(ref b) | Pdu::BindTransceiver(ref b) => {
             let version = s.version.min(b.version());
             let resp = bind_resp(version);
@@ -786,11 +916,31 @@ fn accept(
         }
         Pdu::SubmitSm(sm) => Pdu::SubmitSmResp(SubmitSmResp {
             message_id: s.record(conn_id, sm, false),
+            tlvs: vec![],
         }),
         Pdu::DataSm(data) => Pdu::DataSmResp(DataSmResp {
             message_id: s.record(conn_id, data.into(), true),
             tlvs: vec![],
         }),
+        Pdu::BroadcastSm(broadcast) => Pdu::BroadcastSmResp(BroadcastSmResp {
+            message_id: s.record_broadcast(conn_id, broadcast),
+            tlvs: vec![],
+        }),
+        Pdu::QueryBroadcastSm(ref q) => {
+            let source = (q.source_addr_ton, q.source_addr_npi, &*q.source_addr);
+            match s.find_broadcast(conn_id, &q.message_id, source, &q.tlvs) {
+                Some(broadcast) => Pdu::QueryBroadcastSmResp(broadcast.status()),
+                None => return refusal(&pdu, CommandStatus::ESME_RBCASTQUERYFAIL),
+            }
+        }
+        Pdu::CancelBroadcastSm(ref c) => {
+            let source = (c.source_addr_ton, c.source_addr_npi, &*c.source_addr);
+            match s.find_broadcast(conn_id, &c.message_id, source, &c.tlvs) {
+                Some(broadcast) => broadcast.cancelled = true,
+                None => return refusal(&pdu, CommandStatus::ESME_RBCASTCANCELFAIL),
+            }
+            Pdu::CancelBroadcastSmResp(HeaderOnlyBody)
+        }
         Pdu::Unbind(_) => {
             *bind_kind = None;
             s.end_session(conn_id);
@@ -798,7 +948,23 @@ fn accept(
         }
         // The session rules let nothing else through.
         _ => Pdu::EnquireLinkResp(HeaderOnlyBody),
+    };
+    (response, CommandStatus::ESME_ROK)
+}
+
+/// Adds the `congestion_state` of the mock to an answer, if the session is in 5.0.
+fn with_congestion(
+    (mut response, status): (Pdu, CommandStatus),
+    state: &Mutex<MockState>,
+    conn_id: u64,
+) -> (Pdu, CommandStatus) {
+    let state = state.lock().unwrap();
+    if state.version_of(conn_id) >= SmppVersion::V5_0 {
+        if let Some(percentage) = state.congestion {
+            response.add_congestion_state(percentage);
+        }
     }
+    (response, status)
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -853,10 +1019,11 @@ fn refusal(request: &Pdu, status: CommandStatus) -> (Pdu, CommandStatus) {
         Pdu::BindTransmitter(_) => Pdu::BindTransmitterResp(bind_resp),
         Pdu::BindReceiver(_) => Pdu::BindReceiverResp(bind_resp),
         Pdu::BindTransceiver(_) => Pdu::BindTransceiverResp(bind_resp),
-        Pdu::SubmitSm(_) => Pdu::SubmitSmResp(SubmitSmResp {
-            message_id: String::new(),
-        }),
+        Pdu::SubmitSm(_) => Pdu::SubmitSmResp(SubmitSmResp::default()),
         Pdu::DataSm(_) => Pdu::DataSmResp(DataSmResp::default()),
+        Pdu::BroadcastSm(_) => Pdu::BroadcastSmResp(BroadcastSmResp::default()),
+        Pdu::QueryBroadcastSm(_) => Pdu::QueryBroadcastSmResp(QueryBroadcastSmResp::default()),
+        Pdu::CancelBroadcastSm(_) => Pdu::CancelBroadcastSmResp(HeaderOnlyBody),
         Pdu::EnquireLink(_) => Pdu::EnquireLinkResp(HeaderOnlyBody),
         Pdu::Unbind(_) => Pdu::UnbindResp(HeaderOnlyBody),
         _ => return nack(CommandStatus::ESME_RINVCMDID),

@@ -135,6 +135,11 @@ pub(super) fn write_cstr(
     Ok(())
 }
 
+/// Appends the optional parameters, at the end of a body.
+pub(super) fn write_tlvs(out: &mut Vec<u8>, tlvs: &[Tlv]) -> Result<(), EncodeError> {
+    tlvs.iter().try_for_each(|tlv| tlv.encode(out))
+}
+
 /// Appends `sm_length` and `short_message` (§5.2.21, §5.2.22), at most 254 bytes.
 pub(super) fn write_short_message(out: &mut Vec<u8>, message: &[u8]) -> Result<(), EncodeError> {
     let actual = message.len();

@@ -3,8 +3,9 @@
 use super::{
     CommandId, CommandStatus, DataCoding, DecodeError, EncodeError, EsmClass, RegisteredDelivery,
     SubmitSm, Tlv,
-    buf::{Reader, write_cstr},
+    buf::{Reader, write_cstr, write_tlvs},
     header::write_pdu,
+    message_resp::message_resp,
 };
 
 /// `data_sm` PDU body (§4.7.1): a shorter alternative to `submit_sm` and
@@ -98,9 +99,7 @@ impl DataSm {
             self.registered_delivery.0,
             self.data_coding.0,
         ]);
-        for tlv in &self.tlvs {
-            tlv.encode(&mut body)?;
-        }
+        write_tlvs(&mut body, &self.tlvs)?;
         write_pdu(
             out,
             CommandId::DataSm,
@@ -142,41 +141,9 @@ pub struct DataSmResp {
     /// SMSC-assigned message identifier (§5.2.23). Max 64 chars.
     pub message_id: String,
     /// Optional TLV parameters: `delivery_failure_reason`, `network_error_code`,
-    /// `additional_status_info_text` and `dpf_result`.
+    /// `additional_status_info_text` and `dpf_result`. SMPP 5.0 adds
+    /// `congestion_state`.
     pub tlvs: Vec<Tlv>,
 }
 
-impl DataSmResp {
-    /// Decodes the PDU body (the bytes after the 16-byte header). Never panics
-    /// on untrusted input.
-    ///
-    /// An empty body (some SMSCs send this on error) is accepted and returns
-    /// `message_id == ""`.
-    pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
-        if body.is_empty() {
-            return Ok(Self::default());
-        }
-        let mut r = Reader::new(body);
-        Ok(Self {
-            message_id: r.read_cstr("message_id")?,
-            tlvs: r.read_tlvs()?,
-        })
-    }
-
-    /// Serialises the full PDU (header + body) into `out`.
-    ///
-    /// Returns [`EncodeError`] if any field fails validation.
-    pub fn encode(
-        &self,
-        sequence_number: u32,
-        status: CommandStatus,
-        out: &mut Vec<u8>,
-    ) -> Result<(), EncodeError> {
-        let mut body = Vec::new();
-        write_cstr(&mut body, "message_id", &self.message_id, 64)?;
-        for tlv in &self.tlvs {
-            tlv.encode(&mut body)?;
-        }
-        write_pdu(out, CommandId::DataSmResp, status, sequence_number, &body)
-    }
-}
+message_resp!(DataSmResp);

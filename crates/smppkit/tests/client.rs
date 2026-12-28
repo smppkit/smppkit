@@ -134,7 +134,7 @@ fn errors_name_the_status_and_the_tag() {
             tag: Tlv::MESSAGE_PAYLOAD
         }
         .to_string(),
-        "TLV 0x0424 (message_payload) cannot be sent: the SMSC did not announce SMPP 3.4"
+        "TLV 0x0424 (message_payload) cannot be sent: the session is not in SMPP 3.4 or later"
     );
 }
 

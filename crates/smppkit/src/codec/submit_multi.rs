@@ -3,7 +3,7 @@
 use super::{
     CommandId, CommandStatus, DataCoding, DecodeError, EncodeError, EsmClass, RegisteredDelivery,
     Tlv,
-    buf::{Reader, write_cstr, write_short_message},
+    buf::{Reader, write_cstr, write_short_message, write_tlvs},
     header::write_pdu,
 };
 
@@ -174,9 +174,7 @@ impl SubmitMulti {
             self.sm_default_msg_id,
         ]);
         write_short_message(&mut body, &self.short_message)?;
-        for tlv in &self.tlvs {
-            tlv.encode(&mut body)?;
-        }
+        write_tlvs(&mut body, &self.tlvs)?;
         write_pdu(
             out,
             CommandId::SubmitMulti,
@@ -219,9 +217,6 @@ impl UnsuccessfulSme {
 }
 
 /// `submit_multi_resp` PDU body (§4.5.2).
-///
-/// No optional parameters in SMPP 3.4. TLVs sent by a peer anyway are ignored on
-/// decode (§3.3).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SubmitMultiResp {
     /// SMSC-assigned message identifier (§5.2.23). Max 64 chars.
@@ -229,27 +224,29 @@ pub struct SubmitMultiResp {
     /// Destinations that the SMSC refused (§5.2.26). Max 254. Empty when all
     /// were accepted.
     pub unsuccessful: Vec<UnsuccessfulSme>,
+    /// Optional TLV parameters, only in SMPP 5.0 (its §4.2.5): leave it empty for
+    /// a 3.4 peer.
+    pub tlvs: Vec<Tlv>,
 }
 
 impl SubmitMultiResp {
     /// Decodes the PDU body (the bytes after the 16-byte header). Never panics
     /// on untrusted input.
     ///
-    /// An empty body (some SMSCs send this on error) is accepted: both fields
-    /// are then empty.
+    /// An empty body (some SMSCs send this on error) is accepted: every
+    /// field is then empty.
     pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
         if body.is_empty() {
             return Ok(Self::default());
         }
         let mut r = Reader::new(body);
-        let pdu = Self {
+        Ok(Self {
             message_id: r.read_cstr("message_id")?,
             unsuccessful: (0..r.read_u8("no_unsuccess")?)
                 .map(|_| UnsuccessfulSme::read(&mut r))
                 .collect::<Result<_, _>>()?,
-        };
-        r.ignore_unexpected_tlvs()?;
-        Ok(pdu)
+            tlvs: r.read_tlvs()?,
+        })
     }
 
     /// Serialises the full PDU (header + body) into `out`.
@@ -267,6 +264,7 @@ impl SubmitMultiResp {
         for sme in &self.unsuccessful {
             sme.write(&mut body)?;
         }
+        write_tlvs(&mut body, &self.tlvs)?;
         write_pdu(
             out,
             CommandId::SubmitMultiResp,

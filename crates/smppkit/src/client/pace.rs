@@ -1,4 +1,4 @@
-//! Rate limit of the messages sent, and the pause that a throttled one causes.
+//! Rate limit of the messages sent, and the pauses that the SMSC causes.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -17,7 +17,8 @@ pub(super) struct Pacer {
     next: Mutex<Instant>,
     /// Time between two messages. Zero without a limit.
     interval: Duration,
-    /// How long to stop after `ESME_RTHROTTLED`.
+    /// How long to stop after `ESME_RTHROTTLED`, and at most when the SMSC is
+    /// congested.
     pause: Duration,
 }
 
@@ -61,9 +62,22 @@ impl Pacer {
 
     /// The SMSC answered `ESME_RTHROTTLED`: stops for a while.
     pub(super) fn throttled(&self) {
+        self.pause_for(self.pause);
+    }
+
+    /// The SMSC gave its `congestion_state`: slows down when it is above the best
+    /// range, 80 to 90 (SMPP 5.0 §2.9). From a tenth of the pause at 91 to the whole
+    /// pause at 100. Values above 100 are reserved.
+    pub(super) fn congestion(&self, state: u8) {
+        if let 91..=100 = state {
+            self.pause_for(self.pause / 10 * u32::from(state - 90));
+        }
+    }
+
+    fn pause_for(&self, pause: Duration) {
         let now = Instant::now();
         // A pause too long for the clock is no reason to panic.
-        let resume = now.checked_add(self.pause).unwrap_or(now);
+        let resume = now.checked_add(pause).unwrap_or(now);
         let mut next = self.next();
         *next = (*next).max(resume);
     }

@@ -4,7 +4,7 @@
 [![docs.rs](https://img.shields.io/docsrs/smppkit)](https://docs.rs/smppkit)
 [![CI](https://github.com/smppkit/smppkit/actions/workflows/ci.yml/badge.svg)](https://github.com/smppkit/smppkit/actions/workflows/ci.yml)
 
-Simple, testable SMPP 3.4 client for Rust, with a built-in mock SMSC. Send SMS
+Simple, testable SMPP client for Rust (3.4 and 5.0), with a built-in mock SMSC. Send SMS
 through an operator or an aggregator, receive delivery receipts, and test all of
 it without a real SMSC.
 
@@ -13,7 +13,7 @@ it without a real SMSC.
 - **Simple**: bind, submit and receive with `async`/`await`. Window, timeouts and `enquire_link` are handled for you.
 - **Text done right**: GSM 7-bit or UCS-2 picked automatically, long messages split and joined again, receipts parsed.
 - **Testable**: a mock SMSC runs inside `cargo test`.
-- **Tolerant**: works with SMPP 3.3 SMSCs, and with the many variants of receipts.
+- **Tolerant**: works with SMPP 3.3, 3.4 and 5.0 SMSCs, and with the many variants of receipts.
 - **IPv4 and IPv6**: for the client, the mock SMSC and the command-line tool.
 - **Small**: tokio is the only dependency unless you need TLS, and the codec alone needs none. No `unsafe`.
 
@@ -78,6 +78,30 @@ let session = Client::reconnecting(|| Client::connect("smsc.example.com:2775"))
 - `session.states()` follows the connection, with the error of the last attempt.
 - The delay between two attempts goes from 1 to 60 seconds, see `reconnect_delay`.
 - After an `ESME_RTHROTTLED`, the session stops sending for one second, see `throttle_pause`.
+
+## SMPP 5.0
+
+Not published yet: it comes with 0.2.0. The client asks for SMPP 3.4 unless you say
+otherwise:
+
+```rust
+let session = Client::connect("127.0.0.1:2775")
+    .await?
+    .version(SmppVersion::V5_0)
+    .bind_transceiver("esme", "secret")
+    .await?;
+```
+
+If the SMSC is older, the session is in its version, see `session.version()`, and
+nothing of SMPP 5.0 is sent to it. A 5.0 session adds:
+
+- `session.broadcast()`, `query_broadcast()` and `cancel_broadcast()`: one message for all the phones of an area, given by a name that your operator knows.
+- `session.congestion_state()`: the load of the SMSC, from 0 to 100. Above 90, the session slows down by itself, see `throttle_pause`.
+- The TLVs and the error codes of SMPP 5.0.
+
+The server and the mock SMSC answer each ESME in its own version. In your tests,
+`MockSmsc::broadcasts()` lists the broadcasts, `smsc.congestion_state(95)` simulates
+a busy SMSC, and `MockSmsc::start_v34()` an older one.
 
 ## TLS
 
@@ -147,6 +171,10 @@ Over IPv6, give both commands an IPv6 host: `smppkit mock --host ::1`, then
 With `--data-sm`, `smppkit send` sends a `data_sm` instead of a `submit_sm`. The mock
 then sends the receipt in another `data_sm`.
 
+With `--broadcast-area Paris` instead of `--to`, it broadcasts to an area in SMPP
+5.0, then prints the state. For a plain message in SMPP 5.0: `--smpp-version 5.0`.
+Type `congestion 95` in the mock to simulate a busy SMSC.
+
 To share its log without personal data, use `smppkit mock --mask-numbers --mask-text`:
 `33612345678` becomes `336123XXXXX`, and texts become `XXXXX`, also in the `text:`
 field of the receipts it sends. For your own logs, see `smppkit::privacy`.
@@ -166,7 +194,7 @@ To replay failures with an application in any language, give the mock a script:
 }
 ```
 
-- `on`: `bind`, `submit_sm`, `data_sm`, `enquire_link` or `unbind`.
+- `on`: `bind`, `submit_sm`, `data_sm`, `broadcast_sm`, `enquire_link` or `unbind`.
 - `nth` or `first`: only the nth request, or the first ones. Without them, all requests. When several rules match, the last one wins.
 - `delay_ms`: how long to wait before the answer.
 - `answer`: a status by name, or by value for the others (`"0x58"` or `88`), `"none"`, or `"disconnect"`. Without it, the normal answer.
@@ -242,14 +270,15 @@ Besides its own test suite, smppkit was tested in December 2026 against other SM
 implementations:
 
 - the client, against SMSCs built with [jSMPP](https://github.com/opentelecoms-org/jsmpp) and [Cloudhopper](https://github.com/fizzed/cloudhopper-smpp);
-- the mock SMSC, with jSMPP, Cloudhopper, [smpplib](https://github.com/python-smpplib/python-smpplib) and the [Kannel](https://www.kannel.org/) gateway as clients.
+- the mock SMSC, with jSMPP, Cloudhopper, [smpplib](https://github.com/python-smpplib/python-smpplib) and the [Kannel](https://www.kannel.org/) gateway as clients;
+- SMPP 5.0 broadcasts: the client against a jSMPP server, and the mock SMSC with [node-smpp](https://github.com/farhadi/node-smpp) as client.
 
 Reports from your SMSC are very welcome in the
 [issues](https://github.com/smppkit/smppkit/issues).
 
-The codec knows every SMPP 3.4 PDU. The client and the mock SMSC handle
-`submit_sm`, `deliver_sm` and `data_sm`, but not `query_sm`, `cancel_sm`,
-`replace_sm` and `submit_multi` yet. SMPP 5.0 is not supported yet either.
+The codec knows every PDU of SMPP 3.4 and 5.0. The client, the server and the mock
+SMSC handle `submit_sm`, `deliver_sm`, `data_sm` and the broadcast PDUs, but not
+`query_sm`, `cancel_sm`, `replace_sm` and `submit_multi` yet.
 
 Minimum Rust version: 1.85.
 

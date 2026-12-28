@@ -173,9 +173,11 @@ fn written_receipt() {
         (Accepted, 2),
         (Unknown, 2),
         (Rejected, 2),
-        (Other("9".into()), 2),
+        (Scheduled, 2),
+        (Skipped, 2),
+        (Other("10".into()), 2),
         // No number for the TLV: the text says it.
-        (Other("SKIPPED".into()), 1),
+        (Other("PENDING".into()), 1),
     ] {
         let receipt = DeliveryReceipt::new("1", state);
         assert_eq!(receipt.delivered, Some(0));

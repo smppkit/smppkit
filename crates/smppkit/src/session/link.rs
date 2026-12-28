@@ -28,9 +28,9 @@ pub(crate) enum RequestError {
     Closed,
     /// The session was already closed. Nothing was sent.
     NotSent,
-    /// The session does not support TLVs. Nothing was sent.
+    /// The session does not support this TLV. Nothing was sent.
     TlvNotSupported {
-        /// Tag of the first TLV in the message.
+        /// Tag of the first TLV that it does not support.
         tag: u16,
     },
 }
@@ -116,11 +116,9 @@ impl Link {
 
     /// Refuses the TLVs of a message if the session does not support them.
     pub(crate) fn check_tlvs(&self, tlvs: &[Tlv]) -> Result<(), RequestError> {
-        match tlvs.first() {
-            Some(tlv) if !self.version.supports_tlvs() => {
-                Err(RequestError::TlvNotSupported { tag: tlv.tag })
-            }
-            _ => Ok(()),
+        match tlvs.iter().find(|tlv| !self.version.supports_tlv(tlv.tag)) {
+            Some(tlv) => Err(RequestError::TlvNotSupported { tag: tlv.tag }),
+            None => Ok(()),
         }
     }
 

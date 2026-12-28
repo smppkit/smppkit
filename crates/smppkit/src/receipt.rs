@@ -26,7 +26,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::codec::{EsmClass, QuerySmResp, Sar, SubmitSm, Tlv};
+use crate::codec::{EsmClass, QueryBroadcastSmResp, QuerySmResp, Sar, SubmitSm, Tlv};
 
 /// A delivery receipt: parsed with [`SubmitSm::delivery_receipt`], or created with
 /// [`DeliveryReceipt::new`].
@@ -56,10 +56,12 @@ pub struct DeliveryReceipt {
     pub text: Option<Vec<u8>>,
 }
 
-/// State of a submitted message (§5.2.28, Appendix B).
+/// State of a submitted message (§5.2.28, Appendix B, and §4.7.15 of SMPP 5.0).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum MessageState {
+    /// Scheduled for later. New in SMPP 5.0: before, such a message is `Enroute`.
+    Scheduled,
     /// Still on its way.
     Enroute,
     /// Delivered to the destination.
@@ -76,6 +78,8 @@ pub enum MessageState {
     Unknown,
     /// Rejected.
     Rejected,
+    /// Accepted by the SMSC, but ignored on purpose. New in SMPP 5.0.
+    Skipped,
     /// A value that is not in the spec, as received.
     Other(String),
 }
@@ -87,6 +91,7 @@ impl MessageState {
     /// number as text.
     pub fn from_code(code: u8) -> Self {
         match code {
+            0 => Self::Scheduled,
             1 => Self::Enroute,
             2 => Self::Delivered,
             3 => Self::Expired,
@@ -95,6 +100,7 @@ impl MessageState {
             6 => Self::Accepted,
             7 => Self::Unknown,
             8 => Self::Rejected,
+            9 => Self::Skipped,
             other => Self::Other(other.to_string()),
         }
     }
@@ -103,6 +109,7 @@ impl MessageState {
     /// the spec.
     pub fn code(&self) -> Option<u8> {
         Some(match self {
+            Self::Scheduled => 0,
             Self::Enroute => 1,
             Self::Delivered => 2,
             Self::Expired => 3,
@@ -111,13 +118,15 @@ impl MessageState {
             Self::Accepted => 6,
             Self::Unknown => 7,
             Self::Rejected => 8,
+            Self::Skipped => 9,
             Self::Other(value) => return value.parse().ok(),
         })
     }
 
-    /// The 7-letter form of Appendix B.
+    /// The 7-letter form of Appendix B, or the full word for the states of SMPP 5.0.
     fn as_text(&self) -> &str {
         match self {
+            Self::Scheduled => "SCHEDULED",
             Self::Enroute => "ENROUTE",
             Self::Delivered => "DELIVRD",
             Self::Expired => "EXPIRED",
@@ -126,6 +135,7 @@ impl MessageState {
             Self::Accepted => "ACCEPTD",
             Self::Unknown => "UNKNOWN",
             Self::Rejected => "REJECTD",
+            Self::Skipped => "SKIPPED",
             Self::Other(value) => value,
         }
     }
@@ -134,6 +144,7 @@ impl MessageState {
     /// full word that some SMSCs send.
     fn from_text(text: &str) -> Self {
         match text.to_ascii_uppercase().as_str() {
+            "SCHEDULED" => Self::Scheduled,
             "ENROUTE" | "EN_ROUTE" => Self::Enroute,
             "DELIVRD" | "DELIVERED" => Self::Delivered,
             "EXPIRED" => Self::Expired,
@@ -142,6 +153,7 @@ impl MessageState {
             "ACCEPTD" | "ACCEPTED" => Self::Accepted,
             "UNKNOWN" => Self::Unknown,
             "REJECTD" | "REJECTED" => Self::Rejected,
+            "SKIPPED" => Self::Skipped,
             _ => Self::Other(text.to_owned()),
         }
     }
@@ -151,6 +163,14 @@ impl QuerySmResp {
     /// State of the message: `message_state` as a [`MessageState`].
     pub fn state(&self) -> MessageState {
         MessageState::from_code(self.message_state)
+    }
+}
+
+impl QueryBroadcastSmResp {
+    /// State of the broadcast: the `message_state` TLV. `None` if it is missing.
+    pub fn state(&self) -> Option<MessageState> {
+        let tlv = self.tlvs.iter().find(|t| t.tag == Tlv::MESSAGE_STATE)?;
+        tlv.value.first().copied().map(MessageState::from_code)
     }
 }
 
