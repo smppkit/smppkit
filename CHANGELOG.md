@@ -5,6 +5,7 @@
 - IPv6 is documented and tested (#41).
 - `smppkit send --tls` accepts an IPv6 address in brackets: `--host [::1]` (#41).
 - Internal: the session code moves out of the client, so that a server can share it. No change in the API or the behavior (#92).
+- **Breaking**: the `tls` feature no longer turns `client` on. Only matters with `default-features = false, features = ["tls"]`: add `"client"` (#92).
 - The mock SMSC reports a PDU with an invalid `command_length` as `MockEvent::DecodeFailed`. Before, it closed the connection without a word (#92).
 
 ## 0.1.0 - 2026-12-28
