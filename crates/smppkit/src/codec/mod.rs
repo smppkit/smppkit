@@ -38,5 +38,7 @@ pub use header_only::HeaderOnlyBody;
 pub use ids::{CommandId, CommandStatus};
 pub use pdu::Pdu;
 pub use submit_sm::{DeliverSmResp, SubmitSm, SubmitSmResp};
+#[cfg(feature = "client")]
+pub(crate) use tlv::DisplayTag;
 pub use tlv::Tlv;
 pub use version::SmppVersion;
