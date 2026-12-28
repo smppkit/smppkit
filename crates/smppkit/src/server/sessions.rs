@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use super::{Limits, Session};
+use super::{BindRequest, Limits, Session, WhenFull, hash};
 
 /// By `system_id`.
 #[derive(Default)]
@@ -13,12 +14,40 @@ pub(super) struct Sessions(Mutex<HashMap<String, Account>>);
 
 #[derive(Default)]
 struct Account {
-    /// Ids of the sessions, those that wait for their bind response included.
-    slots: Vec<u64>,
+    /// The sessions, oldest first, those that wait for their bind response included.
+    places: Vec<Place>,
     /// The sessions that can take messages. The one that took a message last is at
     /// the end.
     ready: Vec<Session>,
     throttle: Arc<Throttle>,
+}
+
+struct Place {
+    id: u64,
+    /// The sessions with the same key count together, see [`Limits::count_by`].
+    key: u64,
+    /// Tells the session to end.
+    stop: Arc<Notify>,
+}
+
+impl Account {
+    /// Makes sure that one more session with this key fits. `None` if it does not.
+    fn make_room(&mut self, key: u64, limits: &Limits) -> Option<()> {
+        let Some(max) = limits.max_sessions else {
+            return Some(());
+        };
+        while self.places.iter().filter(|p| p.key == key).count() >= max {
+            if limits.when_full == WhenFull::Refuse {
+                return None;
+            }
+            // Nothing to close if `max` is 0.
+            let oldest = self.places.iter().position(|p| p.key == key)?;
+            let oldest = self.places.remove(oldest);
+            self.ready.retain(|s| s.id() != oldest.id);
+            oldest.stop.notify_one();
+        }
+        Some(())
+    }
 }
 
 impl Sessions {
@@ -27,10 +56,10 @@ impl Sessions {
     }
 
     /// Takes a place for the session `id`, which is not bound yet. `None` if the
-    /// account already has [`Limits::max_sessions`].
+    /// account is full, see [`WhenFull`].
     pub(super) fn reserve(
         self: &Arc<Self>,
-        system_id: &str,
+        request: &BindRequest,
         id: u64,
         limits: &Limits,
     ) -> Option<Slot> {
@@ -38,21 +67,26 @@ impl Sessions {
         let mut accounts = self.accounts();
         // An account that leaves is kept while its rate limit counts: binding again
         // must not reset it.
-        accounts.retain(|_, a| !a.slots.is_empty() || !a.throttle.is_full(now));
+        accounts.retain(|_, a| !a.places.is_empty() || !a.throttle.is_full(now));
 
-        let account = accounts.entry(system_id.to_owned()).or_default();
-        if limits
-            .max_sessions
-            .is_some_and(|max| account.slots.len() >= max)
-        {
-            return None;
-        }
-        account.slots.push(id);
+        let account = accounts.entry(request.system_id.clone()).or_default();
+        let key = limits
+            .count_by
+            .unwrap_or_else(|| hash((request.bind_type, &request.password)));
+        account.make_room(key, limits)?;
+
+        let stop = Arc::new(Notify::new());
+        account.places.push(Place {
+            id,
+            key,
+            stop: Arc::clone(&stop),
+        });
         account.throttle.set_rate(limits.messages_per_second, now);
         Some(Slot {
             sessions: Arc::clone(self),
-            system_id: system_id.to_owned(),
+            system_id: request.system_id.clone(),
             id,
+            stop,
             throttle: Arc::clone(&account.throttle),
         })
     }
@@ -60,7 +94,10 @@ impl Sessions {
     /// Lets messages go to a session, once its bind response is sent.
     pub(super) fn add(&self, session: &Session) {
         if let Some(account) = self.accounts().get_mut(session.system_id()) {
-            account.ready.push(session.clone());
+            // Unless a newer session already took its place.
+            if account.places.iter().any(|p| p.id == session.id()) {
+                account.ready.push(session.clone());
+            }
         }
     }
 
@@ -88,6 +125,7 @@ pub(super) struct Slot {
     sessions: Arc<Sessions>,
     system_id: String,
     id: u64,
+    stop: Arc<Notify>,
     pub(super) throttle: Arc<Throttle>,
 }
 
@@ -96,9 +134,14 @@ impl Slot {
     /// twice.
     pub(super) fn release(&self) {
         if let Some(account) = self.sessions.accounts().get_mut(&self.system_id) {
-            account.slots.retain(|&id| id != self.id);
+            account.places.retain(|p| p.id != self.id);
             account.ready.retain(|s| s.id() != self.id);
         }
+    }
+
+    /// Waits until a newer session takes this place, see [`WhenFull::CloseOldest`].
+    pub(super) async fn taken(&self) {
+        self.stop.notified().await;
     }
 }
 
@@ -179,9 +222,31 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Waker};
     use std::time::Duration;
 
     use super::*;
+    use crate::codec::SmppVersion;
+    use crate::server::BindType;
+
+    const TX: BindType = BindType::Transmitter;
+    const RX: BindType = BindType::Receiver;
+
+    fn request(system_id: &str, bind_type: BindType, password: &str) -> BindRequest {
+        BindRequest {
+            peer_addr: ([127, 0, 0, 1], 1).into(),
+            bind_type,
+            system_id: system_id.into(),
+            password: password.into(),
+            system_type: String::new(),
+            version: SmppVersion::V3_4,
+            addr_ton: 0,
+            addr_npi: 0,
+            address_range: String::new(),
+        }
+    }
 
     /// How many messages of 1000 pass at the same moment.
     fn burst(throttle: &Throttle, now: Instant) -> usize {
@@ -216,7 +281,7 @@ mod tests {
     fn slots() {
         let sessions = Arc::new(Sessions::default());
         let limits = Limits::new().max_sessions(2);
-        let reserve = |system_id, id| sessions.reserve(system_id, id, &limits);
+        let reserve = |system_id, id| sessions.reserve(&request(system_id, TX, "pw"), id, &limits);
         let first = reserve("a", 1).unwrap();
         let _second = reserve("a", 2).unwrap();
         assert!(reserve("a", 3).is_none());
@@ -230,17 +295,83 @@ mod tests {
         assert!(reserve("a", 6).is_none());
     }
 
+    /// Whether a newer session took this place.
+    fn taken(slot: &Slot) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        pin!(slot.taken()).poll(&mut cx).is_ready()
+    }
+
+    /// By default, a bind is a type, a `system_id` and a password.
+    #[test]
+    fn what_counts_together() {
+        let binds = [(TX, "pw"), (TX, "pw"), (RX, "pw"), (TX, "other")];
+        // How many of these binds are accepted, for the same `system_id`.
+        let accepted = |limits: Limits| {
+            let sessions = Arc::new(Sessions::default());
+            let slots: Vec<_> = (0..)
+                .zip(binds)
+                .filter_map(|(id, (bind_type, password))| {
+                    sessions.reserve(&request("a", bind_type, password), id, &limits)
+                })
+                .collect();
+            slots.len()
+        };
+        assert_eq!(accepted(Limits::new()), 4);
+        assert_eq!(accepted(Limits::new().max_sessions(1)), 3);
+        assert_eq!(accepted(Limits::new().max_sessions(1).count_by(())), 1);
+        assert_eq!(accepted(Limits::new().max_sessions(3).count_by("key")), 3);
+    }
+
+    #[test]
+    fn close_oldest() {
+        let sessions = Arc::new(Sessions::default());
+        let limits = Limits::new()
+            .max_sessions(2)
+            .when_full(WhenFull::CloseOldest);
+        let reserve = |bind_type, id| {
+            sessions
+                .reserve(&request("a", bind_type, "pw"), id, &limits)
+                .unwrap()
+        };
+        let rx = reserve(RX, 1);
+        let first = reserve(TX, 2);
+        let second = reserve(TX, 3);
+        let third = reserve(TX, 4);
+        // The oldest of the same type.
+        assert_eq!(
+            [&rx, &first, &second, &third].map(taken),
+            [false, true, false, false]
+        );
+        // Its end does not free the place of another one.
+        drop(first);
+        let _fourth = reserve(TX, 5);
+        assert_eq!([&rx, &second, &third].map(taken), [false, true, false]);
+
+        let none = Limits::new()
+            .max_sessions(0)
+            .when_full(WhenFull::CloseOldest);
+        assert!(
+            sessions
+                .reserve(&request("b", TX, "pw"), 6, &none)
+                .is_none()
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn binding_again_keeps_the_rate_limit() {
         let sessions = Arc::new(Sessions::default());
         let limits = Limits::new().messages_per_second(5);
         for expected in [5, 0] {
-            let slot = sessions.reserve("a", 1, &limits).unwrap();
+            let slot = sessions
+                .reserve(&request("a", TX, "pw"), 1, &limits)
+                .unwrap();
             assert_eq!(burst(&slot.throttle, Instant::now()), expected);
         }
         // Forgotten once it does not matter any more.
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let _other = sessions.reserve("b", 2, &limits).unwrap();
+        let _other = sessions
+            .reserve(&request("b", TX, "pw"), 2, &limits)
+            .unwrap();
         assert_eq!(sessions.accounts().len(), 1);
     }
 }

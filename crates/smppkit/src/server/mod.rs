@@ -67,6 +67,7 @@ mod sessions;
 
 use std::fmt;
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -105,7 +106,8 @@ pub trait Handler: Send + Sync + 'static {
     /// `Ok(Limits::new())` for none.
     ///
     /// Usual errors: `ESME_RINVSYSID`, `ESME_RINVPASWD`, or `ESME_RBINDFAIL` to
-    /// not tell which one is wrong. The connection is closed after an error, and
+    /// not tell which one is wrong, or for a type of bind that the account does not
+    /// have. The connection is closed after an error, and
     /// also if this takes longer than [`Server::bind_timeout`].
     fn bind(
         &self,
@@ -195,6 +197,9 @@ impl BindType {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Limits {
     max_sessions: Option<usize>,
+    /// Hash of the key.
+    count_by: Option<u64>,
+    when_full: WhenFull,
     window: Option<usize>,
     messages_per_second: Option<u32>,
 }
@@ -205,13 +210,41 @@ impl Limits {
         Self::default()
     }
 
-    /// Set how many sessions the account can have at the same time. Beyond, a bind
-    /// is refused with `ESME_RALYBND`. Default: no limit.
+    /// Set how many sessions the same bind can have at the same time: same
+    /// [`BindType`], `system_id` and password. Beyond, see [`Limits::when_full`].
+    /// Default: no limit.
     ///
-    /// A connection that dies silently counts until the server notices, see
-    /// [`Server::enquire_link_interval`].
+    /// Useful for an ESME that runs on several machines. [`Limits::count_by`]
+    /// changes which sessions count together.
     pub fn max_sessions(mut self, max: usize) -> Self {
         self.max_sessions = Some(max);
+        self
+    }
+
+    /// Set which sessions of the `system_id` count together for
+    /// [`Limits::max_sessions`]: those with the same `key`. Default: the
+    /// [`BindType`] and the password.
+    ///
+    /// ```
+    /// use smppkit::server::{BindRequest, Limits};
+    ///
+    /// fn limits(request: &BindRequest) -> Limits {
+    ///     // At most 2 sessions from each IP address.
+    ///     Limits::new().max_sessions(2).count_by(request.peer_addr.ip())
+    /// }
+    ///
+    /// // At most 4 sessions, whatever they are.
+    /// let limits = Limits::new().max_sessions(4).count_by(());
+    /// ```
+    pub fn count_by(mut self, key: impl Hash) -> Self {
+        self.count_by = Some(hash(key));
+        self
+    }
+
+    /// Set what to do with one more bind over [`Limits::max_sessions`]. Default:
+    /// [`WhenFull::Refuse`].
+    pub fn when_full(mut self, when_full: WhenFull) -> Self {
+        self.when_full = when_full;
         self
     }
 
@@ -232,6 +265,28 @@ impl Limits {
         self.messages_per_second = Some(rate);
         self
     }
+}
+
+fn hash(key: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What to do with one more bind over [`Limits::max_sessions`], see
+/// [`Limits::when_full`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WhenFull {
+    /// Refuse the new bind with `ESME_RALYBND`.
+    ///
+    /// A connection that died silently counts until the server notices, see
+    /// [`Server::enquire_link_interval`]. Until then, its ESME cannot come back.
+    #[default]
+    Refuse,
+    /// Accept the new bind and close the oldest session that counts with it: the server answers its
+    /// messages in progress, then sends `unbind`.
+    CloseOldest,
 }
 
 /// An ESME that asks to bind, see [`Handler::bind`].
@@ -476,6 +531,7 @@ struct Config {
     request_timeout: Duration,
     bind_timeout: Duration,
     max_connections: usize,
+    silent_refusals: bool,
 }
 
 /// An SMSC server, not started yet. See the [module documentation](self).
@@ -498,6 +554,7 @@ impl<H: Handler> Server<H> {
                 request_timeout: Duration::from_secs(30),
                 bind_timeout: Duration::from_secs(30),
                 max_connections: 1024,
+                silent_refusals: false,
             },
         }
     }
@@ -506,6 +563,17 @@ impl<H: Handler> Server<H> {
     /// `SMSC`. Max 15 characters, checked by [`Server::start`].
     pub fn system_id(mut self, system_id: impl Into<String>) -> Self {
         self.config.system_id = system_id.into();
+        self
+    }
+
+    /// With `true`, a bind that [`Handler::bind`] refuses gets no response: the
+    /// connection just closes. It gives less help to someone who tries passwords,
+    /// but also to an ESME with a wrong setting. Default: `false`.
+    ///
+    /// A bind over the [`Limits`] still gets its `ESME_RALYBND`: its password is
+    /// right.
+    pub fn silent_refusals(mut self, silent: bool) -> Self {
+        self.config.silent_refusals = silent;
         self
     }
 

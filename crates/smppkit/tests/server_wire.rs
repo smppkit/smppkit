@@ -11,7 +11,7 @@ use smppkit::codec::{
 };
 use smppkit::receipt::{DeliveryReceipt, MessageState};
 use smppkit::server::{
-    BindRequest, BindType, DeliverError, Handler, Limits, Server, ServerHandle, Session,
+    BindRequest, BindType, DeliverError, Handler, Limits, Server, ServerHandle, Session, WhenFull,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -248,6 +248,30 @@ async fn refused_bind() {
         .await;
         esme.check_closed().await;
     }
+}
+
+/// With `silent_refusals`, the connection closes without a response.
+#[tokio::test]
+async fn silent_refusals() {
+    let smsc = TestSmsc {
+        limits: Limits::new().max_sessions(1),
+        ..TestSmsc::new()
+    };
+    let server = start_with(smsc, |s| s.silent_refusals(true)).await;
+    let mut esme = Esme::connect(&server).await;
+    esme.send(&Pdu::BindReceiver(body("esme", "wrong", 0x34)), 1)
+        .await;
+    esme.check_closed().await;
+
+    let _bound = Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
+    // The password is right: this one is told why.
+    let mut esme = Esme::connect(&server).await;
+    esme.check(
+        Pdu::BindReceiver(body("esme", "secret", 0x34)),
+        Pdu::BindReceiverResp(no_bind_resp()),
+        CommandStatus::ESME_RALYBND,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -521,8 +545,8 @@ async fn start_limited(limits: Limits) -> ServerHandle {
 #[tokio::test]
 async fn max_sessions() {
     let server = start_limited(Limits::new().max_sessions(2)).await;
-    let mut first = Esme::bound(&server, Pdu::BindTransmitter, 0x34).await;
-    let _second = Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
+    let mut first = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
+    let _second = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
 
     let mut third = Esme::connect(&server).await;
     let bind = Pdu::BindTransceiver(body("esme", "secret", 0x34));
@@ -531,6 +555,8 @@ async fn max_sessions() {
         .check(bind.clone(), refused, CommandStatus::ESME_RALYBND)
         .await;
     third.check_closed().await;
+    // Another type of bind has its own limit.
+    Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
 
     // Another account has its own limit.
     let mut other = Esme::connect(&server).await;
@@ -560,6 +586,59 @@ async fn max_sessions() {
     })
     .await
     .unwrap();
+}
+
+/// The newcomer is accepted. The oldest session gets its answers, then `unbind`.
+#[tokio::test]
+async fn close_the_oldest_session() {
+    let limits = Limits::new()
+        .max_sessions(1)
+        .when_full(WhenFull::CloseOldest);
+    let smsc = TestSmsc {
+        limits,
+        ..TestSmsc::new()
+    };
+    let server = Arc::new(start_with(smsc.clone(), |s| s).await);
+    let mut tx = Esme::bound(&server, Pdu::BindTransmitter, 0x34).await;
+    let mut old = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
+    old.send(&submit("wait"), 2).await;
+    old.check_alive().await;
+
+    let mut new = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
+    new.check_alive().await;
+    // Messages already go to the new one, and the old one still waits.
+    let delivery = deliver(&server, sm("Hello"));
+    assert_eq!(new.accept().await, "Hello");
+    delivery.await.unwrap().unwrap();
+    old.check_alive().await;
+
+    smsc.gate.add_permits(1);
+    assert_eq!(old.recv().await, (submit_resp("waited"), 2, OK));
+    let (request, seq, _) = old.recv().await;
+    assert_eq!(request, Pdu::Unbind(HeaderOnlyBody));
+    old.send(&Pdu::UnbindResp(HeaderOnlyBody), seq).await;
+    old.check_closed().await;
+    new.check_alive().await;
+    tx.check_alive().await;
+}
+
+/// An old session that does not answer `unbind`, for example because its
+/// connection is dead, is closed anyway.
+#[tokio::test]
+async fn close_an_oldest_session_that_does_not_answer() {
+    let limits = Limits::new()
+        .max_sessions(1)
+        .when_full(WhenFull::CloseOldest);
+    let smsc = TestSmsc {
+        limits,
+        ..TestSmsc::new()
+    };
+    let server = start_with(smsc, |s| s.request_timeout(Duration::from_millis(100))).await;
+    let mut old = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
+    let mut new = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
+    assert_eq!(old.recv().await.0, Pdu::Unbind(HeaderOnlyBody));
+    old.check_closed().await;
+    new.check_alive().await;
 }
 
 /// The window of the account replaces the one of the server.

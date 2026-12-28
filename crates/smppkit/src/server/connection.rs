@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio::time;
 
 use super::sessions::{Sessions, Slot};
@@ -77,6 +77,7 @@ pub(super) async fn serve<S, H>(
     let writer_ended = tokio::select! {
         () = connection.read_loop(reader) => false,
         () = link.keep_alive(config.enquire_link_interval) => false,
+        () = connection.leave_place() => false,
         _ = &mut writer => true,
     };
     drop(connection);
@@ -128,9 +129,10 @@ where
                 let request = BindRequest::new(peer_addr, bind_type, body);
                 let result = match handler.bind(&request).await {
                     Ok(limits) => sessions
-                        .reserve(&request.system_id, id, &limits)
+                        .reserve(&request, id, &limits)
                         .map(|slot| (slot, limits.window.unwrap_or(config.window)))
                         .ok_or(CommandStatus::ESME_RALYBND),
+                    Err(_) if config.silent_refusals => return None,
                     Err(status) => Err(error(status)),
                 };
                 let status = result.as_ref().err().copied();
@@ -313,15 +315,26 @@ impl<H: Handler> Connection<H> {
         }
     }
 
-    /// Waits until every message has its answer, but not forever.
-    async fn wait_for_handler(&self) {
+    /// Ends the session properly when a newer one takes its place. Runs next to
+    /// `read_loop`, which reads the response.
+    async fn leave_place(&self) {
+        self.slot.taken().await;
+        let _no_more_messages = self.wait_for_handler().await;
+        // Whatever the result, the session ends.
+        let unbind = Pdu::Unbind(HeaderOnlyBody);
+        let _ = self.session.link().request(&unbind).await;
+    }
+
+    /// Waits until every message has its answer, but not forever. New messages are
+    /// refused until the permit is dropped.
+    async fn wait_for_handler(&self) -> Option<SemaphorePermit<'_>> {
         // The window is at most `MAX_WINDOW`.
         let all = u32::try_from(self.window).unwrap_or(u32::MAX);
-        let _ = time::timeout(
-            self.config.request_timeout,
-            self.in_progress.acquire_many(all),
-        )
-        .await;
+        let permit = self.in_progress.acquire_many(all);
+        time::timeout(self.config.request_timeout, permit)
+            .await
+            .ok()?
+            .ok()
     }
 }
 
