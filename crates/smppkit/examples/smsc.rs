@@ -10,6 +10,7 @@
 //! It keeps nothing: a receipt is lost if the ESME is gone. A real SMSC stores it, and
 //! sends it in `Handler::bound`.
 
+use std::pin::pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -74,7 +75,12 @@ async fn main() -> std::io::Result<()> {
     let server = Server::new(smsc).start("127.0.0.1:2775").await?;
     println!("listening on {}, Ctrl-C to stop", server.addr());
 
-    while let Some(sent) = submitted.recv().await {
+    let mut ctrl_c = pin!(tokio::signal::ctrl_c());
+    loop {
+        let sent = tokio::select! {
+            Some(sent) = submitted.recv() => sent,
+            _ = &mut ctrl_c => break,
+        };
         tokio::time::sleep(Duration::from_secs(1)).await;
         let mut receipt = DeliveryReceipt::new(sent.message_id, MessageState::Delivered);
         receipt.submit_date = Some(format_date(sent.date));
@@ -85,5 +91,8 @@ async fn main() -> std::io::Result<()> {
             Err(e) => println!("receipt {} lost: {e}", receipt.message_id),
         }
     }
+    println!("stopping");
+    let cut = server.shutdown(Duration::from_secs(10)).await;
+    println!("stopped, {cut} connections cut");
     Ok(())
 }

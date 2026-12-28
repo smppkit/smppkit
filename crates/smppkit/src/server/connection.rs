@@ -4,11 +4,11 @@ use std::future::Future;
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time;
 
 use super::sessions::{Sessions, Slot};
-use super::{Addrs, BindRequest, BindType, Config, Handler, Session, SessionInfo};
+use super::{Addrs, BindRequest, BindType, Config, Handler, Session, SessionInfo, Stop};
 use crate::codec::{
     BindResp, CommandId, CommandStatus, DataSmResp, DecodeError, Header, HeaderOnlyBody, Pdu,
     SmppVersion, SubmitSmResp, Tlv,
@@ -27,6 +27,7 @@ pub(super) async fn serve<S, H>(
     handler: Arc<H>,
     config: Arc<Config>,
     sessions: Arc<Sessions>,
+    mut stop: Stop,
 ) where
     S: AsyncRead + AsyncWrite + Send + 'static,
     H: Handler,
@@ -43,9 +44,12 @@ pub(super) async fn serve<S, H>(
         &config,
         &sessions,
     );
-    let Ok(Some(Bound { info, slot, window })) = time::timeout(config.bind_timeout, bind).await
-    else {
-        // Refused, too slow, or gone.
+    let bound = tokio::select! {
+        bound = time::timeout(config.bind_timeout, bind) => bound.ok().flatten(),
+        () = stop.requested() => None,
+    };
+    let Some(Bound { info, slot, window }) = bound else {
+        // Refused, too slow, gone, or the server stops.
         let _ = time::timeout(config.request_timeout, writer.shutdown()).await;
         return;
     };
@@ -76,7 +80,7 @@ pub(super) async fn serve<S, H>(
     let writer_ended = tokio::select! {
         () = connection.read_loop(reader) => false,
         () = link.keep_alive(config.enquire_link_interval) => false,
-        () = connection.leave_place() => false,
+        () = connection.leave(stop) => false,
         _ = &mut writer => true,
     };
     drop(connection);
@@ -314,26 +318,35 @@ impl<H: Handler> Connection<H> {
         }
     }
 
-    /// Ends the session properly when a newer one takes its place. Runs next to
-    /// `read_loop`, which reads the response.
-    async fn leave_place(&self) {
-        self.slot.taken().await;
-        let _no_more_messages = self.wait_for_handler().await;
+    /// Ends the session properly when the server stops, or when a newer session
+    /// takes its place. Runs next to `read_loop`, which reads the responses.
+    async fn leave(&self, mut stop: Stop) {
+        tokio::select! {
+            () = self.slot.taken() => {}
+            () = stop.requested() => {}
+        }
+        // From now on, no new message in either direction.
+        self.slot.release();
+        let messages = async {
+            self.wait_for_handler().await;
+            // Refuses the next ones. Unlike a permit kept here, it does not block
+            // the answer to an ESME that sends its own `unbind` now.
+            self.in_progress.close();
+        };
+        let idle = self.session.link().wait_until_idle();
+        let ((), _idle) = tokio::join!(messages, time::timeout(self.config.request_timeout, idle));
         // Whatever the result, the session ends.
         let unbind = Pdu::Unbind(HeaderOnlyBody);
         let _ = self.session.link().request(&unbind).await;
     }
 
     /// Waits until every message has its answer, but not forever. New messages are
-    /// refused until the permit is dropped.
-    async fn wait_for_handler(&self) -> Option<SemaphorePermit<'_>> {
+    /// refused meanwhile.
+    async fn wait_for_handler(&self) {
         // The window is at most `MAX_WINDOW`.
         let all = u32::try_from(self.window).unwrap_or(u32::MAX);
-        let permit = self.in_progress.acquire_many(all);
-        time::timeout(self.config.request_timeout, permit)
-            .await
-            .ok()?
-            .ok()
+        let permits = self.in_progress.acquire_many(all);
+        let _ = time::timeout(self.config.request_timeout, permits).await;
     }
 }
 
@@ -440,6 +453,8 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
+    use tokio::sync::watch;
+
     use super::*;
     use crate::codec::{BindBody, SubmitSm};
     use crate::server::{Limits, Server};
@@ -464,6 +479,7 @@ mod tests {
         let (server_end, mut esme) = tokio::io::duplex(1024);
         let Server { handler, config } = Server::new(AcceptAll);
         let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+        let (_running, stop) = watch::channel(None);
         tokio::spawn(serve(
             server_end,
             Addrs { peer, local: peer },
@@ -471,6 +487,7 @@ mod tests {
             Arc::new(handler),
             Arc::new(config),
             Arc::default(),
+            Stop(stop),
         ));
 
         let bind = Pdu::BindTransceiver(BindBody {
