@@ -96,6 +96,7 @@ impl Link {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(feature = "client")]
     pub(crate) fn version(&self) -> SmppVersion {
         self.version
     }
@@ -143,6 +144,12 @@ impl Link {
             .await
             .map_err(|_| RequestError::Closed)?;
         self.request(pdu).await
+    }
+
+    /// Whether [`Link::request_in_window`] would send at once.
+    #[cfg(feature = "server")]
+    pub(crate) fn has_room(&self) -> bool {
+        self.window.available_permits() > 0
     }
 
     /// Gives a response to the request `seq`, if it still waits.

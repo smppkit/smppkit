@@ -41,7 +41,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -56,6 +56,7 @@ use crate::codec::{
     MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
 use crate::privacy::mask_receipt_text;
+use crate::receipt::format_date;
 use crate::session::{Incoming, encode_pdu, read_pdu};
 
 use receipts::ReceiptQueue;
@@ -313,7 +314,7 @@ impl MockState {
             esm_class: sm.esm_class,
             data_coding: sm.data_coding,
             short_message,
-            submit_date: receipt_date(SystemTime::now()),
+            submit_date: format_date(SystemTime::now()),
         });
         message_id
     }
@@ -487,7 +488,7 @@ impl MockSmsc {
             "id:{message_id} sub:001 dlvrd:001 submit date:{} done date:{} \
              stat:DELIVRD err:000 text:",
             msg.submit_date,
-            receipt_date(SystemTime::now()),
+            format_date(SystemTime::now()),
         )
         .into_bytes();
         short_message.extend(msg.short_message.iter().take(20));
@@ -876,44 +877,9 @@ fn nack(status: CommandStatus) -> (Pdu, CommandStatus) {
     (Pdu::GenericNack(HeaderOnlyBody), status)
 }
 
-/// Formats a time as `YYMMDDhhmm` in UTC (Appendix B).
-fn receipt_date(time: SystemTime) -> String {
-    let secs = time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let (hour, minute) = (secs / 3600 % 24, secs / 60 % 60);
-    // Days to civil date. Years start in March, so that the leap day comes last.
-    let days = secs / 86_400 + 719_468; // since 0000-03-01
-    let era = days / 146_097;
-    let day_of_era = days % 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = (shifted_month + 2) % 12 + 1;
-    let year = era * 400 + year_of_era + u64::from(month <= 2);
-    format!("{:02}{month:02}{day:02}{hour:02}{minute:02}", year % 100)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn receipt_dates() {
-        for (secs, expected) in [
-            (0, "7001010000"),
-            (951_782_340, "0002282359"),   // the day before a leap day
-            (951_782_400, "0002290000"),   // 2000-02-29
-            (1_798_761_599, "2612312359"), // last second of 2026
-            (1_798_761_600, "2701010000"),
-        ] {
-            assert_eq!(
-                receipt_date(UNIX_EPOCH + Duration::from_secs(secs)),
-                expected
-            );
-        }
-    }
 
     #[test]
     fn message_id_length_limit() {

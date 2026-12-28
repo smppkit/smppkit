@@ -8,7 +8,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time;
 
-use super::{BindRequest, BindType, Config, Handler, Session};
+use super::sessions::Sessions;
+use super::{BindRequest, BindType, Config, Handler, Session, SessionInfo};
 use crate::codec::{
     BindResp, CommandId, CommandStatus, DataSmResp, DecodeError, Header, HeaderOnlyBody, Pdu,
     SmppVersion, SubmitSmResp, Tlv,
@@ -26,6 +27,7 @@ pub(super) async fn serve<S, H>(
     id: u64,
     handler: Arc<H>,
     config: Arc<Config>,
+    sessions: Arc<Sessions>,
 ) where
     S: AsyncRead + AsyncWrite + Send + 'static,
     H: Handler,
@@ -34,35 +36,40 @@ pub(super) async fn serve<S, H>(
     let mut reader = BufReader::new(reader);
 
     let bind = bind(&mut reader, &mut writer, peer_addr, id, &*handler, &config);
-    let Ok(Some(session)) = time::timeout(config.bind_timeout, bind).await else {
+    let Ok(Some(info)) = time::timeout(config.bind_timeout, bind).await else {
         // Refused, too slow, or gone.
         let _ = time::timeout(config.request_timeout, writer.shutdown()).await;
         return;
     };
 
     let (link, queue) = Link::new(LinkSettings {
-        version: session.version,
+        version: info.version,
         max_pdu_len: config.max_pdu_len,
         request_timeout: config.request_timeout,
         window: config.window,
         next_seq: 1,
     });
     let connection = Connection {
-        link: Arc::new(link),
-        session: Arc::new(session),
+        session: Session::new(info, link),
         handler,
+        sessions,
         slots: Arc::new(Semaphore::new(config.window)),
         config,
     };
-    let config = &connection.config;
+    let (config, link) = (&connection.config, connection.session.link());
     let mut writer = tokio::spawn(queue.write_to(writer, config.request_timeout));
+    // The bind response is sent: messages can follow.
+    connection.sessions.add(&connection.session);
+    let (handler, session) = (Arc::clone(&connection.handler), connection.session.clone());
+    tokio::spawn(async move { handler.bound(&session).await });
+
     // The first of them to end ends the session.
     let writer_ended = tokio::select! {
         () = connection.read_loop(reader) => false,
-        () = connection.link.keep_alive(config.enquire_link_interval) => false,
+        () = link.keep_alive(config.enquire_link_interval) => false,
         _ = &mut writer => true,
     };
-    connection.link.close();
+    drop(connection);
     if !writer_ended {
         let _ = writer.await;
     }
@@ -76,7 +83,7 @@ async fn bind<R, W, H>(
     id: u64,
     handler: &H,
     config: &Config,
-) -> Option<Session>
+) -> Option<SessionInfo>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -114,7 +121,7 @@ where
                             value: vec![SmppVersion::V3_4.interface_version()],
                         });
                     }
-                    session = Some(Session {
+                    session = Some(SessionInfo {
                         id,
                         peer_addr,
                         bind_type,
@@ -160,18 +167,19 @@ async fn send<W: AsyncWrite + Unpin>(
 
 /// A bound connection.
 struct Connection<H> {
-    link: Arc<Link>,
-    session: Arc<Session>,
+    session: Session,
     handler: Arc<H>,
+    sessions: Arc<Sessions>,
     /// One permit per message that the handler can work on.
     slots: Arc<Semaphore>,
     config: Arc<Config>,
 }
 
-/// The writer task ends when the link closes, also if the server is dropped.
+/// Also when the server is dropped. The writer task ends when the link closes.
 impl<H> Drop for Connection<H> {
     fn drop(&mut self) {
-        self.link.close();
+        self.sessions.remove(&self.session);
+        self.session.link().close();
     }
 }
 
@@ -179,7 +187,7 @@ impl<H: Handler> Connection<H> {
     /// Reads PDUs and answers them, until the ESME unbinds or disconnects.
     async fn read_loop<R: AsyncRead + Unpin>(&self, mut reader: R) {
         loop {
-            self.link.wait_for_room(MAX_UNREAD).await;
+            self.session.link().wait_for_room(MAX_UNREAD).await;
             let Ok(incoming) = read_pdu(&mut reader, self.config.max_pdu_len).await else {
                 return;
             };
@@ -187,7 +195,9 @@ impl<H: Handler> Connection<H> {
                 Incoming::Pdu(pdu, seq, status) => (pdu, seq, status),
                 Incoming::TooLong(header) => {
                     if let Some((nack, status)) = too_long(header) {
-                        self.link.respond(&nack, header.sequence_number, status);
+                        self.session
+                            .link()
+                            .respond(&nack, header.sequence_number, status);
                     }
                     continue;
                 }
@@ -199,30 +209,32 @@ impl<H: Handler> Connection<H> {
             };
             match pdu {
                 Pdu::SubmitSm(message) => {
-                    let (handler, session) = (Arc::clone(&self.handler), Arc::clone(&self.session));
+                    let (handler, session) = (Arc::clone(&self.handler), self.session.clone());
                     self.run(CommandId::SubmitSm, seq, async move {
                         handler.submit(&session, message).await
                     });
                 }
                 // `data_sm` does not exist in 3.3.
-                Pdu::DataSm(_) if !self.session.version.supports_tlvs() => {
+                Pdu::DataSm(_) if !self.session.version().supports_tlvs() => {
                     let (nack, status) = nack(CommandStatus::ESME_RINVCMDID);
-                    self.link.respond(&nack, seq, status);
+                    self.session.link().respond(&nack, seq, status);
                 }
                 Pdu::DataSm(message) => {
-                    let (handler, session) = (Arc::clone(&self.handler), Arc::clone(&self.session));
+                    let (handler, session) = (Arc::clone(&self.handler), self.session.clone());
                     self.run(CommandId::DataSm, seq, async move {
                         handler.submit_data(&session, message).await
                     });
                 }
-                Pdu::EnquireLink(_) => self.link.respond(
+                Pdu::EnquireLink(_) => self.session.link().respond(
                     &Pdu::EnquireLinkResp(HeaderOnlyBody),
                     seq,
                     CommandStatus::ESME_ROK,
                 ),
                 Pdu::Unbind(_) => {
+                    // Nobody reads the responses to new messages from now on.
+                    self.sessions.remove(&self.session);
                     self.wait_for_handler().await;
-                    self.link.respond(
+                    self.session.link().respond(
                         &Pdu::UnbindResp(HeaderOnlyBody),
                         seq,
                         CommandStatus::ESME_ROK,
@@ -232,7 +244,9 @@ impl<H: Handler> Connection<H> {
                 Pdu::BindTransmitter(_) | Pdu::BindReceiver(_) | Pdu::BindTransceiver(_) => {
                     self.refuse(pdu.command_id(), seq, CommandStatus::ESME_RALYBND);
                 }
-                pdu if pdu.command_id().is_response() => self.link.complete(seq, (pdu, status)),
+                pdu if pdu.command_id().is_response() => {
+                    self.session.link().complete(seq, (pdu, status))
+                }
                 // Requests that this server does not handle (§4.3).
                 pdu => self.refuse(pdu.command_id(), seq, CommandStatus::ESME_RINVCMDID),
             }
@@ -244,14 +258,14 @@ impl<H: Handler> Connection<H> {
     where
         F: Future<Output = Result<String, CommandStatus>> + Send + 'static,
     {
-        if !self.session.bind_type.can_submit() {
+        if !self.session.bind_type().can_submit() {
             return self.refuse(command, seq, CommandStatus::ESME_RINVBNDSTS);
         }
         let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
             return self.refuse(command, seq, CommandStatus::ESME_RTHROTTLED);
         };
         let answer = Answer {
-            link: Arc::clone(&self.link),
+            session: self.session.clone(),
             command,
             seq,
             // If the handler panics.
@@ -263,7 +277,7 @@ impl<H: Handler> Connection<H> {
 
     fn refuse(&self, command: CommandId, seq: u32, status: CommandStatus) {
         if let Some((response, status)) = refuse(command, status) {
-            self.link.respond(&response, seq, status);
+            self.session.link().respond(&response, seq, status);
         }
     }
 
@@ -278,7 +292,7 @@ impl<H: Handler> Connection<H> {
 /// The answer to a message, sent when dropped: there is always one, even if the
 /// handler panics.
 struct Answer {
-    link: Arc<Link>,
+    session: Session,
     command: CommandId,
     seq: u32,
     result: Result<String, CommandStatus>,
@@ -297,9 +311,10 @@ impl Drop for Answer {
         let status = match std::mem::replace(&mut self.result, Err(CommandStatus::ESME_RSYSERR)) {
             Ok(message_id) => {
                 let response = message_response(self.command, message_id);
-                let sent = self
-                    .link
-                    .try_respond(&response, self.seq, CommandStatus::ESME_ROK);
+                let sent =
+                    self.session
+                        .link()
+                        .try_respond(&response, self.seq, CommandStatus::ESME_ROK);
                 if sent.is_ok() {
                     return;
                 }
@@ -309,7 +324,7 @@ impl Drop for Answer {
             Err(status) => error(status),
         };
         let response = message_response(self.command, String::new());
-        self.link.respond(&response, self.seq, status);
+        self.session.link().respond(&response, self.seq, status);
     }
 }
 
@@ -406,6 +421,7 @@ mod tests {
             1,
             Arc::new(handler),
             Arc::new(config),
+            Arc::default(),
         ));
 
         let bind = Pdu::BindTransceiver(BindBody {

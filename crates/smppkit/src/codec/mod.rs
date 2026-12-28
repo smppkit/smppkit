@@ -54,7 +54,7 @@ pub use query_sm::{QuerySm, QuerySmResp};
 pub use replace_sm::ReplaceSm;
 pub use submit_multi::{Destination, SubmitMulti, SubmitMultiResp, UnsuccessfulSme};
 pub use submit_sm::{DeliverSmResp, SubmitSm, SubmitSmResp};
-#[cfg(feature = "client")]
+#[cfg(any(feature = "client", feature = "server"))]
 pub(crate) use tlv::DisplayTag;
 pub use tlv::Tlv;
 pub use version::SmppVersion;

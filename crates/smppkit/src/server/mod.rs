@@ -4,7 +4,7 @@
 //! then give it to a [`Server`]. The server does the rest: sessions, window,
 //! `enquire_link`, errors.
 //!
-//! In progress: the server receives messages, but does not send receipts yet.
+//! In progress: no limits per account, no clean shutdown and no TLS yet.
 //!
 //! To test an ESME, use the mock SMSC of the `testkit` feature instead.
 //!
@@ -42,7 +42,28 @@
 //! # }
 //! ```
 
+//!
+//! # Receipts and incoming messages
+//!
+//! [`ServerHandle::deliver`] sends a message to an account, on one of its sessions
+//! that can receive. Build a receipt with
+//! [`DeliveryReceipt::to_deliver_sm`](crate::receipt::DeliveryReceipt::to_deliver_sm).
+//!
+//! The server stores nothing: when the account is not connected, your application
+//! keeps the message. To lose none:
+//!
+//! 1. Store the message, then call [`ServerHandle::deliver`].
+//! 2. Remove it once this returns `Ok`.
+//! 3. In [`Handler::bound`], send what is still stored.
+//!
+//! As with any SMSC, an ESME can get the same message twice, if the connection
+//! closes before its response.
+//!
+//! To send a receipt from [`Handler::submit`], let another task do it after a
+//! moment. Otherwise it can reach the ESME before the `message_id` does.
+
 mod connection;
+mod sessions;
 
 use std::fmt;
 use std::future::Future;
@@ -56,9 +77,12 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time;
 
 use crate::codec::{
-    BindBody, BindResp, CommandStatus, DEFAULT_MAX_PDU_LEN, DataSm, MAX_PDU_LEN, Pdu, SmppVersion,
-    SubmitSm,
+    BindBody, BindResp, CommandStatus, DEFAULT_MAX_PDU_LEN, DataSm, DisplayTag, EncodeError,
+    MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, Tlv,
 };
+use crate::session::{Link, RequestError};
+
+use sessions::Sessions;
 
 /// Largest [`Server::window`].
 const MAX_WINDOW: usize = 65_535;
@@ -108,6 +132,17 @@ pub trait Handler: Send + Sync + 'static {
         message: DataSm,
     ) -> impl Future<Output = Result<String, CommandStatus>> + Send {
         self.submit(session, message.into())
+    }
+
+    /// Called when a session is bound and ready. By default, does nothing.
+    ///
+    /// The place to send what waits for this account, with [`Session::deliver`],
+    /// if [`BindType::can_deliver`]. Runs in its own task, so it can take its time.
+    /// It is not stopped when the session closes: [`Session::deliver`] then returns
+    /// [`DeliverError::Closed`].
+    fn bound(&self, session: &Session) -> impl Future<Output = ()> + Send {
+        let _ = session;
+        async {}
     }
 }
 
@@ -204,8 +239,18 @@ impl fmt::Debug for BindRequest {
 
 /// A bound ESME. One account can have several sessions, with the same
 /// [`Session::system_id`].
-#[derive(Debug)]
-pub struct Session {
+///
+/// Clones are the same session. Keeping one does not keep the connection open.
+#[derive(Clone)]
+pub struct Session(Arc<SessionInner>);
+
+struct SessionInner {
+    info: SessionInfo,
+    link: Link,
+}
+
+/// What is known of a session once its bind is accepted.
+struct SessionInfo {
     id: u64,
     peer_addr: SocketAddr,
     bind_type: BindType,
@@ -214,30 +259,153 @@ pub struct Session {
 }
 
 impl Session {
+    fn new(info: SessionInfo, link: Link) -> Self {
+        Self(Arc::new(SessionInner { info, link }))
+    }
+
+    fn link(&self) -> &Link {
+        &self.0.link
+    }
+
     /// Number of this session, unique on this server until it stops.
     pub fn id(&self) -> u64 {
-        self.id
+        self.0.info.id
     }
 
     /// Address of the ESME.
     pub fn peer_addr(&self) -> SocketAddr {
-        self.peer_addr
+        self.0.info.peer_addr
     }
 
     /// Type of bind.
     pub fn bind_type(&self) -> BindType {
-        self.bind_type
+        self.0.info.bind_type
     }
 
     /// Account of the ESME, accepted by [`Handler::bind`].
     pub fn system_id(&self) -> &str {
-        &self.system_id
+        &self.0.info.system_id
     }
 
     /// SMPP version announced by the ESME. On a 3.3 session, the server sends no
     /// TLV and refuses `data_sm`, which does not exist in 3.3.
     pub fn version(&self) -> SmppVersion {
-        self.version
+        self.0.info.version
+    }
+
+    /// Send a `deliver_sm` (§4.6) on this session, and wait until the ESME accepts
+    /// it. Same as [`ServerHandle::deliver`], but never uses another session.
+    pub async fn deliver(&self, mut message: SubmitSm) -> Result<(), DeliverError> {
+        if !self.bind_type().can_deliver() {
+            return Err(DeliverError::NoReceiver);
+        }
+        if !self.version().supports_tlvs() {
+            // They only repeat the text of a receipt.
+            message
+                .tlvs
+                .retain(|tlv| !matches!(tlv.tag, Tlv::RECEIPTED_MESSAGE_ID | Tlv::MESSAGE_STATE));
+        }
+        self.link().check_tlvs(&message.tlvs)?;
+        let request = Pdu::DeliverSm(message);
+        match self.link().request_in_window(&request).await? {
+            (Pdu::DeliverSmResp(_), CommandStatus::ESME_ROK) => Ok(()),
+            (Pdu::DeliverSmResp(_) | Pdu::GenericNack(_), status) => {
+                Err(DeliverError::Rejected(status))
+            }
+            _ => Err(DeliverError::UnexpectedResponse),
+        }
+    }
+
+    /// Same with a `data_sm` (§4.7), which needs a 3.4 session. See
+    /// [`ServerHandle::deliver_data`].
+    pub async fn deliver_data(&self, message: DataSm) -> Result<(), DeliverError> {
+        if !self.can_take_data() {
+            return Err(DeliverError::NoReceiver);
+        }
+        let request = Pdu::DataSm(message);
+        match self.link().request_in_window(&request).await? {
+            (Pdu::DataSmResp(_), CommandStatus::ESME_ROK) => Ok(()),
+            (Pdu::DataSmResp(_) | Pdu::GenericNack(_), status) => {
+                Err(DeliverError::Rejected(status))
+            }
+            _ => Err(DeliverError::UnexpectedResponse),
+        }
+    }
+
+    /// `data_sm` does not exist in 3.3.
+    fn can_take_data(&self) -> bool {
+        self.bind_type().can_deliver() && self.version().supports_tlvs()
+    }
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("id", &self.id())
+            .field("peer_addr", &self.peer_addr())
+            .field("bind_type", &self.bind_type())
+            .field("system_id", &self.system_id())
+            .field("version", &self.version())
+            .finish()
+    }
+}
+
+/// Why a message was not delivered to an ESME.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeliverError {
+    /// The account has no session that can take the message: not connected, or only
+    /// as a transmitter. For a `data_sm`, also when it only speaks SMPP 3.3.
+    /// Nothing was sent. Try again in [`Handler::bound`].
+    NoReceiver,
+    /// The ESME refused the message, with a non-OK `command_status` or a
+    /// `generic_nack`. `ESME_RMSGQFUL` or `ESME_RX_T_APPN` ask to try again later.
+    Rejected(CommandStatus),
+    /// No response in time, see [`Server::request_timeout`]. The ESME may still
+    /// have the message.
+    Timeout,
+    /// The session closed before the response. The ESME may still have the message.
+    Closed,
+    /// The ESME answered with a PDU of the wrong type.
+    UnexpectedResponse,
+    /// The message cannot be encoded, for example because an address is too long.
+    /// Nothing was sent.
+    Encode(EncodeError),
+    /// The message has a TLV, but the ESME only speaks SMPP 3.3. Nothing was sent.
+    TlvNotSupported {
+        /// Tag of the first TLV in the message.
+        tag: u16,
+    },
+}
+
+impl fmt::Display for DeliverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoReceiver => write!(f, "no session can receive the message"),
+            Self::Rejected(s) => write!(f, "message rejected: command_status={s}"),
+            Self::Timeout => write!(f, "no response in time"),
+            Self::Closed => write!(f, "session closed"),
+            Self::UnexpectedResponse => write!(f, "response of the wrong type"),
+            Self::Encode(e) => write!(f, "encode error: {e}"),
+            Self::TlvNotSupported { tag } => write!(
+                f,
+                "TLV {} cannot be sent: the ESME did not announce SMPP 3.4",
+                DisplayTag(*tag)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DeliverError {}
+
+impl From<RequestError> for DeliverError {
+    fn from(e: RequestError) -> Self {
+        match e {
+            RequestError::Encode(e) => Self::Encode(e),
+            RequestError::Timeout => Self::Timeout,
+            RequestError::Closed => Self::Closed,
+            RequestError::TlvNotSupported { tag } => Self::TlvNotSupported { tag },
+        }
     }
 }
 
@@ -289,6 +457,9 @@ impl<H: Handler> Server<H> {
     /// nearest one.
     ///
     /// A message over the window is refused with `ESME_RTHROTTLED`.
+    ///
+    /// Also how many [`ServerHandle::deliver`] can wait for a response on one
+    /// session. The next ones wait for their turn.
     pub fn window(mut self, window: usize) -> Self {
         self.config.window = window.clamp(1, MAX_WINDOW);
         self
@@ -347,16 +518,29 @@ impl<H: Handler> Server<H> {
 
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
-        let task = tokio::spawn(accept_loop(listener, Arc::new(handler), Arc::new(config)));
-        Ok(ServerHandle { addr, task })
+        let sessions = Arc::new(Sessions::default());
+        let task = tokio::spawn(accept_loop(
+            listener,
+            Arc::new(handler),
+            Arc::new(config),
+            Arc::clone(&sessions),
+        ));
+        Ok(ServerHandle {
+            addr,
+            sessions,
+            task,
+        })
     }
 }
 
 /// A running server. Dropping it stops the server and closes the connections.
 /// Calls of the [`Handler`] in progress still run to their end.
+///
+/// Put it in an [`Arc`] to deliver messages from several tasks.
 #[must_use = "the server stops when its handle is dropped"]
 pub struct ServerHandle {
     addr: SocketAddr,
+    sessions: Arc<Sessions>,
     task: JoinHandle<()>,
 }
 
@@ -364,6 +548,33 @@ impl ServerHandle {
     /// Address that the server listens on.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Send a `deliver_sm` (§4.6) to the account `system_id`, and wait until the
+    /// ESME accepts it: a receipt, or a message from a phone.
+    ///
+    /// It goes to a receiver or transceiver session of this account. With several
+    /// ones, each takes its turn, unless its [`Server::window`] is full.
+    ///
+    /// Nothing is sent again: see the [module documentation](self) to lose no
+    /// message.
+    pub async fn deliver(&self, system_id: &str, message: SubmitSm) -> Result<(), DeliverError> {
+        let session = self
+            .sessions
+            .pick(system_id, |s| s.bind_type().can_deliver());
+        session
+            .ok_or(DeliverError::NoReceiver)?
+            .deliver(message)
+            .await
+    }
+
+    /// Same with a `data_sm` (§4.7). Only goes to an SMPP 3.4 session.
+    pub async fn deliver_data(&self, system_id: &str, message: DataSm) -> Result<(), DeliverError> {
+        let session = self.sessions.pick(system_id, Session::can_take_data);
+        session
+            .ok_or(DeliverError::NoReceiver)?
+            .deliver_data(message)
+            .await
     }
 }
 
@@ -374,7 +585,12 @@ impl Drop for ServerHandle {
 }
 
 /// Never ends by itself. When aborted, its connections are too.
-async fn accept_loop<H: Handler>(listener: TcpListener, handler: Arc<H>, config: Arc<Config>) {
+async fn accept_loop<H: Handler>(
+    listener: TcpListener,
+    handler: Arc<H>,
+    config: Arc<Config>,
+    sessions: Arc<Sessions>,
+) {
     let mut connections = JoinSet::new();
     let mut next_id = 1;
     loop {
@@ -396,6 +612,7 @@ async fn accept_loop<H: Handler>(listener: TcpListener, handler: Arc<H>, config:
             next_id,
             Arc::clone(&handler),
             Arc::clone(&config),
+            Arc::clone(&sessions),
         ));
         next_id += 1;
     }

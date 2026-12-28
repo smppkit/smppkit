@@ -20,6 +20,11 @@
 //! assert_eq!(receipt.message_id, "42");
 //! assert_eq!(receipt.state, Some(MessageState::Delivered));
 //! ```
+//!
+//! An SMSC does the reverse with [`DeliveryReceipt::new`] and
+//! [`DeliveryReceipt::to_deliver_sm`].
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::codec::{QuerySmResp, SubmitSm, Tlv};
 
@@ -28,7 +33,8 @@ const MESSAGE_TYPE_MASK: u8 = 0b0011_1100;
 const DELIVERY_RECEIPT: u8 = 0b0000_0100;
 const INTERMEDIATE_NOTIFICATION: u8 = 0b0010_0000;
 
-/// A parsed delivery receipt. See [`SubmitSm::delivery_receipt`].
+/// A delivery receipt: parsed with [`SubmitSm::delivery_receipt`], or created with
+/// [`DeliveryReceipt::new`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DeliveryReceipt {
@@ -92,6 +98,37 @@ impl MessageState {
             7 => Self::Unknown,
             8 => Self::Rejected,
             other => Self::Other(other.to_string()),
+        }
+    }
+
+    /// The reverse of [`MessageState::from_code`]. `None` for a word that is not in
+    /// the spec.
+    fn code(&self) -> Option<u8> {
+        Some(match self {
+            Self::Enroute => 1,
+            Self::Delivered => 2,
+            Self::Expired => 3,
+            Self::Deleted => 4,
+            Self::Undeliverable => 5,
+            Self::Accepted => 6,
+            Self::Unknown => 7,
+            Self::Rejected => 8,
+            Self::Other(value) => return value.parse().ok(),
+        })
+    }
+
+    /// The 7-letter form of Appendix B.
+    fn as_text(&self) -> &str {
+        match self {
+            Self::Enroute => "ENROUTE",
+            Self::Delivered => "DELIVRD",
+            Self::Expired => "EXPIRED",
+            Self::Deleted => "DELETED",
+            Self::Undeliverable => "UNDELIV",
+            Self::Accepted => "ACCEPTD",
+            Self::Unknown => "UNKNOWN",
+            Self::Rejected => "REJECTD",
+            Self::Other(value) => value,
         }
     }
 
@@ -199,6 +236,109 @@ impl DeliveryReceipt {
     pub fn parse_text(text: &[u8]) -> Option<Self> {
         Some(parse_fields(text)).filter(|r| !r.message_id.is_empty())
     }
+
+    /// A receipt to send, for one message. Counts it as delivered if `state` says
+    /// so, with the error code `000`. The dates and the text are missing: set the
+    /// fields to add them.
+    ///
+    /// ```
+    /// use std::time::SystemTime;
+    /// use smppkit::codec::SubmitSm;
+    /// use smppkit::receipt::{DeliveryReceipt, MessageState, format_date};
+    ///
+    /// let message = SubmitSm::new("12345", "33600000000", b"Hello");
+    ///
+    /// let mut receipt = DeliveryReceipt::new("42", MessageState::Delivered);
+    /// receipt.done_date = Some(format_date(SystemTime::now()));
+    /// let deliver = receipt.to_deliver_sm(&message);
+    /// assert_eq!(deliver.destination_addr, "12345");
+    /// assert_eq!(deliver.delivery_receipt(), Some(receipt));
+    /// ```
+    pub fn new(message_id: impl Into<String>, state: MessageState) -> Self {
+        Self {
+            message_id: message_id.into(),
+            submitted: Some(1),
+            delivered: Some(u32::from(state == MessageState::Delivered)),
+            state: Some(state),
+            submit_date: None,
+            done_date: None,
+            error: Some("000".to_owned()),
+            text: None,
+        }
+    }
+
+    /// Writes the text of the receipt, in the format of Appendix B. Leaves out the
+    /// fields that are `None`. The reverse of [`DeliveryReceipt::parse_text`].
+    pub fn to_text(&self) -> Vec<u8> {
+        let count = |n: Option<u32>| n.map(|n| format!("{n:03}"));
+        let mut text = format!("id:{}", self.message_id);
+        for (key, value) in [
+            ("sub", count(self.submitted)),
+            ("dlvrd", count(self.delivered)),
+            ("submit date", self.submit_date.clone()),
+            ("done date", self.done_date.clone()),
+            ("stat", self.state.as_ref().map(|s| s.as_text().to_owned())),
+            ("err", self.error.clone()),
+        ] {
+            if let Some(value) = value {
+                text.push_str(&format!(" {key}:{value}"));
+            }
+        }
+        let mut text = text.into_bytes();
+        if let Some(start) = &self.text {
+            text.extend_from_slice(b" text:");
+            text.extend_from_slice(start);
+        }
+        text
+    }
+
+    /// The `deliver_sm` that carries this receipt to the sender of `message`: from
+    /// its destination address to its source address.
+    ///
+    /// The `receipted_message_id` and `message_state` TLVs (§5.3.2.12, §5.3.2.35)
+    /// repeat the text. The server leaves them out for an SMPP 3.3 ESME.
+    pub fn to_deliver_sm(&self, message: &SubmitSm) -> SubmitSm {
+        let mut tlvs = vec![Tlv {
+            tag: Tlv::RECEIPTED_MESSAGE_ID,
+            value: [self.message_id.as_bytes(), b"\0"].concat(),
+        }];
+        if let Some(code) = self.state.as_ref().and_then(MessageState::code) {
+            tlvs.push(Tlv {
+                tag: Tlv::MESSAGE_STATE,
+                value: vec![code],
+            });
+        }
+        SubmitSm {
+            source_addr_ton: message.dest_addr_ton,
+            source_addr_npi: message.dest_addr_npi,
+            source_addr: message.destination_addr.clone(),
+            dest_addr_ton: message.source_addr_ton,
+            dest_addr_npi: message.source_addr_npi,
+            destination_addr: message.source_addr.clone(),
+            esm_class: DELIVERY_RECEIPT,
+            short_message: self.to_text(),
+            tlvs,
+            ..SubmitSm::default()
+        }
+    }
+}
+
+/// Formats a time as `YYMMDDhhmm` in UTC, for the dates of a receipt (Appendix B).
+pub fn format_date(time: SystemTime) -> String {
+    let secs = time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (hour, minute) = (secs / 3600 % 24, secs / 60 % 60);
+    // Days to civil date. Years start in March, so that the leap day comes last.
+    let days = secs / 86_400 + 719_468; // since 0000-03-01
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = (shifted_month + 2) % 12 + 1;
+    let year = era * 400 + year_of_era + u64::from(month <= 2);
+    format!("{:02}{month:02}{day:02}{hour:02}{minute:02}", year % 100)
 }
 
 /// Parses what can be; `message_id` is empty when missing.
@@ -269,4 +409,26 @@ fn find_key(bytes: &[u8], key: &[u8]) -> Option<usize> {
             previous = first;
             word_start && window.eq_ignore_ascii_case(key)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn receipt_dates() {
+        for (secs, expected) in [
+            (0, "7001010000"),
+            (951_782_340, "0002282359"),   // the day before a leap day
+            (951_782_400, "0002290000"),   // 2000-02-29
+            (1_798_761_599, "2612312359"), // last second of 2026
+            (1_798_761_600, "2701010000"),
+        ] {
+            assert_eq!(
+                format_date(UNIX_EPOCH + Duration::from_secs(secs)),
+                expected
+            );
+        }
+    }
 }

@@ -142,3 +142,49 @@ fn never_panics() {
         let _ = DeliveryReceipt::parse_text(&bytes);
     }
 }
+
+/// What an SMSC writes, a client reads.
+#[test]
+fn written_receipt() {
+    use MessageState::*;
+    let message = SubmitSm::new("12345", "33600000000", "Hello")
+        .source_ton_npi(5, 0)
+        .dest_ton_npi(1, 1);
+    let mut receipt = DeliveryReceipt::new("0123456789", Delivered);
+    receipt.submit_date = Some("2612271502".into());
+    receipt.done_date = Some("2612271503".into());
+    receipt.text = Some(b"Hello id:9 stat:EXPIRED".to_vec());
+    assert_eq!(receipt.to_text(), TEXT);
+
+    let sm = receipt.to_deliver_sm(&message);
+    assert_eq!(sm.esm_class, 0x04);
+    assert_eq!((sm.source_addr_ton, sm.source_addr_npi), (1, 1));
+    assert_eq!(sm.source_addr, "33600000000");
+    assert_eq!((sm.dest_addr_ton, sm.dest_addr_npi), (5, 0));
+    assert_eq!(sm.destination_addr, "12345");
+    assert_eq!(sm.tlvs, [tlv(0x001E, b"0123456789\0"), tlv(0x0427, &[2])]);
+    assert_eq!(sm.delivery_receipt(), Some(receipt));
+
+    for (state, tlvs) in [
+        (Enroute, 2),
+        (Expired, 2),
+        (Deleted, 2),
+        (Undeliverable, 2),
+        (Accepted, 2),
+        (Unknown, 2),
+        (Rejected, 2),
+        (Other("9".into()), 2),
+        // No number for the TLV: the text says it.
+        (Other("SKIPPED".into()), 1),
+    ] {
+        let receipt = DeliveryReceipt::new("1", state);
+        assert_eq!(receipt.delivered, Some(0));
+        assert_eq!(
+            DeliveryReceipt::parse_text(&receipt.to_text()),
+            Some(receipt.clone())
+        );
+        let sm = receipt.to_deliver_sm(&message);
+        assert_eq!(sm.tlvs.len(), tlvs);
+        assert_eq!(sm.delivery_receipt(), Some(receipt));
+    }
+}

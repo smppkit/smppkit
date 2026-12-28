@@ -1,4 +1,5 @@
-//! A small SMSC: one account, and the messages go to the screen.
+//! A small SMSC: one account, the messages go to the screen, and their receipts come
+//! back one second later.
 //!
 //! ```sh
 //! cargo run --example smsc --features server
@@ -6,16 +7,28 @@
 //!     --to 33600000000 --text "Hello"
 //! ```
 //!
-//! It does not send receipts yet.
+//! It keeps nothing: a receipt is lost if the ESME is gone. A real SMSC stores it, and
+//! sends it in `Handler::bound`.
 
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, SystemTime};
 
 use smppkit::codec::{CommandStatus, SubmitSm};
+use smppkit::receipt::{DeliveryReceipt, MessageState, format_date};
 use smppkit::server::{BindRequest, Handler, Server, Session};
+use tokio::sync::mpsc;
 
-#[derive(Default)]
+/// A message to send a receipt for.
+struct Submitted {
+    system_id: String,
+    message_id: String,
+    date: SystemTime,
+    message: SubmitSm,
+}
+
 struct MySmsc {
     last_id: AtomicU32,
+    submitted: mpsc::UnboundedSender<Submitted>,
 }
 
 impl Handler for MySmsc {
@@ -39,15 +52,38 @@ impl Handler for MySmsc {
             message.content().len(),
             message.destination_addr
         );
+        if message.registered_delivery != 0 {
+            let _ = self.submitted.send(Submitted {
+                system_id: session.system_id().to_owned(),
+                message_id: id.to_string(),
+                date: SystemTime::now(),
+                message,
+            });
+        }
         Ok(id.to_string())
     }
 }
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let server = Server::new(MySmsc::default())
-        .start("127.0.0.1:2775")
-        .await?;
+    let (tx, mut submitted) = mpsc::unbounded_channel();
+    let smsc = MySmsc {
+        last_id: AtomicU32::new(0),
+        submitted: tx,
+    };
+    let server = Server::new(smsc).start("127.0.0.1:2775").await?;
     println!("listening on {}, Ctrl-C to stop", server.addr());
-    std::future::pending().await
+
+    while let Some(sent) = submitted.recv().await {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut receipt = DeliveryReceipt::new(sent.message_id, MessageState::Delivered);
+        receipt.submit_date = Some(format_date(sent.date));
+        receipt.done_date = Some(format_date(SystemTime::now()));
+        let deliver = receipt.to_deliver_sm(&sent.message);
+        match server.deliver(&sent.system_id, deliver).await {
+            Ok(()) => println!("receipt {} delivered", receipt.message_id),
+            Err(e) => println!("receipt {} lost: {e}", receipt.message_id),
+        }
+    }
+    Ok(())
 }
