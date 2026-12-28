@@ -1,8 +1,9 @@
 //! Top-level [`Pdu`] enum: one decoded SMPP frame ready for the session layer.
 
 use super::{
-    BindBody, BindResp, CommandId, CommandStatus, DecodeError, DeliverSmResp, EncodeError,
-    HEADER_LEN, Header, HeaderOnlyBody, SubmitSm, SubmitSmResp, header,
+    AlertNotification, BindBody, BindResp, CancelSm, CommandId, CommandStatus, DataSm, DataSmResp,
+    DecodeError, DeliverSmResp, EncodeError, HEADER_LEN, Header, HeaderOnlyBody, Outbind, QuerySm,
+    QuerySmResp, ReplaceSm, SubmitMulti, SubmitMultiResp, SubmitSm, SubmitSmResp, header,
 };
 
 /// A fully-decoded SMPP 3.4 PDU — header dispatched to the right body type.
@@ -11,7 +12,7 @@ use super::{
 /// [`Pdu::decode`] so that callers can correlate responses with requests
 /// without matching on every variant.
 ///
-/// Unknown or unimplemented `command_id` values land in [`Pdu::Unknown`] so
+/// Unknown `command_id` values land in [`Pdu::Unknown`] so
 /// the session layer can respond with `generic_nack` without losing framing
 /// information.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +47,31 @@ pub enum Pdu {
     EnquireLink(HeaderOnlyBody),
     /// `enquire_link_resp` response (§4.11.2).
     EnquireLinkResp(HeaderOnlyBody),
-    /// A PDU with an unrecognised or not-yet-implemented `command_id`.
+    /// `data_sm` request (§4.7.1).
+    DataSm(DataSm),
+    /// `data_sm_resp` response (§4.7.2).
+    DataSmResp(DataSmResp),
+    /// `query_sm` request (§4.8.1).
+    QuerySm(QuerySm),
+    /// `query_sm_resp` response (§4.8.2).
+    QuerySmResp(QuerySmResp),
+    /// `cancel_sm` request (§4.9.1).
+    CancelSm(CancelSm),
+    /// `cancel_sm_resp` response (§4.9.2).
+    CancelSmResp(HeaderOnlyBody),
+    /// `replace_sm` request (§4.10.1).
+    ReplaceSm(ReplaceSm),
+    /// `replace_sm_resp` response (§4.10.2).
+    ReplaceSmResp(HeaderOnlyBody),
+    /// `submit_multi` request (§4.5.1).
+    SubmitMulti(SubmitMulti),
+    /// `submit_multi_resp` response (§4.5.2).
+    SubmitMultiResp(SubmitMultiResp),
+    /// `outbind` request, without a response (§4.1.7.1).
+    Outbind(Outbind),
+    /// `alert_notification` request, without a response (§4.12.1).
+    AlertNotification(AlertNotification),
+    /// A PDU with a `command_id` that SMPP 3.4 does not define.
     ///
     /// The session layer should reply with `generic_nack` and
     /// `ESME_RINVCMDID` (§4.3).
@@ -102,7 +127,23 @@ impl Pdu {
             CommandId::GenericNack => Self::GenericNack(HeaderOnlyBody::decode_body(body)?),
             CommandId::EnquireLink => Self::EnquireLink(HeaderOnlyBody::decode_body(body)?),
             CommandId::EnquireLinkResp => Self::EnquireLinkResp(HeaderOnlyBody::decode_body(body)?),
-            _ => Self::Unknown {
+            CommandId::DataSm => Self::DataSm(DataSm::decode_body(body)?),
+            CommandId::DataSmResp => Self::DataSmResp(DataSmResp::decode_body(body)?),
+            CommandId::QuerySm => Self::QuerySm(QuerySm::decode_body(body)?),
+            CommandId::QuerySmResp => Self::QuerySmResp(QuerySmResp::decode_body(body)?),
+            CommandId::CancelSm => Self::CancelSm(CancelSm::decode_body(body)?),
+            CommandId::CancelSmResp => Self::CancelSmResp(HeaderOnlyBody::decode_body(body)?),
+            CommandId::ReplaceSm => Self::ReplaceSm(ReplaceSm::decode_body(body)?),
+            CommandId::ReplaceSmResp => Self::ReplaceSmResp(HeaderOnlyBody::decode_body(body)?),
+            CommandId::SubmitMulti => Self::SubmitMulti(SubmitMulti::decode_body(body)?),
+            CommandId::SubmitMultiResp => {
+                Self::SubmitMultiResp(SubmitMultiResp::decode_body(body)?)
+            }
+            CommandId::Outbind => Self::Outbind(Outbind::decode_body(body)?),
+            CommandId::AlertNotification => {
+                Self::AlertNotification(AlertNotification::decode_body(body)?)
+            }
+            CommandId::Other(_) => Self::Unknown {
                 header,
                 body: body.to_vec(),
             },
@@ -149,6 +190,20 @@ impl Pdu {
             Self::EnquireLinkResp(p) => {
                 p.encode_enquire_link_resp(sequence_number, command_status, out)
             }
+            Self::DataSm(p) => p.encode(sequence_number, out),
+            Self::DataSmResp(p) => p.encode(sequence_number, command_status, out),
+            Self::QuerySm(p) => p.encode(sequence_number, out),
+            Self::QuerySmResp(p) => p.encode(sequence_number, command_status, out),
+            Self::CancelSm(p) => p.encode(sequence_number, out),
+            Self::CancelSmResp(p) => p.encode_cancel_sm_resp(sequence_number, command_status, out),
+            Self::ReplaceSm(p) => p.encode(sequence_number, out),
+            Self::ReplaceSmResp(p) => {
+                p.encode_replace_sm_resp(sequence_number, command_status, out)
+            }
+            Self::SubmitMulti(p) => p.encode(sequence_number, out),
+            Self::SubmitMultiResp(p) => p.encode(sequence_number, command_status, out),
+            Self::Outbind(p) => p.encode(sequence_number, out),
+            Self::AlertNotification(p) => p.encode(sequence_number, out),
             Self::Unknown {
                 header: Header { command_id, .. },
                 body,

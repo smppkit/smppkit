@@ -23,6 +23,14 @@ pub enum DecodeError {
         /// Name of the field that caused the truncation.
         field: &'static str,
     },
+    /// A field has a value that the spec does not define, so that the bytes after
+    /// it cannot be read.
+    InvalidValue {
+        /// Name of the field.
+        field: &'static str,
+        /// Value received.
+        value: u8,
+    },
     /// A TLV optional parameter record was truncated.
     Tlv {
         /// Tag of the failing record, or `None` if the tag itself is truncated.
@@ -40,6 +48,9 @@ impl fmt::Display for DecodeError {
             }
             Self::Truncated { field } => {
                 write!(f, "PDU body truncated at field `{field}`")
+            }
+            Self::InvalidValue { field, value } => {
+                write!(f, "field `{field}` has an invalid value: {value}")
             }
             Self::Tlv { tag: Some(tag) } => write!(f, "TLV {} is truncated", DisplayTag(*tag)),
             Self::Tlv { tag: None } => write!(f, "TLV tag is truncated"),
@@ -80,6 +91,18 @@ pub enum EncodeError {
         /// Actual length.
         actual: usize,
     },
+    /// A list has too few or too many items, for example the destinations of a
+    /// `submit_multi` (§5.2.24).
+    InvalidCount {
+        /// Name of the field that holds the count.
+        field: &'static str,
+        /// Minimum number of items.
+        min: usize,
+        /// Maximum number of items.
+        max: usize,
+        /// Actual number of items.
+        actual: usize,
+    },
     /// The encoded PDU would exceed [`super::MAX_PDU_LEN`], or the limit of the
     /// client session (smppkit limits, not spec limits).
     PduTooLong {
@@ -110,6 +133,12 @@ impl fmt::Display for EncodeError {
             Self::MessageTooLong { actual } => {
                 write!(f, "short_message is too long: max 254 bytes, got {actual}")
             }
+            Self::InvalidCount {
+                field,
+                min,
+                max,
+                actual,
+            } => write!(f, "`{field}` must be {min} to {max}, got {actual}"),
             Self::PduTooLong { max, actual } => {
                 write!(f, "PDU is too long: max {max} bytes, got {actual}")
             }

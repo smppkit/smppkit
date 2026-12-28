@@ -21,7 +21,7 @@
 //! assert_eq!(receipt.state, Some(MessageState::Delivered));
 //! ```
 
-use crate::codec::{SubmitSm, Tlv};
+use crate::codec::{QuerySmResp, SubmitSm, Tlv};
 
 /// Mask and values of the message type in `esm_class` (§5.2.12).
 const MESSAGE_TYPE_MASK: u8 = 0b0011_1100;
@@ -80,7 +80,7 @@ pub enum MessageState {
 }
 
 impl MessageState {
-    /// Value of the `message_state` TLV (§5.3.2.35).
+    /// Value of `message_state`, in the TLV (§5.3.2.35) or in `query_sm_resp`.
     fn from_code(code: u8) -> Self {
         match code {
             1 => Self::Enroute,
@@ -109,6 +109,13 @@ impl MessageState {
             "REJECTD" | "REJECTED" => Self::Rejected,
             _ => Self::Other(text.to_owned()),
         }
+    }
+}
+
+impl QuerySmResp {
+    /// State of the message: `message_state` as a [`MessageState`].
+    pub fn state(&self) -> MessageState {
+        MessageState::from_code(self.message_state)
     }
 }
 

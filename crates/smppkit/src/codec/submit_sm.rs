@@ -5,7 +5,7 @@
 
 use super::{
     CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, Tlv,
-    buf::{Reader, validate_cstr},
+    buf::{Reader, validate_cstr, write_short_message},
     header::command_length,
 };
 
@@ -169,8 +169,7 @@ impl SubmitSm {
         let replace_if_present_flag = r.read_u8("replace_if_present_flag")?;
         let data_coding = r.read_u8("data_coding")?;
         let sm_default_msg_id = r.read_u8("sm_default_msg_id")?;
-        let sm_length = usize::from(r.read_u8("sm_length")?);
-        let short_message = r.read_bytes(sm_length, "short_message")?.to_vec();
+        let short_message = r.read_short_message()?;
         let tlvs = r.read_tlvs()?;
         Ok(Self {
             service_type,
@@ -223,11 +222,6 @@ impl SubmitSm {
         validate_cstr("destination_addr", &self.destination_addr, 20)?;
         validate_cstr("schedule_delivery_time", &self.schedule_delivery_time, 16)?;
         validate_cstr("validity_period", &self.validity_period, 16)?;
-        if self.short_message.len() > 254 {
-            return Err(EncodeError::MessageTooLong {
-                actual: self.short_message.len(),
-            });
-        }
 
         let mut body = Vec::new();
         body.extend_from_slice(self.service_type.as_bytes());
@@ -251,8 +245,7 @@ impl SubmitSm {
         body.push(self.replace_if_present_flag);
         body.push(self.data_coding);
         body.push(self.sm_default_msg_id);
-        body.push(u8::try_from(self.short_message.len()).expect("validated above"));
-        body.extend_from_slice(&self.short_message);
+        write_short_message(&mut body, &self.short_message)?;
         for tlv in &self.tlvs {
             tlv.encode(&mut body)?;
         }

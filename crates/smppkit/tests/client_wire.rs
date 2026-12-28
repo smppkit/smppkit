@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use smppkit::client::{Client, ClientError, Session};
 use smppkit::codec::{
-    BindBody, BindResp, CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header,
-    HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
+    AlertNotification, BindBody, BindResp, CommandId, CommandStatus, DataSm, DecodeError,
+    EncodeError, HEADER_LEN, Header, HeaderOnlyBody, MAX_PDU_LEN, Outbind, Pdu, SmppVersion,
+    SubmitSm, SubmitSmResp, Tlv,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, DuplexStream};
 
@@ -632,4 +633,20 @@ async fn latin1_sender_is_delivered() {
 
     smsc.send(Pdu::EnquireLink(HeaderOnlyBody), 6, OK).await;
     assert!(matches!(smsc.recv().await.0, Pdu::EnquireLinkResp(_)));
+}
+
+/// `outbind` and `alert_notification` have no response (§4.1.7, §4.12). `data_sm`
+/// has one, but the client does not handle it yet.
+#[tokio::test]
+async fn requests_without_a_response_are_ignored() {
+    let (_session, mut smsc) = bound().await;
+    smsc.send(Pdu::Outbind(Outbind::default()), 5, OK).await;
+    let alert = Pdu::AlertNotification(AlertNotification::default());
+    smsc.send(alert, 6, OK).await;
+    let data = Pdu::DataSm(DataSm::new("12345", "33600000000", "hi"));
+    smsc.send(data, 7, OK).await;
+
+    let (pdu, seq, status) = smsc.recv().await;
+    assert!(matches!(pdu, Pdu::GenericNack(_)));
+    assert_eq!((seq, status), (7, CommandStatus::ESME_RINVCMDID));
 }

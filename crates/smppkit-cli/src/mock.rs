@@ -164,6 +164,37 @@ fn describe_pdu(pdu: &Pdu, mask: Mask) -> String {
         Pdu::GenericNack(_) => "generic_nack".to_owned(),
         Pdu::EnquireLink(_) => "enquire_link".to_owned(),
         Pdu::EnquireLinkResp(_) => "enquire_link_resp".to_owned(),
+        Pdu::DataSm(sm) => format!(
+            "data_sm  from={:?} to={:?}",
+            mask_number(&sm.source_addr, mask.digits),
+            mask_number(&sm.destination_addr, mask.digits),
+        ),
+        Pdu::DataSmResp(r) => format!("data_sm_resp  message_id={:?}", r.message_id),
+        Pdu::QuerySm(q) => format!("query_sm  message_id={:?}", q.message_id),
+        Pdu::QuerySmResp(r) => format!(
+            "query_sm_resp  message_id={:?} state={:?}",
+            r.message_id,
+            r.state()
+        ),
+        Pdu::CancelSm(c) => format!("cancel_sm  message_id={:?}", c.message_id),
+        Pdu::CancelSmResp(_) => "cancel_sm_resp".to_owned(),
+        Pdu::ReplaceSm(r) => format!("replace_sm  message_id={:?}", r.message_id),
+        Pdu::ReplaceSmResp(_) => "replace_sm_resp".to_owned(),
+        Pdu::SubmitMulti(m) => format!(
+            "submit_multi  from={:?} destinations={}",
+            mask_number(&m.source_addr, mask.digits),
+            m.destinations.len()
+        ),
+        Pdu::SubmitMultiResp(r) => format!(
+            "submit_multi_resp  message_id={:?} refused={}",
+            r.message_id,
+            r.unsuccessful.len()
+        ),
+        Pdu::Outbind(o) => format!("outbind  system_id={:?}", o.system_id),
+        Pdu::AlertNotification(a) => format!(
+            "alert_notification  from={:?}",
+            mask_number(&a.source_addr, mask.digits)
+        ),
         Pdu::Unknown { header, .. } => format!("<unsupported PDU {:?}>", header.command_id),
     }
 }
@@ -196,7 +227,9 @@ fn masked_deliver_text(sm: &SubmitSm) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smppkit::codec::{BindBody, CommandStatus, SubmitSmResp};
+    use smppkit::codec::{
+        AlertNotification, BindBody, CommandStatus, DataSm, Outbind, SubmitMulti, SubmitSmResp,
+    };
 
     #[test]
     fn message_text_is_readable() {
@@ -253,6 +286,45 @@ mod tests {
         let line = describe(&event, Mask::default());
         assert!(line.contains("esme"), "{line}");
         assert!(!line.contains("s3cret"), "{line}");
+    }
+
+    /// These lines show no text and no password, whatever the mask.
+    #[test]
+    fn numbers_are_masked_in_the_other_pdus() {
+        let mask = Mask {
+            digits: 5,
+            text: false,
+        };
+        let data = DataSm::new("12345678", "33612345678", b"hi");
+        let multi = SubmitMulti {
+            source_addr: "12345678".into(),
+            ..Default::default()
+        };
+        let alert = AlertNotification {
+            source_addr: "33612345678".into(),
+            ..Default::default()
+        };
+        let outbind = Outbind {
+            system_id: "smsc".into(),
+            password: "s3cret".into(),
+        };
+        for (pdu, expected) in [
+            (
+                Pdu::DataSm(data),
+                r#"data_sm  from="123XXXXX" to="336123XXXXX""#,
+            ),
+            (
+                Pdu::SubmitMulti(multi),
+                r#"submit_multi  from="123XXXXX" destinations=0"#,
+            ),
+            (
+                Pdu::AlertNotification(alert),
+                r#"alert_notification  from="336123XXXXX""#,
+            ),
+            (Pdu::Outbind(outbind), r#"outbind  system_id="smsc""#),
+        ] {
+            assert_eq!(describe_pdu(&pdu, mask), expected);
+        }
     }
 
     #[test]

@@ -28,6 +28,25 @@ pub(super) fn command_length(body_len: usize) -> Result<u32, EncodeError> {
         })
 }
 
+/// Appends a whole PDU: a header, then `body`. Writes nothing on error.
+pub(super) fn write_pdu(
+    out: &mut Vec<u8>,
+    command_id: CommandId,
+    command_status: CommandStatus,
+    sequence_number: u32,
+    body: &[u8],
+) -> Result<(), EncodeError> {
+    Header {
+        command_length: command_length(body.len())?,
+        command_id,
+        command_status,
+        sequence_number,
+    }
+    .encode(out);
+    out.extend_from_slice(body);
+    Ok(())
+}
+
 /// SMPP PDU header (spec section 3.2): four big-endian `u32` fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {

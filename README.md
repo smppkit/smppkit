@@ -165,8 +165,10 @@ Young project: the API can still change between 0.x versions, and smppkit has on
 been tested against its own mock so far. Reports from real SMSCs are very welcome
 in the [issues](https://github.com/smppkit/smppkit/issues).
 
-Not supported yet: automatic reconnection, `data_sm`, `query_sm`,
-`cancel_sm`, `replace_sm`, `submit_multi`, and SMPP 5.0.
+The codec knows every SMPP 3.4 PDU, but the client and the mock do not use all of
+them yet: `data_sm`, `query_sm`, `cancel_sm`, `replace_sm`, `submit_multi`,
+`outbind` and `alert_notification` are missing there. Also not supported yet:
+automatic reconnection, and SMPP 5.0.
 
 Minimum Rust version: 1.85.
 

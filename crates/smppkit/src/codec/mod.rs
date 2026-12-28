@@ -20,23 +20,37 @@
 //! assert_eq!(result, Err(DecodeError::Incomplete { needed: bytes.len() }));
 //! ```
 
+mod alert_notification;
 mod bind;
 mod buf;
+mod cancel_sm;
+mod data_sm;
 mod error;
 mod header;
 mod header_only;
 mod ids;
+mod outbind;
 mod pdu;
+mod query_sm;
+mod replace_sm;
+mod submit_multi;
 mod submit_sm;
 mod tlv;
 mod version;
 
+pub use alert_notification::AlertNotification;
 pub use bind::{BindBody, BindResp};
+pub use cancel_sm::CancelSm;
+pub use data_sm::{DataSm, DataSmResp};
 pub use error::{DecodeError, EncodeError};
 pub use header::{DEFAULT_MAX_PDU_LEN, HEADER_LEN, Header, MAX_PDU_LEN};
 pub use header_only::HeaderOnlyBody;
 pub use ids::{CommandId, CommandStatus};
+pub use outbind::Outbind;
 pub use pdu::Pdu;
+pub use query_sm::{QuerySm, QuerySmResp};
+pub use replace_sm::ReplaceSm;
+pub use submit_multi::{Destination, SubmitMulti, SubmitMultiResp, UnsuccessfulSme};
 pub use submit_sm::{DeliverSmResp, SubmitSm, SubmitSmResp};
 #[cfg(feature = "client")]
 pub(crate) use tlv::DisplayTag;
