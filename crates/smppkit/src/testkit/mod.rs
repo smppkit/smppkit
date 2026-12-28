@@ -43,7 +43,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -52,10 +52,11 @@ use tokio::time::sleep;
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
 use crate::codec::{
-    BindResp, CommandStatus, DataSm, DataSmResp, DecodeError, EncodeError, HEADER_LEN,
-    HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
+    BindResp, CommandStatus, DataSm, DataSmResp, DecodeError, EncodeError, HeaderOnlyBody,
+    MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
 use crate::privacy::mask_receipt_text;
+use crate::session::{Incoming, encode_pdu, read_pdu};
 
 use receipts::ReceiptQueue;
 pub use script::MockRule;
@@ -598,15 +599,15 @@ async fn read_loop<R: AsyncRead + Unpin>(
     // Answers that the script delays. Dropped with the connection.
     let mut delayed = JoinSet::new();
 
-    while let Some(frame) = read_frame(&mut rd).await {
+    while let Ok(incoming) = read_pdu(&mut rd, MAX_PDU_LEN).await {
         while delayed.try_join_next().is_some() {}
-        let (pdu, sequence_number, status) = match Pdu::decode(&frame) {
-            Ok(r) => r,
-            Err(error) => {
-                let event = MockEvent::DecodeFailed { peer, error };
-                state.lock().unwrap().emit(event);
-                return;
+        let (pdu, sequence_number, status) = match incoming {
+            Incoming::Pdu(pdu, seq, status) => (pdu, seq, status),
+            Incoming::TooLong(header) => {
+                let error = DecodeError::InvalidLength(header.command_length);
+                return decode_failed(state, peer, error);
             }
+            Incoming::Invalid(error) => return decode_failed(state, peer, error),
         };
         state.lock().unwrap().emit(MockEvent::Received {
             peer,
@@ -690,20 +691,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
     }
 }
 
-/// Reads one full PDU. Returns `None` when the connection is closed or the
-/// announced length is out of range.
-async fn read_frame<R: AsyncReadExt + Unpin>(rd: &mut R) -> Option<Vec<u8>> {
-    let mut hdr = [0u8; HEADER_LEN];
-    rd.read_exact(&mut hdr).await.ok()?;
-    let cmd_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-    let total = usize::try_from(cmd_len).ok()?;
-    if total < HEADER_LEN || cmd_len > MAX_PDU_LEN {
-        return None;
-    }
-    let mut buf = hdr.to_vec();
-    buf.resize(total, 0);
-    rd.read_exact(&mut buf[HEADER_LEN..]).await.ok()?;
-    Some(buf)
+fn decode_failed(state: &Mutex<MockState>, peer: SocketAddr, error: DecodeError) {
+    let event = MockEvent::DecodeFailed { peer, error };
+    state.lock().unwrap().emit(event);
 }
 
 async fn write_loop<W: AsyncWrite + Unpin>(
@@ -713,9 +703,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
     state: Arc<Mutex<MockState>>,
 ) {
     while let Some(WriteCommand::Send(out)) = rx.recv().await {
-        let mut bytes = Vec::new();
-        out.pdu
-            .encode(out.sequence_number, out.status, &mut bytes)
+        let bytes = encode_pdu(&out.pdu, out.sequence_number, out.status, MAX_PDU_LEN)
             .expect("the mock only builds valid PDUs");
         if wr.write_all(&bytes).await.is_err() || wr.flush().await.is_err() {
             break;

@@ -5,7 +5,7 @@
 //! deliver_sm delivery, and session-rule enforcement.
 
 use smppkit::codec::{
-    BindBody, CommandStatus, DecodeError, DeliverSmResp, HeaderOnlyBody, Pdu, SubmitSm,
+    BindBody, CommandStatus, DecodeError, DeliverSmResp, HeaderOnlyBody, MAX_PDU_LEN, Pdu, SubmitSm,
 };
 use smppkit::testkit::{MockError, MockEvent, MockEvents, MockSmsc};
 use std::time::Duration;
@@ -806,6 +806,29 @@ async fn malformed_pdu_is_reported_then_disconnected() {
         })
     );
     assert_eq!(events.recv().await, Some(MockEvent::Disconnected { peer }));
+}
+
+#[tokio::test]
+async fn invalid_length_is_reported_then_disconnected() {
+    // Just under the header length, and just over the largest PDU.
+    for length in [15, MAX_PDU_LEN + 1] {
+        let smsc = MockSmsc::start().await;
+        let mut events = smsc.events();
+        let mut s = connect(smsc.port()).await;
+        let peer = s.local_addr().unwrap();
+
+        let mut header = [0u8; 16];
+        header[..4].copy_from_slice(&length.to_be_bytes());
+        s.write_all(&header).await.unwrap();
+
+        assert_eq!(events.recv().await, Some(MockEvent::Connected { peer }));
+        let error = DecodeError::InvalidLength(length);
+        assert_eq!(
+            events.recv().await,
+            Some(MockEvent::DecodeFailed { peer, error })
+        );
+        assert_eq!(events.recv().await, Some(MockEvent::Disconnected { peer }));
+    }
 }
 
 #[tokio::test]
