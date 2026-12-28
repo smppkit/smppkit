@@ -1,7 +1,7 @@
 //! `data_sm` (§4.7.1) and `data_sm_resp` (§4.7.2).
 
 use super::{
-    CommandId, CommandStatus, DecodeError, EncodeError, Tlv,
+    CommandId, CommandStatus, DecodeError, EncodeError, SubmitSm, Tlv,
     buf::{Reader, write_cstr},
     header::write_pdu,
 };
@@ -106,6 +106,31 @@ impl DataSm {
             sequence_number,
             &body,
         )
+    }
+}
+
+/// Gives a `data_sm` the form of a `deliver_sm`, to handle both in the same way.
+///
+/// The fields that `data_sm` does not have are zero or empty. The content stays
+/// in the `message_payload` TLV: read it with [`SubmitSm::content`].
+///
+/// An address over 20 characters is kept, but [`SubmitSm::encode`] refuses it.
+impl From<DataSm> for SubmitSm {
+    fn from(data: DataSm) -> Self {
+        Self {
+            service_type: data.service_type,
+            source_addr_ton: data.source_addr_ton,
+            source_addr_npi: data.source_addr_npi,
+            source_addr: data.source_addr,
+            dest_addr_ton: data.dest_addr_ton,
+            dest_addr_npi: data.dest_addr_npi,
+            destination_addr: data.destination_addr,
+            esm_class: data.esm_class,
+            registered_delivery: data.registered_delivery,
+            data_coding: data.data_coding,
+            tlvs: data.tlvs,
+            ..Self::default()
+        }
     }
 }
 

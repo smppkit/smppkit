@@ -172,10 +172,10 @@ implementations:
 It has not been tested with the SMSC of an operator yet. Reports are very welcome
 in the [issues](https://github.com/smppkit/smppkit/issues).
 
-The codec knows every SMPP 3.4 PDU, but the client and the mock do not use all of
-them yet: `data_sm`, `query_sm`, `cancel_sm`, `replace_sm`, `submit_multi`,
-`outbind` and `alert_notification` are missing there. Also not supported yet:
-automatic reconnection, and SMPP 5.0.
+The codec knows every SMPP 3.4 PDU, but the client does not use all of them yet.
+It sends and receives `submit_sm`, `deliver_sm` and `data_sm`, but has no method
+for `query_sm`, `cancel_sm`, `replace_sm` and `submit_multi`. Also not supported
+yet: automatic reconnection, and SMPP 5.0.
 
 Minimum Rust version: 1.85.
 

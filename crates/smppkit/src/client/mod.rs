@@ -50,15 +50,15 @@ use tokio::task::JoinHandle;
 use tokio::time;
 
 use crate::codec::{
-    BindBody, CommandId, CommandStatus, DEFAULT_MAX_PDU_LEN, DecodeError, DeliverSmResp,
-    DisplayTag, EncodeError, HEADER_LEN, Header, HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion,
-    SubmitSm, SubmitSmResp,
+    BindBody, CommandId, CommandStatus, DEFAULT_MAX_PDU_LEN, DataSm, DataSmResp, DecodeError,
+    DeliverSmResp, DisplayTag, EncodeError, HEADER_LEN, Header, HeaderOnlyBody, MAX_PDU_LEN, Pdu,
+    SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
 
 // ── constants ─────────────────────────────────────────────────────────────────
 
-/// How many `deliver_sm` wait for the application before the client tells the
-/// SMSC to retry later.
+/// How many `deliver_sm` and `data_sm` wait for the application before the client
+/// tells the SMSC to retry later.
 const DELIVER_QUEUE: usize = 64;
 /// Highest `sequence_number` (§3.2).
 const MAX_SEQUENCE: u32 = 0x7FFF_FFFF;
@@ -343,9 +343,9 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
         self
     }
 
-    /// Set how many [`Session::submit`] can wait for their response at the same
-    /// time. Default: 10. The SMSC operator usually gives a maximum. 0 counts
-    /// as 1.
+    /// Set how many [`Session::submit`] and [`Session::submit_data`] can wait for
+    /// their response at the same time. Default: 10. The SMSC operator usually
+    /// gives a maximum. 0 counts as 1.
     pub fn window(mut self, window: usize) -> Self {
         self.config.window = window;
         self
@@ -377,7 +377,7 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
         self
     }
 
-    /// Set how long to wait for the response to `submit_sm`, `enquire_link` and
+    /// Set how long to wait for the response to `submit_sm`, `data_sm`, `enquire_link` and
     /// `unbind`. Default: 30 seconds.
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.config.request_timeout = timeout;
@@ -430,7 +430,7 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
 /// A bound SMPP session. Obtained from [`Client::bind_transceiver`] (or the
 /// other `bind_*` variants).
 ///
-/// Background tasks read PDUs, answer the SMSC (`deliver_sm`, `enquire_link`,
+/// Background tasks read PDUs, answer the SMSC (`deliver_sm`, `data_sm`, `enquire_link`,
 /// `unbind`), and send an `enquire_link` at regular intervals.
 ///
 /// The session closes when the SMSC unbinds or disconnects, when it stops
@@ -459,8 +459,9 @@ impl Session {
     /// An SMSC that does not send `sc_interface_version` is assumed not to
     /// support TLVs, so the session is [`SmppVersion::V3_3`] (§3.4), unless
     /// [`Client::assume_smsc_version`] says otherwise. On a 3.3 session,
-    /// [`Session::submit`] refuses messages with TLVs. TLVs received anyway do
-    /// not cause an error: they stay readable in the message.
+    /// [`Session::submit`] and [`Session::submit_data`] refuse messages with
+    /// TLVs. TLVs received anyway do not cause an error: they stay readable in
+    /// the message.
     pub fn version(&self) -> SmppVersion {
         self.version
     }
@@ -475,19 +476,8 @@ impl Session {
     /// After `Timeout` or `Closed`, the SMSC may still have accepted the
     /// message: submitting it again can deliver it twice.
     pub async fn submit(&self, sm: SubmitSm) -> Result<SubmitSmResp, ClientError> {
-        if let Some(tlv) = sm.tlvs.first() {
-            if !self.version.supports_tlvs() {
-                return Err(ClientError::TlvNotSupported { tag: tlv.tag });
-            }
-        }
-
-        let _permit = self
-            .inner
-            .window
-            .acquire()
-            .await
-            .map_err(|_| ClientError::Closed)?;
-        match self.inner.request(&Pdu::SubmitSm(sm)).await? {
+        self.check_tlvs(&sm.tlvs)?;
+        match self.request_in_window(&Pdu::SubmitSm(sm)).await? {
             (Pdu::SubmitSmResp(r), CommandStatus::ESME_ROK) => Ok(r),
             (Pdu::SubmitSmResp(_) | Pdu::GenericNack(_), status) => {
                 Err(ClientError::Rejected(status))
@@ -496,8 +486,64 @@ impl Session {
         }
     }
 
-    /// Return a [`DeliverReceiver`] for incoming `deliver_sm` PDUs (receipts
-    /// and mobile-originating messages).
+    /// Submit a message as a `data_sm` (§4.7) and wait for `data_sm_resp`.
+    ///
+    /// Same behaviour and same errors as [`Session::submit`], which suits most
+    /// SMSCs better. The content of a `data_sm` is a TLV, so a session that does
+    /// not support them refuses it: see [`Client::assume_smsc_version`].
+    ///
+    /// Set `registered_delivery` to 1 to ask for a receipt. It comes from
+    /// [`Session::delivers`], whether the SMSC sends it as a `data_sm` or as a
+    /// `deliver_sm`.
+    ///
+    /// ```no_run
+    /// # use smppkit::client::{ClientError, Session};
+    /// use smppkit::codec::DataSm;
+    ///
+    /// # async fn example(session: Session) -> Result<(), ClientError> {
+    /// let message = DataSm {
+    ///     registered_delivery: 1,
+    ///     ..DataSm::new("12345", "33600000000", b"Hello")
+    /// };
+    /// let resp = session.submit_data(message).await?;
+    /// println!("message_id: {}", resp.message_id);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn submit_data(&self, data: DataSm) -> Result<DataSmResp, ClientError> {
+        self.check_tlvs(&data.tlvs)?;
+        match self.request_in_window(&Pdu::DataSm(data)).await? {
+            (Pdu::DataSmResp(r), CommandStatus::ESME_ROK) => Ok(r),
+            (Pdu::DataSmResp(_) | Pdu::GenericNack(_), status) => {
+                Err(ClientError::Rejected(status))
+            }
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Refuses the TLVs of a message if the session does not support them.
+    fn check_tlvs(&self, tlvs: &[Tlv]) -> Result<(), ClientError> {
+        match tlvs.first() {
+            Some(tlv) if !self.version.supports_tlvs() => {
+                Err(ClientError::TlvNotSupported { tag: tlv.tag })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Sends a request once the window has room, and waits for its response.
+    async fn request_in_window(&self, pdu: &Pdu) -> Result<Response, ClientError> {
+        let _permit = self
+            .inner
+            .window
+            .acquire()
+            .await
+            .map_err(|_| ClientError::Closed)?;
+        self.inner.request(pdu).await
+    }
+
+    /// Return a [`DeliverReceiver`] for incoming `deliver_sm` and `data_sm`
+    /// PDUs (receipts and mobile-originating messages).
     ///
     /// Can be called several times: all receivers share one queue, and each
     /// message goes to one of them.
@@ -527,7 +573,8 @@ impl Session {
 
 // ── DeliverReceiver ───────────────────────────────────────────────────────────
 
-/// Receiver for incoming `deliver_sm` PDUs (delivery receipts, MO messages).
+/// Receiver for incoming `deliver_sm` and `data_sm` PDUs (delivery receipts, MO
+/// messages).
 ///
 /// Obtained from [`Session::delivers`]. Clones share the same queue.
 #[derive(Clone)]
@@ -536,8 +583,11 @@ pub struct DeliverReceiver {
 }
 
 impl DeliverReceiver {
-    /// Wait for the next incoming `deliver_sm`. Returns `None` when the
-    /// session is closed and the queue is empty.
+    /// Wait for the next incoming `deliver_sm` or `data_sm`. Returns `None` when
+    /// the session is closed and the queue is empty.
+    ///
+    /// A `data_sm` is converted to a [`SubmitSm`]. Read the text with
+    /// [`SubmitSm::content`]: `short_message` is empty in that case.
     ///
     /// No message is lost if the returned future is dropped, for example in
     /// `tokio::select!`.
@@ -693,16 +743,14 @@ async fn read_loop<R: AsyncReadExt + Unpin>(
         };
         match pdu {
             Pdu::DeliverSm(sm) => {
-                // Acknowledged only once the application can read it. Waiting
-                // for room here would also block the responses to `submit`.
-                let status = match deliver_tx.try_send(sm) {
-                    Ok(()) => ok,
-                    Err(_) => CommandStatus::ESME_RMSGQFUL,
-                };
                 let resp = DeliverSmResp {
                     message_id: String::new(),
                 };
-                inner.respond(&Pdu::DeliverSmResp(resp), seq, status);
+                inner.respond(&Pdu::DeliverSmResp(resp), seq, enqueue(&deliver_tx, sm));
+            }
+            Pdu::DataSm(data) => {
+                let status = enqueue(&deliver_tx, data.into());
+                inner.respond(&Pdu::DataSmResp(DataSmResp::default()), seq, status);
             }
             Pdu::EnquireLink(_) => inner.respond(&Pdu::EnquireLinkResp(HeaderOnlyBody), seq, ok),
             Pdu::Unbind(_) => {
@@ -735,7 +783,6 @@ async fn read_loop<R: AsyncReadExt + Unpin>(
             // Request that this client does not handle (§4.3).
             Pdu::Unknown { .. }
             | Pdu::SubmitSm(_)
-            | Pdu::DataSm(_)
             | Pdu::QuerySm(_)
             | Pdu::CancelSm(_)
             | Pdu::ReplaceSm(_)
@@ -748,6 +795,17 @@ async fn read_loop<R: AsyncReadExt + Unpin>(
                 CommandStatus::ESME_RINVCMDID,
             ),
         }
+    }
+}
+
+/// Hands a message to the application, and returns the status to answer.
+///
+/// A message is acknowledged only once the application can read it. Waiting for
+/// room here would also block the responses to `submit`.
+fn enqueue(deliver_tx: &mpsc::Sender<SubmitSm>, sm: SubmitSm) -> CommandStatus {
+    match deliver_tx.try_send(sm) {
+        Ok(()) => CommandStatus::ESME_ROK,
+        Err(_) => CommandStatus::ESME_RMSGQFUL,
     }
 }
 
