@@ -34,9 +34,10 @@
 //! # }
 //! ```
 
+mod receipts;
 mod script;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -54,9 +55,9 @@ use crate::codec::{
     BindResp, CommandStatus, DecodeError, EncodeError, HEADER_LEN, HeaderOnlyBody, MAX_PDU_LEN,
     Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
-
 use crate::privacy::mask_receipt_text;
 
+use receipts::ReceiptQueue;
 pub use script::MockRule;
 use script::{Action, Script};
 
@@ -67,6 +68,8 @@ use script::{Action, Script};
 pub struct SubmittedMessage {
     /// SMSC-assigned message identifier (echoed in `submit_sm_resp`).
     pub message_id: String,
+    /// `system_id` of the ESME that submitted it, from its bind request.
+    pub system_id: String,
     /// Source address from the `submit_sm`.
     pub source_addr: String,
     /// Destination address from the `submit_sm`.
@@ -85,12 +88,8 @@ pub struct SubmittedMessage {
 /// Errors returned by [`MockSmsc`] operations.
 #[derive(Debug)]
 pub enum MockError {
-    /// No ESME is currently bound as a receiver or transceiver.
-    NoActiveSession,
     /// The given `message_id` is not in the submitted message list.
     UnknownMessageId,
-    /// The outbound write channel is closed (connection dropped).
-    SendFailed,
     /// The receipt cannot be encoded, for example because the ESME submitted
     /// an address longer than the spec allows.
     InvalidReceipt(EncodeError),
@@ -99,9 +98,7 @@ pub enum MockError {
 impl fmt::Display for MockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoActiveSession => write!(f, "no active RX or TRX session"),
             Self::UnknownMessageId => write!(f, "no submit_sm was given this message_id"),
-            Self::SendFailed => write!(f, "session closed before the PDU could be sent"),
             Self::InvalidReceipt(e) => write!(f, "cannot encode the receipt: {e}"),
         }
     }
@@ -142,6 +139,14 @@ pub enum MockEvent {
         sequence_number: u32,
         /// `command_status` of the PDU.
         status: CommandStatus,
+    },
+    /// A receipt waits, because its ESME has no RX or TRX session. It is sent
+    /// after the next bind of this ESME.
+    ReceiptQueued {
+        /// `system_id` of the ESME that submitted the message.
+        system_id: String,
+        /// `message_id` of the message.
+        message_id: String,
     },
     /// The ESME answered a `deliver_sm` that was never sent to it, or answered
     /// twice. A response must carry the `sequence_number` of its request. The
@@ -222,19 +227,20 @@ enum WriteCommand {
 
 struct Session {
     bind: BindKind,
+    system_id: String,
+    /// The bind response is on its way: receipts can follow.
+    ready: bool,
     /// Lower of the versions of the ESME and of the mock (§3.4).
     version: SmppVersion,
     /// PDUs to write to the ESME.
-    tx: mpsc::Sender<WriteCommand>,
-    /// Sequence numbers of the `deliver_sm` waiting for their response.
-    unanswered: HashSet<u32>,
+    tx: mpsc::UnboundedSender<WriteCommand>,
 }
 
 struct MockState {
     version: SmppVersion,
     submitted: Vec<SubmittedMessage>,
     next_message_id: u32,
-    next_sequence: u32,
+    receipts: ReceiptQueue,
     /// Active sessions keyed by connection ID. Multiple connections may be
     /// bound simultaneously (e.g. a TX and an RX pair). Ordered, so that "the
     /// first active session" is always the oldest connection.
@@ -248,6 +254,23 @@ struct MockState {
 impl MockState {
     fn emit(&mut self, event: MockEvent) {
         self.listeners.retain(|l| l.send(event.clone()).is_ok());
+    }
+
+    /// Lets receipts go to a session, once its bind response is sent.
+    fn start_receipts(&mut self, conn_id: u64) {
+        if let Some(session) = self.sessions.get_mut(&conn_id) {
+            session.ready = true;
+            if session.bind.can_deliver() {
+                let system_id = session.system_id.clone();
+                self.receipts.on_bind(&system_id, &self.sessions);
+            }
+        }
+    }
+
+    fn end_session(&mut self, conn_id: u64) {
+        if self.sessions.remove(&conn_id).is_some() {
+            self.receipts.on_session_end(conn_id, &self.sessions);
+        }
     }
 }
 
@@ -324,7 +347,7 @@ impl MockSmsc {
             version,
             submitted: Vec::new(),
             next_message_id: 1,
-            next_sequence: 1,
+            receipts: ReceiptQueue::default(),
             sessions: BTreeMap::new(),
             next_conn_id: 0,
             listeners: Vec::new(),
@@ -386,62 +409,59 @@ impl MockSmsc {
     /// `destination_addr` and the destination address is the original
     /// `source_addr`, matching standard SMSC delivery-receipt semantics.
     ///
-    /// When multiple sessions are active, the oldest RX or TRX session is
-    /// chosen (§2.1). Returns [`MockError::NoActiveSession`] when no such
-    /// session exists.
+    /// The receipt goes to the ESME that submitted the message: to its oldest RX
+    /// or TRX session, recognised by its `system_id`. Without such a session, it
+    /// waits for the next bind ([`MockEvent::ReceiptQueued`]).
+    ///
+    /// A receipt is sent again until the ESME accepts it: at once on another
+    /// session, or else after the next bind, if the connection closes before the
+    /// `deliver_sm_resp`; after the next bind if the ESME answers with an error.
+    /// As with a real SMSC, the ESME can therefore get the same receipt twice.
     pub async fn deliver_receipt(&self, message_id: &str) -> Result<(), MockError> {
-        let (deliver, seq, conn_id, tx) = {
-            let mut state = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
+        let msg = state
+            .submitted
+            .iter()
+            .find(|m| m.message_id == message_id)
+            .ok_or(MockError::UnknownMessageId)?;
 
-            let (conn_id, tx) = state
-                .sessions
-                .iter()
-                .find(|(_, s)| s.bind.can_deliver())
-                .map(|(id, s)| (*id, s.tx.clone()))
-                .ok_or(MockError::NoActiveSession)?;
-
-            let msg = state
-                .submitted
-                .iter()
-                .find(|m| m.message_id == message_id)
-                .ok_or(MockError::UnknownMessageId)?
-                .clone();
-
-            let seq = state.next_sequence;
-            state.next_sequence += 1;
-
-            // Appendix B format; `text` is the first 20 bytes of the message.
-            let mut short_message = format!(
-                "id:{message_id} sub:001 dlvrd:001 submit date:{} done date:{} \
-                 stat:DELIVRD err:000 text:",
-                msg.submit_date,
-                receipt_date(SystemTime::now()),
-            )
-            .into_bytes();
-            short_message.extend(msg.short_message.iter().take(20));
-            if state.mask_receipt_text {
-                short_message = mask_receipt_text(&short_message);
-            }
-
-            let mut deliver = SubmitSm::new(msg.destination_addr, msg.source_addr, short_message)
-                .source_ton_npi(1, 1)
-                .dest_ton_npi(1, 1);
-            deliver.esm_class = 0x04; // delivery receipt (§5.2.12)
-            (deliver, seq, conn_id, tx)
-        };
-        deliver
-            .encode_deliver_sm(seq, &mut Vec::new())
-            .map_err(MockError::InvalidReceipt)?;
-        if let Some(session) = self.state.lock().unwrap().sessions.get_mut(&conn_id) {
-            session.unanswered.insert(seq);
+        // Appendix B format; `text` is the first 20 bytes of the message.
+        let mut short_message = format!(
+            "id:{message_id} sub:001 dlvrd:001 submit date:{} done date:{} \
+             stat:DELIVRD err:000 text:",
+            msg.submit_date,
+            receipt_date(SystemTime::now()),
+        )
+        .into_bytes();
+        short_message.extend(msg.short_message.iter().take(20));
+        if state.mask_receipt_text {
+            short_message = mask_receipt_text(&short_message);
         }
-        tx.send(WriteCommand::Send(Outgoing {
-            pdu: Pdu::DeliverSm(deliver),
-            sequence_number: seq,
-            status: CommandStatus::ESME_ROK,
-        }))
-        .await
-        .map_err(|_| MockError::SendFailed)
+
+        let system_id = msg.system_id.clone();
+        let mut deliver = SubmitSm::new(
+            msg.destination_addr.clone(),
+            msg.source_addr.clone(),
+            short_message,
+        )
+        .source_ton_npi(1, 1)
+        .dest_ton_npi(1, 1);
+        deliver.esm_class = 0x04; // delivery receipt (§5.2.12)
+        deliver
+            .encode_deliver_sm(1, &mut Vec::new())
+            .map_err(MockError::InvalidReceipt)?;
+
+        let sent = state
+            .receipts
+            .push(system_id.clone(), deliver, &state.sessions);
+        if !sent {
+            state.emit(MockEvent::ReceiptQueued {
+                system_id,
+                message_id: message_id.to_owned(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -488,7 +508,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Send + 'static>(
     conn_id: u64,
 ) {
     let (rd, wr) = tokio::io::split(stream);
-    let (tx, rx) = mpsc::channel(16);
+    let (tx, rx) = mpsc::unbounded_channel();
 
     // Writer task — drains the channel and sends PDUs to the ESME.
     let mut writer = tokio::spawn(write_loop(wr, rx, peer, Arc::clone(state)));
@@ -500,7 +520,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Send + 'static>(
     };
 
     // Remove only this connection's session, then let the writer flush.
-    state.lock().unwrap().sessions.remove(&conn_id);
+    state.lock().unwrap().end_session(conn_id);
     if !writer_ended {
         let _ = writer.await;
     }
@@ -509,7 +529,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Send + 'static>(
 /// Reads PDUs and answers them, until the ESME unbinds or disconnects.
 async fn read_loop<R: AsyncRead + Unpin>(
     mut rd: R,
-    tx: mpsc::Sender<WriteCommand>,
+    tx: mpsc::UnboundedSender<WriteCommand>,
     peer: SocketAddr,
     state: &Mutex<MockState>,
     conn_id: u64,
@@ -543,19 +563,19 @@ async fn read_loop<R: AsyncRead + Unpin>(
         };
 
         if matches!(pdu, Pdu::DeliverSmResp(_)) {
-            let expected = state
-                .lock()
-                .unwrap()
-                .sessions
-                .get_mut(&conn_id)
-                .is_some_and(|s| s.unanswered.remove(&sequence_number));
+            let expected =
+                state
+                    .lock()
+                    .unwrap()
+                    .receipts
+                    .on_response(conn_id, sequence_number, status);
             if !expected {
                 state.lock().unwrap().emit(MockEvent::UnexpectedResponse {
                     peer,
                     sequence_number,
                 });
                 let nack = send(nack(CommandStatus::ESME_RSYSERR));
-                if tx.send(nack).await.is_err() {
+                if tx.send(nack).is_err() {
                     return;
                 }
             }
@@ -564,7 +584,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
 
         let version = state.lock().unwrap().version;
         if let Some(refused) = check_session_rules(&pdu, bind_kind, version) {
-            if tx.send(send(refused)).await.is_err() {
+            if tx.send(send(refused)).is_err() {
                 return;
             }
             continue;
@@ -574,7 +594,8 @@ async fn read_loop<R: AsyncRead + Unpin>(
         let is_unbind = matches!(pdu, Pdu::Unbind(_));
         // A bind or an unbind takes effect when it is answered, and nothing can
         // be handled before that.
-        let in_order = is_unbind || bind_kind.is_none();
+        let is_bind = bind_kind.is_none();
+        let in_order = is_bind || is_unbind;
         if in_order && !step.delay.is_zero() {
             sleep(step.delay).await;
         }
@@ -592,15 +613,18 @@ async fn read_loop<R: AsyncRead + Unpin>(
         let Some(command) = command else { continue };
         if in_order || step.delay.is_zero() {
             let close = matches!(command, WriteCommand::Close) || is_unbind && bind_kind.is_none();
-            if tx.send(command).await.is_err() || close {
+            if tx.send(command).is_err() || close {
                 return;
+            }
+            if is_bind {
+                state.lock().unwrap().start_receipts(conn_id);
             }
         } else {
             let tx = tx.clone();
             delayed.spawn(async move {
                 sleep(step.delay).await;
                 // Fails if the connection is closed: nothing left to answer.
-                let _ = tx.send(command).await;
+                let _ = tx.send(command);
             });
         }
     }
@@ -624,7 +648,7 @@ async fn read_frame<R: AsyncReadExt + Unpin>(rd: &mut R) -> Option<Vec<u8>> {
 
 async fn write_loop<W: AsyncWrite + Unpin>(
     mut wr: W,
-    mut rx: mpsc::Receiver<WriteCommand>,
+    mut rx: mpsc::UnboundedReceiver<WriteCommand>,
     peer: SocketAddr,
     state: Arc<Mutex<MockState>>,
 ) {
@@ -680,7 +704,7 @@ fn accept(
     pdu: Pdu,
     bind_kind: &mut Option<BindKind>,
     state: &Mutex<MockState>,
-    tx: &mpsc::Sender<WriteCommand>,
+    tx: &mpsc::UnboundedSender<WriteCommand>,
     conn_id: u64,
 ) -> Pdu {
     let mut s = state.lock().unwrap();
@@ -688,6 +712,7 @@ fn accept(
         Pdu::BindTransmitter(ref b) | Pdu::BindReceiver(ref b) | Pdu::BindTransceiver(ref b) => {
             let version = s.version.min(b.version());
             let resp = bind_resp(version);
+            let system_id = b.system_id.clone();
             let (kind, resp) = match pdu {
                 Pdu::BindTransmitter(_) => (BindKind::Tx, Pdu::BindTransmitterResp(resp)),
                 Pdu::BindReceiver(_) => (BindKind::Rx, Pdu::BindReceiverResp(resp)),
@@ -698,19 +723,26 @@ fn accept(
                 conn_id,
                 Session {
                     bind: kind,
+                    system_id,
+                    ready: false,
                     version,
                     tx: tx.clone(),
-                    unanswered: HashSet::new(),
                 },
             );
             resp
         }
         Pdu::SubmitSm(sm) => {
-            let version = s.sessions.get(&conn_id).map_or(s.version, |c| c.version);
+            let (version, system_id) = s
+                .sessions
+                .get(&conn_id)
+                .map_or((s.version, String::new()), |c| {
+                    (c.version, c.system_id.clone())
+                });
             let message_id = message_id(s.next_message_id, version);
             s.next_message_id += 1;
             s.submitted.push(SubmittedMessage {
                 message_id: message_id.clone(),
+                system_id,
                 source_addr: sm.source_addr,
                 destination_addr: sm.destination_addr,
                 esm_class: sm.esm_class,
@@ -722,7 +754,7 @@ fn accept(
         }
         Pdu::Unbind(_) => {
             *bind_kind = None;
-            s.sessions.remove(&conn_id);
+            s.end_session(conn_id);
             Pdu::UnbindResp(HeaderOnlyBody)
         }
         // The session rules let nothing else through.

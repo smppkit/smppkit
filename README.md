@@ -92,6 +92,10 @@ assert_eq!(smsc.submitted().len(), 1);
 smsc.deliver_receipt("1").await?;
 ```
 
+A receipt goes to the `system_id` that submitted the message. If this account is
+disconnected, or drops the connection before it answers, the receipt arrives after
+its next bind.
+
 The mock can also misbehave, to test how your application copes:
 
 ```rust
@@ -114,6 +118,26 @@ Type `receipt 1` in the first one to send the delivery receipt.
 To share its log without personal data, use `smppkit mock --mask-numbers --mask-text`:
 `33612345678` becomes `336123XXXXX`, and texts become `XXXXX`, also in the `text:`
 field of the receipts it sends. For your own logs, see `smppkit::privacy`.
+
+To replay failures with an application in any language, give the mock a script:
+`smppkit mock --script failures.json`.
+
+```json
+{
+  "rules": [
+    { "on": "bind", "nth": 1, "answer": "ESME_RBINDFAIL" },
+    { "on": "submit_sm", "first": 3, "answer": "ESME_RTHROTTLED" },
+    { "on": "submit_sm", "nth": 4, "delay_ms": 5000 },
+    { "on": "submit_sm", "nth": 5, "answer": "disconnect" },
+    { "on": "enquire_link", "answer": "none" }
+  ]
+}
+```
+
+- `on`: `bind`, `submit_sm`, `enquire_link` or `unbind`.
+- `nth` or `first`: only the nth request, or the first ones. Without them, all requests. When several rules match, the last one wins.
+- `delay_ms`: how long to wait before the answer.
+- `answer`: a status by name, or by value for the others (`"0x58"` or `88`), `"none"`, or `"disconnect"`. Without it, the normal answer.
 
 ## Documentation
 

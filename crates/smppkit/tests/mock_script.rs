@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use smppkit::client::{Client, ClientError, Session};
 use smppkit::codec::{CommandStatus, HeaderOnlyBody, Pdu, SubmitSm};
-use smppkit::testkit::{MockError, MockEvent, MockSmsc};
+use smppkit::testkit::{MockEvent, MockSmsc};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout};
 
@@ -157,12 +157,12 @@ async fn submit_then_disconnect() {
         let disconnected =
             async { while !matches!(events.recv().await, Some(MockEvent::Disconnected { .. })) {} };
         timeout(Duration::from_secs(5), disconnected).await.unwrap();
-        assert!(matches!(
-            smsc.deliver_receipt("1").await,
-            Err(MockError::NoActiveSession)
-        ));
+        // Waits for the reconnection.
+        smsc.deliver_receipt("1").await.unwrap();
 
         let session = session(&smsc).await;
+        let receipt = session.delivers().recv().await.unwrap().delivery_receipt();
+        assert_eq!(receipt.unwrap().message_id, "1");
         session.submit(message("again")).await.unwrap();
         assert_eq!(texts(&smsc), [b"cut".as_slice(), b"again"]);
     }

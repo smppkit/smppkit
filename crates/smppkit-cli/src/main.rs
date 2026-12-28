@@ -1,13 +1,15 @@
 //! `smppkit` command-line tester.
 //!
 //! - `smppkit mock [--host H] [--port P]`: run a logging mock SMSC. With
-//!   `--cert` and `--key`, over TLS. `--mask-numbers` and `--mask-text`
-//!   hide phone numbers and message texts.
+//!   `--cert` and `--key`, over TLS. With `--script FILE`, some answers are
+//!   errors, delays or disconnections.
+//!   `--mask-numbers` and `--mask-text` hide phone numbers and message texts.
 //! - `smppkit send --host H --system-id ID --password PW --to TO --text MSG`:
 //!   bind, submit, and wait for the delivery receipt. With `--tls`, over TLS.
 
 mod framing;
 mod mock;
+mod script;
 mod send;
 mod tls;
 
@@ -55,6 +57,9 @@ enum Cmd {
         /// Hide message texts in the log, and in the receipts sent to the ESME.
         #[arg(long)]
         mask_text: bool,
+        /// Script the answers with this JSON file: errors, delays, disconnections.
+        #[arg(long)]
+        script: Option<PathBuf>,
     },
     /// Bind to an SMSC, submit one message, and wait for the delivery receipt.
     Send {
@@ -112,7 +117,10 @@ async fn run(command: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             ca,
             mask_numbers,
             mask_text,
+            script,
         } => {
+            // Read the files first: the mock does not start if one of them is wrong.
+            let script = script.as_deref().map(script::Script::load).transpose()?;
             let config = match cert.zip(key) {
                 Some((cert, key)) => Some(tls::server_config(&cert, &key, ca.as_deref())?),
                 None => None,
@@ -121,7 +129,7 @@ async fn run(command: Cmd) -> Result<(), Box<dyn std::error::Error>> {
                 digits: mask_numbers.unwrap_or(0),
                 text: mask_text,
             };
-            mock::run(&host, port, config, mask).await
+            mock::run(&host, port, config, mask, script).await
         }
         Cmd::Send {
             host,
