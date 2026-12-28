@@ -23,11 +23,11 @@ use super::{
 /// until set, either with a method or directly.
 ///
 /// ```
-/// use smppkit::codec::SubmitSm;
+/// use smppkit::codec::{SubmitSm, npi, ton};
 ///
 /// let sm = SubmitSm::new("12345", "33600000000", b"hello")
-///     .source_ton_npi(3, 0) // short code
-///     .dest_ton_npi(1, 1) // international number
+///     .source_ton_npi(ton::NETWORK_SPECIFIC, npi::UNKNOWN) // short code
+///     .dest_ton_npi(ton::INTERNATIONAL, npi::ISDN)
 ///     .registered_delivery(1); // ask for a delivery receipt
 /// ```
 ///
@@ -99,7 +99,8 @@ impl SubmitSm {
         }
     }
 
-    /// Sets the type and numbering plan of the source address (§5.2.5, §5.2.6).
+    /// Sets the type and numbering plan of the source address (§5.2.5, §5.2.6),
+    /// see [`ton`](super::ton) and [`npi`](super::npi). Default: unknown.
     #[must_use]
     pub fn source_ton_npi(mut self, ton: u8, npi: u8) -> Self {
         self.source_addr_ton = ton;
@@ -108,7 +109,7 @@ impl SubmitSm {
     }
 
     /// Sets the type and numbering plan of the destination address (§5.2.5,
-    /// §5.2.6).
+    /// §5.2.6), see [`ton`](super::ton) and [`npi`](super::npi). Default: unknown.
     #[must_use]
     pub fn dest_ton_npi(mut self, ton: u8, npi: u8) -> Self {
         self.dest_addr_ton = ton;

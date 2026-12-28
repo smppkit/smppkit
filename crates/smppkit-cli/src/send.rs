@@ -5,7 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::{Duration, Instant, timeout_at};
 
-use smppkit::codec::{BindBody, CommandStatus, DeliverSmResp, HeaderOnlyBody, Pdu, SubmitSm};
+use smppkit::codec::{
+    BindBody, CommandStatus, DeliverSmResp, HeaderOnlyBody, Pdu, SubmitSm, npi, ton,
+};
 
 use smppkit::receipt::DeliveryReceipt;
 
@@ -52,9 +54,10 @@ pub async fn run(
     }
 
     // ── submit, then wait for one receipt per part ───────────────────────────
+    let (source_ton, source_npi) = source_ton_npi(from);
     let parts = SubmitSm::new(from, to, "")
-        .source_ton_npi(1, 1)
-        .dest_ton_npi(1, 1)
+        .source_ton_npi(source_ton, source_npi)
+        .dest_ton_npi(ton::INTERNATIONAL, npi::ISDN)
         .registered_delivery(1) // request delivery receipt
         .split_text(text, message_reference())?;
     let total = parts.len();
@@ -160,6 +163,21 @@ pub async fn run(
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
+/// TON and NPI that fit a source address. Up to 6 digits, it is a short code.
+fn source_ton_npi(from: &str) -> (u8, u8) {
+    let is_number = from
+        .strip_prefix('+')
+        .unwrap_or(from)
+        .bytes()
+        .all(|b| b.is_ascii_digit());
+    match from.len() {
+        0 => (ton::UNKNOWN, npi::UNKNOWN),
+        _ if !is_number => (ton::ALPHANUMERIC, npi::UNKNOWN),
+        1..=6 => (ton::NETWORK_SPECIFIC, npi::UNKNOWN),
+        _ => (ton::INTERNATIONAL, npi::ISDN),
+    }
+}
+
 /// Reference shared by the parts of a long message. Taken from the clock, so
 /// that two runs in a row are unlikely to use the same one.
 fn message_reference() -> u8 {
@@ -206,4 +224,25 @@ async fn recv_pdu(
     let frame = read_frame(rd).await?;
     let (pdu, seq, status) = Pdu::decode(&frame)?;
     Ok((pdu, seq, status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_ton_npi_fits_the_address() {
+        for (from, expected) in [
+            ("", (0, 0)),
+            ("MyShop", (5, 0)),
+            ("Shop24", (5, 0)),
+            ("12345", (3, 0)),
+            ("123456", (3, 0)),
+            ("1234567", (1, 1)),
+            ("33612345678", (1, 1)),
+            ("+33612345678", (1, 1)),
+        ] {
+            assert_eq!(source_ton_npi(from), expected, "{from}");
+        }
+    }
 }

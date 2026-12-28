@@ -70,8 +70,16 @@ pub struct SubmittedMessage {
     pub message_id: String,
     /// `system_id` of the ESME that submitted it, from its bind request.
     pub system_id: String,
+    /// TON of the source address (§5.2.5).
+    pub source_addr_ton: u8,
+    /// NPI of the source address (§5.2.6).
+    pub source_addr_npi: u8,
     /// Source address from the `submit_sm`.
     pub source_addr: String,
+    /// TON of the destination address (§5.2.5).
+    pub dest_addr_ton: u8,
+    /// NPI of the destination address (§5.2.6).
+    pub dest_addr_npi: u8,
     /// Destination address from the `submit_sm`.
     pub destination_addr: String,
     /// `esm_class` from the `submit_sm`. With `0x40`, `short_message` starts
@@ -407,7 +415,8 @@ impl MockSmsc {
     ///
     /// The source address of the `deliver_sm` is the original
     /// `destination_addr` and the destination address is the original
-    /// `source_addr`, matching standard SMSC delivery-receipt semantics.
+    /// `source_addr`, with their TON and NPI, matching standard SMSC
+    /// delivery-receipt semantics.
     ///
     /// The receipt goes to the ESME that submitted the message: to its oldest RX
     /// or TRX session, recognised by its `system_id`. Without such a session, it
@@ -445,8 +454,8 @@ impl MockSmsc {
             msg.source_addr.clone(),
             short_message,
         )
-        .source_ton_npi(1, 1)
-        .dest_ton_npi(1, 1);
+        .source_ton_npi(msg.dest_addr_ton, msg.dest_addr_npi)
+        .dest_ton_npi(msg.source_addr_ton, msg.source_addr_npi);
         deliver.esm_class = 0x04; // delivery receipt (§5.2.12)
         deliver
             .encode_deliver_sm(1, &mut Vec::new())
@@ -743,7 +752,11 @@ fn accept(
             s.submitted.push(SubmittedMessage {
                 message_id: message_id.clone(),
                 system_id,
+                source_addr_ton: sm.source_addr_ton,
+                source_addr_npi: sm.source_addr_npi,
                 source_addr: sm.source_addr,
+                dest_addr_ton: sm.dest_addr_ton,
+                dest_addr_npi: sm.dest_addr_npi,
                 destination_addr: sm.destination_addr,
                 esm_class: sm.esm_class,
                 data_coding: sm.data_coding,
