@@ -1,5 +1,7 @@
 use std::fmt;
 
+use super::tlv::DisplayTag;
+
 /// Error returned when bytes cannot be decoded as an SMPP PDU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeError {
@@ -39,7 +41,7 @@ impl fmt::Display for DecodeError {
             Self::Truncated { field } => {
                 write!(f, "PDU body truncated at field `{field}`")
             }
-            Self::Tlv { tag: Some(tag) } => write!(f, "TLV 0x{tag:04X} is truncated"),
+            Self::Tlv { tag: Some(tag) } => write!(f, "TLV {} is truncated", DisplayTag(*tag)),
             Self::Tlv { tag: None } => write!(f, "TLV tag is truncated"),
         }
     }
@@ -98,7 +100,8 @@ impl fmt::Display for EncodeError {
             Self::TlvValueTooLong { tag, actual } => {
                 write!(
                     f,
-                    "TLV 0x{tag:04X} is too long: max 65535 bytes, got {actual}"
+                    "TLV {} is too long: max 65535 bytes, got {actual}",
+                    DisplayTag(*tag)
                 )
             }
             Self::MessageTooLong { actual } => {

@@ -2,13 +2,14 @@
 
 ## Unreleased
 
-- A text field that is not valid UTF-8, such as a sender with an accent in Latin-1, is read as Latin-1. Before, the message was refused and the client closed the session. `DecodeError::InvalidUtf8` is gone (#77).
+- Every SMPP 3.4 error code and TLV tag has a named constant, and `CommandStatus::name` and `Tlv::tag_name` give the name of a raw value. `CommandStatus::from_name` does the reverse, so `smppkit mock --script` accepts every name. Error messages and the `smppkit` logs show it: `command_status=0x00000058 (ESME_RTHROTTLED)` (#45).
 - `smppkit mock --script FILE` scripts the answers of the mock from a JSON file (#40).
 - `reassembly::Reassembler` joins the parts of long incoming messages, from a UDH (8 or 16-bit reference) or the `sar_*` TLVs, in any order, with a timeout and a memory limit (#46).
 - `Client::assume_smsc_version` allows TLVs with an SMSC that supports them but does not announce its version (#68).
 - `MockSmsc` is scriptable: `on_submit`, `on_bind`, `on_enquire_link` and `on_unbind` choose an error status, a delay, no answer or a disconnection, for example `smsc.on_submit().nth(2).reply(CommandStatus::ESME_RTHROTTLED)` (#40).
 - `MockSmsc` refuses a request with its own response type, for example `submit_sm_resp` on a receiver session. Before, it sent `generic_nack` (#67).
 - `MockSmsc::deliver_receipt` sends the receipt to the `system_id` that submitted the message. It waits for the next bind if this ESME is disconnected (`MockEvent::ReceiptQueued`), and is sent again until acknowledged. `MockError::NoActiveSession` and `SendFailed` are gone, `SubmittedMessage` has a `system_id` (#75).
+- A text field that is not valid UTF-8, such as a sender with an accent in Latin-1, is read as Latin-1. Before, the message was refused and the client closed the session. `DecodeError::InvalidUtf8` is gone (#77).
 
 ## 0.1.0 - 2026-12-27
 
