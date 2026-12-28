@@ -4,7 +4,7 @@
 //! prints its events and forwards the stdin commands.
 //!
 //! Stdin commands:
-//! - `receipt <message_id>` — send a `deliver_sm` receipt to the ESME that submitted
+//! - `receipt <message_id>` — send a receipt to the ESME that submitted
 //!   the message, now or after its next bind.
 //! - `help`                 — list commands.
 
@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-use smppkit::codec::{Pdu, SubmitSm};
+use smppkit::codec::{DataSmResp, Pdu, SubmitSm, SubmitSmResp};
 use smppkit::privacy::{mask_number, mask_receipt_text};
 use smppkit::receipt::DeliveryReceipt;
 use smppkit::testkit::{MockEvent, MockSmsc};
@@ -88,7 +88,7 @@ async fn handle_stdin(line: &str, smsc: &MockSmsc) {
     }
 }
 
-/// One log line per event (two for an accepted `submit_sm`). Never prints
+/// One log line per event (two for an accepted message). Never prints
 /// passwords.
 fn describe(event: &MockEvent, mask: Mask) -> String {
     match event {
@@ -102,11 +102,11 @@ fn describe(event: &MockEvent, mask: Mask) -> String {
             let mut line = format!("[{peer}] → {}", describe_pdu(pdu, mask));
             if !status.is_ok() {
                 line += &format!("  command_status={status}");
-            } else if let Pdu::SubmitSmResp(r) = pdu {
-                line += &format!(
-                    "\n  hint: type  receipt {}  to send a delivery receipt",
-                    r.message_id
-                );
+            } else if let Pdu::SubmitSmResp(SubmitSmResp { message_id })
+            | Pdu::DataSmResp(DataSmResp { message_id, .. }) = pdu
+            {
+                line +=
+                    &format!("\n  hint: type  receipt {message_id}  to send a delivery receipt");
             }
             line
         }
@@ -114,7 +114,9 @@ fn describe(event: &MockEvent, mask: Mask) -> String {
         MockEvent::UnexpectedResponse {
             peer,
             sequence_number,
-        } => format!("[{peer}] unexpected deliver_sm_resp, sequence_number={sequence_number}"),
+        } => {
+            format!("[{peer}] unexpected response to a receipt, sequence_number={sequence_number}")
+        }
         MockEvent::ReceiptQueued {
             system_id,
             message_id,
@@ -164,11 +166,20 @@ fn describe_pdu(pdu: &Pdu, mask: Mask) -> String {
         Pdu::GenericNack(_) => "generic_nack".to_owned(),
         Pdu::EnquireLink(_) => "enquire_link".to_owned(),
         Pdu::EnquireLinkResp(_) => "enquire_link_resp".to_owned(),
-        Pdu::DataSm(sm) => format!(
-            "data_sm  from={:?} to={:?}",
-            mask_number(&sm.source_addr, mask.digits),
-            mask_number(&sm.destination_addr, mask.digits),
-        ),
+        Pdu::DataSm(data) => {
+            let sm = SubmitSm::from(data.clone());
+            format!(
+                "data_sm  from={:?} to={:?} msg={:?}",
+                mask_number(&sm.source_addr, mask.digits),
+                mask_number(&sm.destination_addr, mask.digits),
+                match mask.text {
+                    // Sent by the mock, or by an ESME like a `submit_sm`.
+                    true if sm.delivery_receipt().is_some() => masked_deliver_text(&sm),
+                    true => "XXXXX".to_owned(),
+                    false => message_text(&sm),
+                }
+            )
+        }
         Pdu::DataSmResp(r) => format!("data_sm_resp  message_id={:?}", r.message_id),
         Pdu::QuerySm(q) => format!("query_sm  message_id={:?}", q.message_id),
         Pdu::QuerySmResp(r) => format!(
@@ -201,7 +212,7 @@ fn describe_pdu(pdu: &Pdu, mask: Mask) -> String {
 
 /// Readable text of a message, without its user data header.
 fn message_text(sm: &SubmitSm) -> String {
-    let mut bytes = sm.short_message.as_slice();
+    let mut bytes = sm.content();
     if sm.esm_class & 0x40 != 0 {
         let header_len = bytes.first().map_or(0, |&len| usize::from(len) + 1);
         bytes = bytes.get(header_len..).unwrap_or_default();
@@ -288,7 +299,7 @@ mod tests {
         assert!(!line.contains("s3cret"), "{line}");
     }
 
-    /// These lines show no text and no password, whatever the mask.
+    /// No password either, whatever the mask.
     #[test]
     fn numbers_are_masked_in_the_other_pdus() {
         let mask = Mask {
@@ -311,7 +322,7 @@ mod tests {
         for (pdu, expected) in [
             (
                 Pdu::DataSm(data),
-                r#"data_sm  from="123XXXXX" to="336123XXXXX""#,
+                r#"data_sm  from="123XXXXX" to="336123XXXXX" msg="hi""#,
             ),
             (
                 Pdu::SubmitMulti(multi),
@@ -374,5 +385,40 @@ mod tests {
             assert!(line.ends_with(expected), "{line}");
             assert!(describe_pdu(&pdu, Mask::default()).contains("secret"));
         }
+    }
+
+    #[test]
+    fn data_sm_texts_are_masked_on_demand() {
+        let mask = Mask {
+            digits: 0,
+            text: true,
+        };
+        let receipt = DataSm {
+            esm_class: 0x04,
+            ..DataSm::new("1", "2", "id:1 stat:DELIVRD text:secret")
+        };
+        for (data, hidden) in [
+            (DataSm::new("1", "2", "secret"), r#"msg="XXXXX""#),
+            (receipt, r#"msg="id:1 stat:DELIVRD text:XXXXX""#),
+        ] {
+            let pdu = Pdu::DataSm(data);
+            assert!(describe_pdu(&pdu, Mask::default()).contains("secret"));
+            let line = describe_pdu(&pdu, mask);
+            assert!(line.contains(hidden), "{line}");
+        }
+    }
+
+    #[test]
+    fn receipt_hint_for_a_data_sm() {
+        let event = MockEvent::Sent {
+            peer: "127.0.0.1:1".parse().unwrap(),
+            pdu: Pdu::DataSmResp(DataSmResp {
+                message_id: "7".into(),
+                tlvs: vec![],
+            }),
+            sequence_number: 1,
+            status: CommandStatus::ESME_ROK,
+        };
+        assert!(describe(&event, Mask::default()).contains("receipt 7"));
     }
 }

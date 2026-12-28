@@ -105,6 +105,7 @@ The mock can also misbehave, to test how your application copes:
 smsc.on_submit().nth(2).reply(CommandStatus::ESME_RTHROTTLED);
 smsc.on_submit().nth(3).delay(Duration::from_secs(5)).reply(CommandStatus::ESME_ROK);
 smsc.on_submit().nth(4).disconnect();
+smsc.on_submit_data().reply(CommandStatus::ESME_RTHROTTLED); // data_sm
 smsc.on_enquire_link().no_reply();
 ```
 
@@ -117,6 +118,9 @@ smppkit send --host 127.0.0.1 --system-id esme --password secret --to 3360000000
 ```
 
 Type `receipt 1` in the first one to send the delivery receipt.
+
+With `--data-sm`, `smppkit send` sends a `data_sm` instead of a `submit_sm`. The mock
+then sends the receipt in another `data_sm`.
 
 To share its log without personal data, use `smppkit mock --mask-numbers --mask-text`:
 `33612345678` becomes `336123XXXXX`, and texts become `XXXXX`, also in the `text:`
@@ -137,7 +141,7 @@ To replay failures with an application in any language, give the mock a script:
 }
 ```
 
-- `on`: `bind`, `submit_sm`, `enquire_link` or `unbind`.
+- `on`: `bind`, `submit_sm`, `data_sm`, `enquire_link` or `unbind`.
 - `nth` or `first`: only the nth request, or the first ones. Without them, all requests. When several rules match, the last one wins.
 - `delay_ms`: how long to wait before the answer.
 - `answer`: a status by name, or by value for the others (`"0x58"` or `88`), `"none"`, or `"disconnect"`. Without it, the normal answer.
@@ -172,10 +176,10 @@ implementations:
 It has not been tested with the SMSC of an operator yet. Reports are very welcome
 in the [issues](https://github.com/smppkit/smppkit/issues).
 
-The codec knows every SMPP 3.4 PDU, but the client does not use all of them yet.
-It sends and receives `submit_sm`, `deliver_sm` and `data_sm`, but has no method
-for `query_sm`, `cancel_sm`, `replace_sm` and `submit_multi`. Also not supported
-yet: automatic reconnection, and SMPP 5.0.
+The codec knows every SMPP 3.4 PDU. The client and the mock SMSC handle
+`submit_sm`, `deliver_sm` and `data_sm`, but not `query_sm`, `cancel_sm`,
+`replace_sm` and `submit_multi` yet. Also not supported yet: automatic
+reconnection, and SMPP 5.0.
 
 Minimum Rust version: 1.85.
 

@@ -39,13 +39,15 @@ First release.
 
 - `MockSmsc` accepts several sessions, records messages, and can act as a 3.3 SMSC (#13, #29, #38). It refuses a request with its own response type (#67).
 - `MockSmsc::deliver_receipt` sends a receipt to the `system_id` that submitted the message, after its next bind if it is disconnected, and again until it is acknowledged (#75). The receipt keeps the TON and NPI of the message (#86). `MockSmsc::mask_receipt_text` hides its text (#78).
-- Scriptable: `on_submit`, `on_bind`, `on_enquire_link` and `on_unbind` choose an error status, a delay, no answer or a disconnection, for example `smsc.on_submit().nth(2).reply(CommandStatus::ESME_RTHROTTLED)` (#40).
+- `data_sm`: recorded like a `submit_sm`, with a receipt in another `data_sm` (#90).
+- Scriptable: `on_submit`, `on_submit_data`, `on_bind`, `on_enquire_link` and `on_unbind` choose an error status, a delay, no answer or a disconnection, for example `smsc.on_submit().nth(2).reply(CommandStatus::ESME_RTHROTTLED)` (#40).
 - `MockSmsc::events` reports everything that happens on the wire (#40).
 - `MockSmsc::start_tls_on` and `MockEvent::TlsFailed` to test over TLS (#43).
 
 ### Command line (`smppkit-cli`, not on crates.io)
 
 - `smppkit mock` runs the mock SMSC, `smppkit send` sends a message and waits for its receipts (#17, #40).
+- `smppkit send --data-sm` sends a `data_sm`. Receipts are read from a `deliver_sm` or a `data_sm` (#90).
 - `smppkit mock --script FILE` scripts the answers of the mock from a JSON file (#40).
 - `smppkit mock --mask-numbers` and `--mask-text` hide personal data in its log (#78).
 - `smppkit send` picks the TON and NPI of `--from`: sender name, short code or international number (#86).

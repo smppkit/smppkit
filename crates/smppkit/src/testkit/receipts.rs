@@ -3,14 +3,14 @@
 use std::collections::BTreeMap;
 
 use super::{Outgoing, Session, WriteCommand};
-use crate::codec::{CommandStatus, Pdu, SubmitSm};
+use crate::codec::{CommandStatus, Pdu};
 
 /// Where a receipt is on its way to the ESME.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Progress {
     /// To send as soon as there is a session for it.
     Waiting,
-    /// Sent, no `deliver_sm_resp` yet.
+    /// Sent, no response yet.
     Sent { conn_id: u64, sequence_number: u32 },
     /// Refused by the ESME: to send again after its next bind.
     Refused,
@@ -18,8 +18,27 @@ enum Progress {
 
 struct Receipt {
     system_id: String,
-    pdu: SubmitSm,
+    /// A `deliver_sm` or a `data_sm`.
+    pdu: Pdu,
     progress: Progress,
+}
+
+impl Receipt {
+    /// Whether `response` is of the type that this receipt expects.
+    fn is_answered_by(&self, response: &Pdu) -> bool {
+        matches!(
+            (&self.pdu, response),
+            (Pdu::DeliverSm(_), Pdu::DeliverSmResp(_)) | (Pdu::DataSm(_), Pdu::DataSmResp(_))
+        )
+    }
+
+    /// Whether this session can take the receipt. `data_sm` needs SMPP 3.4.
+    fn fits(&self, session: &Session) -> bool {
+        session.ready
+            && session.bind.can_deliver()
+            && session.system_id == self.system_id
+            && (session.version.supports_tlvs() || !matches!(self.pdu, Pdu::DataSm(_)))
+    }
 }
 
 /// The receipts that no ESME has acknowledged yet, oldest first.
@@ -35,7 +54,7 @@ impl ReceiptQueue {
     pub(super) fn push(
         &mut self,
         system_id: String,
-        pdu: SubmitSm,
+        pdu: Pdu,
         sessions: &BTreeMap<u64, Session>,
     ) -> bool {
         self.receipts.push(Receipt {
@@ -59,18 +78,24 @@ impl ReceiptQueue {
         self.send_waiting(sessions);
     }
 
-    /// Handles a `deliver_sm_resp`. Returns `false` if it answers nothing.
+    /// Handles a `deliver_sm_resp` or a `data_sm_resp`. Returns `false` if it
+    /// answers nothing.
     pub(super) fn on_response(
         &mut self,
         conn_id: u64,
         sequence_number: u32,
+        response: &Pdu,
         status: CommandStatus,
     ) -> bool {
         let sent = Progress::Sent {
             conn_id,
             sequence_number,
         };
-        let Some(i) = self.receipts.iter().position(|r| r.progress == sent) else {
+        let Some(i) = self
+            .receipts
+            .iter()
+            .position(|r| r.progress == sent && r.is_answered_by(response))
+        else {
             return false;
         };
         if status.is_ok() {
@@ -98,15 +123,12 @@ impl ReceiptQueue {
             if receipt.progress != Progress::Waiting {
                 continue;
             }
-            let Some((&conn_id, session)) = sessions
-                .iter()
-                .find(|(_, s)| s.ready && s.bind.can_deliver() && s.system_id == receipt.system_id)
-            else {
+            let Some((&conn_id, session)) = sessions.iter().find(|(_, s)| receipt.fits(s)) else {
                 continue;
             };
             let sequence_number = self.last_sequence + 1;
             let command = WriteCommand::Send(Outgoing {
-                pdu: Pdu::DeliverSm(receipt.pdu.clone()),
+                pdu: receipt.pdu.clone(),
                 sequence_number,
                 status: CommandStatus::ESME_ROK,
             });
