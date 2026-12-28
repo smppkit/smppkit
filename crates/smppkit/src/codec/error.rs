@@ -16,11 +16,6 @@ pub enum DecodeError {
         /// Name of the field that was missing a NUL terminator.
         field: &'static str,
     },
-    /// A C-Octet String field contained bytes that are not valid UTF-8.
-    InvalidUtf8 {
-        /// Name of the field that contained invalid UTF-8.
-        field: &'static str,
-    },
     /// A fixed-size field read ran past the end of the PDU body.
     Truncated {
         /// Name of the field that caused the truncation.
@@ -40,9 +35,6 @@ impl fmt::Display for DecodeError {
             Self::InvalidLength(len) => write!(f, "invalid command_length {len}"),
             Self::MissingNul { field } => {
                 write!(f, "C-Octet String field `{field}` missing NUL terminator")
-            }
-            Self::InvalidUtf8 { field } => {
-                write!(f, "C-Octet String field `{field}` contains invalid UTF-8")
             }
             Self::Truncated { field } => {
                 write!(f, "PDU body truncated at field `{field}`")

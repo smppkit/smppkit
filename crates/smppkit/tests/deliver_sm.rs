@@ -208,3 +208,78 @@ fn deliver_sm_resp_trailing_bytes() {
         Err(DecodeError::Tlv { tag: Some(0x0425) })
     );
 }
+
+// ── text that is not ASCII ────────────────────────────────────────────────────
+
+// deliver_sm from an alphanumeric sender, "Café" in Latin-1.
+// body: 28 bytes  total: 16+28 = 44 = 0x2C
+#[rustfmt::skip]
+const DELIVER_SM_LATIN1: [u8; 44] = [
+    // ── header ──────────────────────────────────────────────────────────────
+    0x00, 0x00, 0x00, 0x2C, // command_length  = 44
+    0x00, 0x00, 0x00, 0x05, // command_id      = deliver_sm
+    0x00, 0x00, 0x00, 0x00, // command_status  = ESME_ROK
+    0x00, 0x00, 0x00, 0x01, // sequence_number = 1
+    // ── body ────────────────────────────────────────────────────────────────
+    0x00,                   // service_type = ""
+    0x05,                   // source_addr_ton = 5 (alphanumeric)
+    0x00,                   // source_addr_npi = 0
+    0x43, 0x61, 0x66, 0xE9, 0x00, // source_addr = "Café", é = 0xE9 in Latin-1
+    0x01,                   // dest_addr_ton = 1
+    0x01,                   // dest_addr_npi = 1
+    0x36, 0x37, 0x38, 0x39, 0x30, 0x00, // destination_addr = "67890"
+    0x00,                   // esm_class
+    0x00,                   // protocol_id
+    0x00,                   // priority_flag
+    0x00,                   // schedule_delivery_time = ""
+    0x00,                   // validity_period = ""
+    0x00,                   // registered_delivery
+    0x00,                   // replace_if_present_flag
+    0x00,                   // data_coding
+    0x00,                   // sm_default_msg_id
+    0x02,                   // sm_length = 2
+    0x48, 0x69,             // short_message = "Hi"
+];
+
+#[test]
+fn latin1_sender() {
+    let (pdu, _, _) = Pdu::decode(&DELIVER_SM_LATIN1).unwrap();
+    let Pdu::DeliverSm(sm) = &pdu else {
+        panic!("{pdu:?}")
+    };
+    assert_eq!(sm.source_addr, "Café");
+    assert_eq!(sm.destination_addr, "67890");
+    assert_eq!(sm.short_message, b"Hi");
+
+    // Encoded again as UTF-8, and still read the same way.
+    let mut out = Vec::new();
+    pdu.encode(1, CommandStatus::ESME_ROK, &mut out).unwrap();
+    assert_eq!(out.len(), DELIVER_SM_LATIN1.len() + 1);
+    assert_eq!(Pdu::decode(&out).unwrap().0, pdu);
+}
+
+#[test]
+fn truncate_latin1_sender_always_errors() {
+    for len in 0..DELIVER_SM_LATIN1.len() {
+        assert!(Pdu::decode(&DELIVER_SM_LATIN1[..len]).is_err(), "{len}");
+    }
+    let body = &DELIVER_SM_LATIN1[16..];
+    for len in 0..body.len() {
+        assert!(SubmitSm::decode_body(&body[..len]).is_err(), "{len}");
+    }
+}
+
+/// No byte makes a C-Octet String unreadable. Valid UTF-8 is read as UTF-8,
+/// anything else as Latin-1.
+#[test]
+fn any_byte_is_accepted_in_a_string() {
+    for byte in 1..=u8::MAX {
+        let resp = DeliverSmResp::decode_body(&[b'A', byte, 0x00]).unwrap();
+        assert_eq!(resp.message_id, format!("A{}", char::from(byte)));
+    }
+    let utf8 = DeliverSmResp::decode_body(b"Caf\xC3\xA9\0").unwrap();
+    assert_eq!(utf8.message_id, "Café");
+    // Cut in the middle of a UTF-8 character.
+    let cut = DeliverSmResp::decode_body(b"Caf\xC3\0").unwrap();
+    assert_eq!(cut.message_id, "CafÃ");
+}

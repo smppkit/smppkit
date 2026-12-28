@@ -485,3 +485,27 @@ async fn assumed_smsc_version() {
         result.unwrap();
     }
 }
+
+/// A sender in Latin-1 must not close the session: the message is acknowledged
+/// and readable, and the session goes on.
+#[tokio::test]
+async fn latin1_sender_is_delivered() {
+    let (session, mut smsc) = bound().await;
+
+    let mut frame = Vec::new();
+    SubmitSm::new("Caf#", "33600000000", "hi")
+        .encode_deliver_sm(5, &mut frame)
+        .unwrap();
+    let accent = frame.iter().position(|&b| b == b'#').unwrap();
+    frame[accent] = 0xE9; // é in Latin-1
+    smsc.0.write_all(&frame).await.unwrap();
+
+    let (pdu, seq, status) = smsc.recv().await;
+    assert!(matches!(pdu, Pdu::DeliverSmResp(_)));
+    assert_eq!((seq, status), (5, OK));
+    let sm = session.delivers().recv().await.unwrap();
+    assert_eq!(sm.source_addr, "Café");
+
+    smsc.send(Pdu::EnquireLink(HeaderOnlyBody), 6, OK).await;
+    assert!(matches!(smsc.recv().await.0, Pdu::EnquireLinkResp(_)));
+}

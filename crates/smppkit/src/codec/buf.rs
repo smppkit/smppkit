@@ -25,16 +25,23 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Reads a NUL-terminated UTF-8 string and advances past the NUL.
+    /// Reads a NUL-terminated string and advances past the NUL.
+    ///
+    /// The spec only allows ASCII (§3.1), but some SMSCs send accents, for
+    /// example in an alphanumeric sender. Bytes that are not valid UTF-8 are
+    /// read as Latin-1, where every byte is a character: one accent must not
+    /// make the whole message unreadable.
     pub(super) fn read_cstr(&mut self, field: &'static str) -> Result<String, DecodeError> {
         let rest = self.buf.get(self.pos..).unwrap_or(&[]);
         let nul = rest
             .iter()
             .position(|&b| b == 0)
             .ok_or(DecodeError::MissingNul { field })?;
-        let s = std::str::from_utf8(&rest[..nul])
-            .map_err(|_| DecodeError::InvalidUtf8 { field })?
-            .to_owned();
+        let bytes = &rest[..nul];
+        let s = match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_owned(),
+            Err(_) => bytes.iter().copied().map(char::from).collect(),
+        };
         self.pos += nul + 1;
         Ok(s)
     }

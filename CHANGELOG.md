@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A text field that is not valid UTF-8, such as a sender with an accent in Latin-1, is read as Latin-1. Before, the message was refused and the client closed the session. `DecodeError::InvalidUtf8` is gone (#77).
 - `reassembly::Reassembler` joins the parts of long incoming messages, from a UDH (8 or 16-bit reference) or the `sar_*` TLVs, in any order, with a timeout and a memory limit (#46).
 - `Client::assume_smsc_version` allows TLVs with an SMSC that supports them but does not announce its version (#68).
 - `MockSmsc` is scriptable: `on_submit`, `on_bind`, `on_enquire_link` and `on_unbind` choose an error status, a delay, no answer or a disconnection, for example `smsc.on_submit().nth(2).reply(CommandStatus::ESME_RTHROTTLED)` (#40).
