@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use smppkit::client::{Client, ClientError, Session};
 use smppkit::codec::{
-    BindBody, BindResp, CommandId, CommandStatus, Header, HeaderOnlyBody, Pdu, SmppVersion,
-    SubmitSm, SubmitSmResp, Tlv,
+    BindBody, BindResp, CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header,
+    HeaderOnlyBody, MAX_PDU_LEN, Pdu, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, DuplexStream};
 
@@ -484,6 +484,130 @@ async fn assumed_smsc_version() {
         });
         result.unwrap();
     }
+}
+
+/// A message whose PDU has exactly `len` bytes, header included.
+fn message_of(len: usize) -> SubmitSm {
+    let mut buf = Vec::new();
+    message("").encode(1, &mut buf).unwrap();
+    let value = vec![b'a'; len - buf.len() - 4]; // tag and length of the TLV
+    message("").tlv(Tlv::MESSAGE_PAYLOAD, value)
+}
+
+/// A session with this limit, that can send TLVs.
+async fn bound_with_limit(max: Option<u32>) -> (Session, Smsc) {
+    bound_with(|client| {
+        let client = client.assume_smsc_version(SmppVersion::V3_4);
+        match max {
+            Some(max) => client.max_pdu_len(max),
+            None => client,
+        }
+    })
+    .await
+}
+
+/// `max_pdu_len` setting, and the limit it gives.
+const LIMITS: [(Option<u32>, usize); 3] = [
+    (None, 4096),
+    (Some(10_000), 10_000),
+    (Some(u32::MAX), 65_536),
+];
+
+#[tokio::test]
+async fn submit_respects_the_pdu_limit() {
+    for (setting, limit) in LIMITS {
+        let (session, mut smsc) = bound_with_limit(setting).await;
+
+        let result = session.submit(message_of(limit + 1)).await;
+        let Err(ClientError::Encode(EncodeError::PduTooLong { max, actual })) = result else {
+            panic!("limit {limit}: {result:?}");
+        };
+        assert_eq!((usize::try_from(max).unwrap(), actual), (limit, limit + 1));
+
+        // Nothing was sent, and the session still works.
+        let (result, ()) = tokio::join!(session.submit(message_of(limit)), async {
+            let (pdu, seq, _) = smsc.recv().await;
+            assert_eq!(pdu, Pdu::SubmitSm(message_of(limit)), "limit {limit}");
+            let resp = SubmitSmResp {
+                message_id: "1".into(),
+            };
+            smsc.send(Pdu::SubmitSmResp(resp), seq, OK).await;
+        });
+        result.unwrap();
+    }
+}
+
+/// Raw PDU of `len` bytes with a body of zeros.
+fn raw_pdu(command_id: CommandId, sequence_number: u32, len: u32) -> Vec<u8> {
+    let mut buf = Vec::new();
+    Header {
+        command_length: len,
+        command_id,
+        command_status: OK,
+        sequence_number,
+    }
+    .encode(&mut buf);
+    buf.resize(usize::try_from(len).unwrap(), 0);
+    buf
+}
+
+#[tokio::test]
+async fn long_requests_are_refused_without_closing_the_session() {
+    for (setting, limit) in LIMITS {
+        let (session, mut smsc) = bound_with_limit(setting).await;
+        let delivers = session.delivers();
+
+        smsc.send(Pdu::DeliverSm(message_of(limit)), 1, OK).await;
+        let (pdu, seq, status) = smsc.recv().await;
+        assert!(matches!(pdu, Pdu::DeliverSmResp(_)), "limit {limit}");
+        assert_eq!((seq, status), (1, OK));
+        assert_eq!(delivers.recv().await, Some(message_of(limit)));
+
+        if limit == 65_536 {
+            continue; // nothing longer is valid, see the next test
+        }
+        for (seq, len) in [(2, limit + 1), (3, 65_536)] {
+            smsc.send(Pdu::DeliverSm(message_of(len)), seq, OK).await;
+            let (pdu, got, status) = smsc.recv().await;
+            assert!(matches!(pdu, Pdu::GenericNack(_)), "{len} over {limit}");
+            assert_eq!((got, status), (seq, CommandStatus::ESME_RINVCMDLEN));
+        }
+
+        // A long response gets no answer (§4.3 is for requests).
+        let long = u32::try_from(limit + 1).unwrap();
+        let resp = raw_pdu(CommandId::SubmitSmResp, 4, long);
+        smsc.0.write_all(&resp).await.unwrap();
+
+        // The body was skipped to the last byte: the next PDU is read.
+        smsc.send(Pdu::DeliverSm(message("hi")), 5, OK).await;
+        let (_, seq, status) = smsc.recv().await;
+        assert_eq!((seq, status), (5, OK));
+        assert_eq!(delivers.recv().await, Some(message("hi")));
+    }
+}
+
+/// Such a `command_length` is more likely garbage than a message.
+#[tokio::test]
+async fn a_pdu_over_the_codec_limit_closes_the_session() {
+    let (session, mut smsc) = bound_with_limit(Some(u32::MAX)).await;
+    let header = &raw_pdu(CommandId::DeliverSm, 1, MAX_PDU_LEN + 1)[..HEADER_LEN];
+    smsc.0.write_all(header).await.unwrap();
+    assert_eq!(session.delivers().recv().await, None);
+}
+
+#[tokio::test]
+async fn a_long_bind_response_fails_the_bind() {
+    let (client, smsc) = tokio::io::duplex(64 * 1024);
+    let mut smsc = Smsc(smsc);
+    let (result, ()) = tokio::join!(Client::new(client).bind_transceiver("esme", "pw"), async {
+        smsc.recv().await;
+        let resp = raw_pdu(CommandId::BindTransceiverResp, 1, 4097);
+        smsc.0.write_all(&resp).await.unwrap();
+    });
+    assert!(matches!(
+        result.err(),
+        Some(ClientError::Decode(DecodeError::InvalidLength(4097)))
+    ));
 }
 
 /// A sender in Latin-1 must not close the session: the message is acknowledged

@@ -1,7 +1,8 @@
 //! `Pdu::decode` and `Pdu::encode` round-trip tests.
 
 use smppkit::codec::{
-    CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, MAX_PDU_LEN, Pdu,
+    BindResp, CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, MAX_PDU_LEN,
+    Pdu, SubmitSm, Tlv,
 };
 
 // ── fixtures ─────────────────────────────────────────────────────────────────
@@ -227,7 +228,57 @@ fn unknown_body_over_max_errors() {
     assert_eq!(
         unknown_pdu(over_body).encode(1, CommandStatus::ESME_ROK, &mut out),
         Err(EncodeError::PduTooLong {
+            max: MAX_PDU_LEN,
             actual: MAX_PDU_LEN as usize + 1
         }),
     );
+}
+
+/// Every PDU that carries TLVs has the same limit when encoded and decoded.
+#[test]
+fn pdus_with_tlvs_respect_the_max_length() {
+    let max = MAX_PDU_LEN as usize;
+    let tlvs = |n| {
+        vec![Tlv {
+            tag: Tlv::MESSAGE_PAYLOAD,
+            value: vec![0; n],
+        }]
+    };
+    let sm = |n| SubmitSm {
+        tlvs: tlvs(n),
+        ..SubmitSm::new("12345", "33600000000", "")
+    };
+    let resp = |n| BindResp {
+        system_id: "smsc".into(),
+        tlvs: tlvs(n),
+    };
+    let pdus: [&dyn Fn(usize) -> Pdu; 5] = [
+        &|n| Pdu::SubmitSm(sm(n)),
+        &|n| Pdu::DeliverSm(sm(n)),
+        &|n| Pdu::BindTransmitterResp(resp(n)),
+        &|n| Pdu::BindReceiverResp(resp(n)),
+        &|n| Pdu::BindTransceiverResp(resp(n)),
+    ];
+    for pdu in pdus {
+        let mut out = Vec::new();
+        pdu(0).encode(1, CommandStatus::ESME_ROK, &mut out).unwrap();
+        let room = max - out.len();
+
+        out.clear();
+        pdu(room)
+            .encode(1, CommandStatus::ESME_ROK, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), max);
+        assert_eq!(Pdu::decode(&out).unwrap().0, pdu(room));
+
+        out.clear();
+        assert_eq!(
+            pdu(room + 1).encode(1, CommandStatus::ESME_ROK, &mut out),
+            Err(EncodeError::PduTooLong {
+                max: MAX_PDU_LEN,
+                actual: max + 1
+            }),
+        );
+        assert!(out.is_empty(), "nothing is written on error");
+    }
 }

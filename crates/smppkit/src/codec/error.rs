@@ -80,8 +80,11 @@ pub enum EncodeError {
         /// Actual length.
         actual: usize,
     },
-    /// The encoded PDU would exceed [`super::MAX_PDU_LEN`] (smppkit limit, not a spec limit).
+    /// The encoded PDU would exceed [`super::MAX_PDU_LEN`], or the limit of the
+    /// client session (smppkit limits, not spec limits).
     PduTooLong {
+        /// Maximum allowed length in bytes, header included.
+        max: u32,
         /// Actual encoded length in bytes.
         actual: usize,
     },
@@ -107,12 +110,8 @@ impl fmt::Display for EncodeError {
             Self::MessageTooLong { actual } => {
                 write!(f, "short_message is too long: max 254 bytes, got {actual}")
             }
-            Self::PduTooLong { actual } => {
-                write!(
-                    f,
-                    "PDU is too long: max {} bytes, got {actual}",
-                    super::MAX_PDU_LEN
-                )
+            Self::PduTooLong { max, actual } => {
+                write!(f, "PDU is too long: max {max} bytes, got {actual}")
             }
         }
     }
