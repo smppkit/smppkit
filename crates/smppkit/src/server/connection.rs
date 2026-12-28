@@ -1,15 +1,14 @@
 //! One connection of an ESME: bind, then requests until it closes.
 
 use std::future::Future;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio::time;
 
-use super::sessions::Sessions;
-use super::{BindRequest, BindType, Config, Handler, Session, SessionInfo};
+use super::sessions::{Sessions, Slot};
+use super::{Addrs, BindRequest, BindType, Config, Handler, Session, SessionInfo};
 use crate::codec::{
     BindResp, CommandId, CommandStatus, DataSmResp, DecodeError, Header, HeaderOnlyBody, Pdu,
     SmppVersion, SubmitSmResp, Tlv,
@@ -23,7 +22,7 @@ const MAX_UNREAD: usize = 1024;
 /// Serves one connection until it closes.
 pub(super) async fn serve<S, H>(
     stream: S,
-    peer_addr: SocketAddr,
+    addrs: Addrs,
     id: u64,
     handler: Arc<H>,
     config: Arc<Config>,
@@ -35,8 +34,17 @@ pub(super) async fn serve<S, H>(
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
 
-    let bind = bind(&mut reader, &mut writer, peer_addr, id, &*handler, &config);
-    let Ok(Some(info)) = time::timeout(config.bind_timeout, bind).await else {
+    let bind = bind(
+        &mut reader,
+        &mut writer,
+        addrs,
+        id,
+        &*handler,
+        &config,
+        &sessions,
+    );
+    let Ok(Some(Bound { info, slot, window })) = time::timeout(config.bind_timeout, bind).await
+    else {
         // Refused, too slow, or gone.
         let _ = time::timeout(config.request_timeout, writer.shutdown()).await;
         return;
@@ -46,20 +54,21 @@ pub(super) async fn serve<S, H>(
         version: info.version,
         max_pdu_len: config.max_pdu_len,
         request_timeout: config.request_timeout,
-        window: config.window,
+        window,
         next_seq: 1,
     });
     let connection = Connection {
         session: Session::new(info, link),
         handler,
-        sessions,
-        slots: Arc::new(Semaphore::new(config.window)),
+        slot,
+        window,
+        in_progress: Arc::new(Semaphore::new(window)),
         config,
     };
     let (config, link) = (&connection.config, connection.session.link());
     let mut writer = tokio::spawn(queue.write_to(writer, config.request_timeout));
     // The bind response is sent: messages can follow.
-    connection.sessions.add(&connection.session);
+    sessions.add(&connection.session);
     let (handler, session) = (Arc::clone(&connection.handler), connection.session.clone());
     tokio::spawn(async move { handler.bound(&session).await });
 
@@ -67,6 +76,7 @@ pub(super) async fn serve<S, H>(
     let writer_ended = tokio::select! {
         () = connection.read_loop(reader) => false,
         () = link.keep_alive(config.enquire_link_interval) => false,
+        () = connection.leave_place() => false,
         _ = &mut writer => true,
     };
     drop(connection);
@@ -75,22 +85,30 @@ pub(super) async fn serve<S, H>(
     }
 }
 
+/// What an accepted bind gives.
+struct Bound {
+    info: SessionInfo,
+    slot: Slot,
+    window: usize,
+}
+
 /// Waits for a bind and answers it. Returns `None` if the connection must close.
 async fn bind<R, W, H>(
     reader: &mut R,
     writer: &mut W,
-    peer_addr: SocketAddr,
+    addrs: Addrs,
     id: u64,
     handler: &H,
     config: &Config,
-) -> Option<SessionInfo>
+    sessions: &Arc<Sessions>,
+) -> Option<Bound>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
     H: Handler,
 {
     loop {
-        let mut session = None;
+        let mut bound = None;
         let (response, seq, status) = match read_pdu(reader, config.max_pdu_len).await.ok()? {
             Incoming::Pdu(pdu, seq, _) => {
                 let (bind_type, body) = match pdu {
@@ -107,32 +125,42 @@ where
                         continue;
                     }
                 };
-                let request = BindRequest::new(peer_addr, bind_type, body);
-                let result = handler.bind(&request).await;
-                let (system_id, status) = match result {
-                    Ok(()) => (config.system_id.clone(), CommandStatus::ESME_ROK),
-                    Err(status) => (String::new(), error(status)),
+                let request = BindRequest::new(addrs, bind_type, body);
+                let result = match handler.bind(&request).await {
+                    Ok(limits) => sessions
+                        .reserve(&request, id, &limits)
+                        .map(|slot| (slot, limits.window.unwrap_or(config.window)))
+                        .ok_or(CommandStatus::ESME_RALYBND),
+                    Err(_) if config.silent_refusals => return None,
+                    Err(status) => Err(error(status)),
                 };
+                let status = result.as_ref().err().copied();
+                let mut system_id = String::new();
                 let mut tlvs = vec![];
-                if status.is_ok() {
+                if let Ok((slot, window)) = result {
+                    system_id.clone_from(&config.system_id);
                     if request.version.supports_tlvs() {
                         tlvs.push(Tlv {
                             tag: Tlv::SC_INTERFACE_VERSION,
                             value: vec![SmppVersion::V3_4.interface_version()],
                         });
                     }
-                    session = Some(SessionInfo {
-                        id,
-                        peer_addr,
-                        bind_type,
-                        system_id: request.system_id,
-                        version: request.version,
+                    bound = Some(Bound {
+                        info: SessionInfo {
+                            id,
+                            peer_addr: addrs.peer,
+                            bind_type,
+                            system_id: request.system_id,
+                            version: request.version,
+                        },
+                        slot,
+                        window,
                     });
                 }
                 (
                     bind_type.response(BindResp { system_id, tlvs }),
                     seq,
-                    status,
+                    status.unwrap_or(CommandStatus::ESME_ROK),
                 )
             }
             // Whatever it is, the connection closes: this is not a valid bind.
@@ -147,7 +175,7 @@ where
             Incoming::Invalid(_) => return None,
         };
         send(writer, &response, seq, status, config).await?;
-        return session;
+        return bound;
     }
 }
 
@@ -169,16 +197,18 @@ async fn send<W: AsyncWrite + Unpin>(
 struct Connection<H> {
     session: Session,
     handler: Arc<H>,
-    sessions: Arc<Sessions>,
+    /// Its place in the account.
+    slot: Slot,
+    window: usize,
     /// One permit per message that the handler can work on.
-    slots: Arc<Semaphore>,
+    in_progress: Arc<Semaphore>,
     config: Arc<Config>,
 }
 
 /// Also when the server is dropped. The writer task ends when the link closes.
 impl<H> Drop for Connection<H> {
     fn drop(&mut self) {
-        self.sessions.remove(&self.session);
+        self.slot.release();
         self.session.link().close();
     }
 }
@@ -232,7 +262,7 @@ impl<H: Handler> Connection<H> {
                 ),
                 Pdu::Unbind(_) => {
                     // Nobody reads the responses to new messages from now on.
-                    self.sessions.remove(&self.session);
+                    self.slot.release();
                     self.wait_for_handler().await;
                     self.session.link().respond(
                         &Pdu::UnbindResp(HeaderOnlyBody),
@@ -261,16 +291,19 @@ impl<H: Handler> Connection<H> {
         if !self.session.bind_type().can_submit() {
             return self.refuse(command, seq, CommandStatus::ESME_RINVBNDSTS);
         }
-        let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
+        let Ok(permit) = Arc::clone(&self.in_progress).try_acquire_owned() else {
             return self.refuse(command, seq, CommandStatus::ESME_RTHROTTLED);
         };
+        if !self.slot.throttle.allow(time::Instant::now()) {
+            return self.refuse(command, seq, CommandStatus::ESME_RTHROTTLED);
+        }
         let answer = Answer {
             session: self.session.clone(),
             command,
             seq,
             // If the handler panics.
             result: Err(CommandStatus::ESME_RSYSERR),
-            _slot: slot,
+            _permit: permit,
         };
         tokio::spawn(async move { answer.send(handler.await) });
     }
@@ -281,11 +314,26 @@ impl<H: Handler> Connection<H> {
         }
     }
 
-    /// Waits until every message has its answer, but not forever.
-    async fn wait_for_handler(&self) {
+    /// Ends the session properly when a newer one takes its place. Runs next to
+    /// `read_loop`, which reads the response.
+    async fn leave_place(&self) {
+        self.slot.taken().await;
+        let _no_more_messages = self.wait_for_handler().await;
+        // Whatever the result, the session ends.
+        let unbind = Pdu::Unbind(HeaderOnlyBody);
+        let _ = self.session.link().request(&unbind).await;
+    }
+
+    /// Waits until every message has its answer, but not forever. New messages are
+    /// refused until the permit is dropped.
+    async fn wait_for_handler(&self) -> Option<SemaphorePermit<'_>> {
         // The window is at most `MAX_WINDOW`.
-        let all = u32::try_from(self.config.window).unwrap_or(u32::MAX);
-        let _ = time::timeout(self.config.request_timeout, self.slots.acquire_many(all)).await;
+        let all = u32::try_from(self.window).unwrap_or(u32::MAX);
+        let permit = self.in_progress.acquire_many(all);
+        time::timeout(self.config.request_timeout, permit)
+            .await
+            .ok()?
+            .ok()
     }
 }
 
@@ -297,7 +345,7 @@ struct Answer {
     seq: u32,
     result: Result<String, CommandStatus>,
     /// Released after the answer is sent.
-    _slot: OwnedSemaphorePermit,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl Answer {
@@ -389,17 +437,18 @@ fn error(status: CommandStatus) -> CommandStatus {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
     use std::time::Duration;
 
     use super::*;
     use crate::codec::{BindBody, SubmitSm};
-    use crate::server::Server;
+    use crate::server::{Limits, Server};
 
     struct AcceptAll;
 
     impl Handler for AcceptAll {
-        async fn bind(&self, _: &BindRequest) -> Result<(), CommandStatus> {
-            Ok(())
+        async fn bind(&self, _: &BindRequest) -> Result<Limits, CommandStatus> {
+            Ok(Limits::new())
         }
         async fn submit(&self, _: &Session, _: SubmitSm) -> Result<String, CommandStatus> {
             Ok("1".to_owned())
@@ -417,7 +466,7 @@ mod tests {
         let peer = SocketAddr::from(([127, 0, 0, 1], 1));
         tokio::spawn(serve(
             server_end,
-            peer,
+            Addrs { peer, local: peer },
             1,
             Arc::new(handler),
             Arc::new(config),

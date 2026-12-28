@@ -4,7 +4,7 @@
 //! then give it to a [`Server`]. The server does the rest: sessions, window,
 //! `enquire_link`, errors.
 //!
-//! In progress: no limits per account, no clean shutdown and no TLS yet.
+//! In progress: no clean shutdown and no TLS yet.
 //!
 //! To test an ESME, use the mock SMSC of the `testkit` feature instead.
 //!
@@ -12,14 +12,14 @@
 //!
 //! ```no_run
 //! use smppkit::codec::{CommandStatus, SubmitSm};
-//! use smppkit::server::{BindRequest, Handler, Server, Session};
+//! use smppkit::server::{BindRequest, Handler, Limits, Server, Session};
 //!
 //! struct MySmsc;
 //!
 //! impl Handler for MySmsc {
-//!     async fn bind(&self, request: &BindRequest) -> Result<(), CommandStatus> {
+//!     async fn bind(&self, request: &BindRequest) -> Result<Limits, CommandStatus> {
 //!         match (request.system_id.as_str(), request.password.as_str()) {
-//!             ("esme", "secret") => Ok(()),
+//!             ("esme", "secret") => Ok(Limits::new().max_sessions(2)),
 //!             _ => Err(CommandStatus::ESME_RBINDFAIL),
 //!         }
 //!     }
@@ -41,7 +41,49 @@
 //! # Ok(())
 //! # }
 //! ```
-
+//!
+//! # How many times a bind can connect
+//!
+//! [`Limits::max_sessions`] limits the sessions of the same bind: same type, same
+//! `system_id`, same password. To identify a bind in another way, give your own key
+//! to [`Limits::count_by`]: the sessions of a `system_id` with the same key count
+//! together. There is nothing else to write.
+//!
+//! The key is any value that implements [`Hash`], or a tuple of them:
+//!
+//! | Sessions that count together | Key |
+//! |---|---|
+//! | Same type and password (default) | no `count_by` |
+//! | All those of the `system_id` | `()` |
+//! | Same IP address | `request.peer_addr.ip()` |
+//! | Same type, IP address and SMPP version | `(request.bind_type, request.peer_addr.ip(), request.version)` |
+//! | Your own rule, such as a customer or a site | your value |
+//!
+//! ```
+//! use smppkit::codec::{CommandStatus, SubmitSm};
+//! use smppkit::server::{BindRequest, Handler, Limits, Session, WhenFull};
+//!
+//! struct MySmsc;
+//!
+//! impl Handler for MySmsc {
+//!     async fn bind(&self, request: &BindRequest) -> Result<Limits, CommandStatus> {
+//!         if request.password != "secret" {
+//!             return Err(CommandStatus::ESME_RBINDFAIL);
+//!         }
+//!         // Each IP address can connect 4 times with each type of bind. The 5th
+//!         // time, the oldest of these sessions is closed.
+//!         let key = (request.bind_type, request.peer_addr.ip());
+//!         Ok(Limits::new()
+//!             .max_sessions(4)
+//!             .count_by(key)
+//!             .when_full(WhenFull::CloseOldest))
+//!     }
+//!
+//!     async fn submit(&self, _: &Session, _: SubmitSm) -> Result<String, CommandStatus> {
+//!         Ok("1".to_owned())
+//!     }
+//! }
+//! ```
 //!
 //! # Receipts and incoming messages
 //!
@@ -67,6 +109,7 @@ mod sessions;
 
 use std::fmt;
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -101,13 +144,17 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// An error is a [`CommandStatus`], sent to the ESME as is. A panic is answered
 /// with `ESME_RSYSERR`.
 pub trait Handler: Send + Sync + 'static {
-    /// Accepts or refuses an ESME that binds.
+    /// Accepts or refuses an ESME that binds, and sets the limits of its account:
+    /// `Ok(Limits::new())` for none.
     ///
     /// Usual errors: `ESME_RINVSYSID`, `ESME_RINVPASWD`, or `ESME_RBINDFAIL` to
-    /// not tell which one is wrong. The connection is closed after an error, and
+    /// not tell which one is wrong, or for a type of bind that the account does not
+    /// have. The connection is closed after an error, and
     /// also if this takes longer than [`Server::bind_timeout`].
-    fn bind(&self, request: &BindRequest)
-    -> impl Future<Output = Result<(), CommandStatus>> + Send;
+    fn bind(
+        &self,
+        request: &BindRequest,
+    ) -> impl Future<Output = Result<Limits, CommandStatus>> + Send;
 
     /// Accepts or refuses a message. Returns its `message_id`, unique, at most 64
     /// characters (8 for an SMPP 3.3 ESME, see [`Session::version`]).
@@ -179,6 +226,120 @@ impl BindType {
     }
 }
 
+/// Limits of an account, returned by [`Handler::bind`]. An account is a `system_id`.
+///
+/// ```
+/// use smppkit::server::Limits;
+///
+/// let limits = Limits::new()
+///     .max_sessions(2)
+///     .window(20)
+///     .messages_per_second(50);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Limits {
+    max_sessions: Option<usize>,
+    /// Hash of the key.
+    count_by: Option<u64>,
+    when_full: WhenFull,
+    window: Option<usize>,
+    messages_per_second: Option<u32>,
+}
+
+impl Limits {
+    /// No limit, except those of the [`Server`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set how many sessions the same bind can have at the same time: same
+    /// [`BindType`], `system_id` and password. Beyond, see [`Limits::when_full`].
+    /// Default: no limit.
+    ///
+    /// Useful for an ESME that runs on several machines. [`Limits::count_by`]
+    /// changes which sessions count together.
+    pub fn max_sessions(mut self, max: usize) -> Self {
+        self.max_sessions = Some(max);
+        self
+    }
+
+    /// Set which sessions of the `system_id` count together for
+    /// [`Limits::max_sessions`]: those with the same `key`. Default: the
+    /// [`BindType`] and the password.
+    ///
+    /// The key can be any value, or several ones in a tuple: fields of the
+    /// [`BindRequest`], or your own data.
+    ///
+    /// ```
+    /// use smppkit::server::{BindRequest, Limits};
+    ///
+    /// fn limits(request: &BindRequest) -> Limits {
+    ///     // The same bind can connect twice from each IP address, for each version.
+    ///     let key = (
+    ///         request.bind_type,
+    ///         &request.password,
+    ///         request.peer_addr.ip(),
+    ///         request.version,
+    ///     );
+    ///     Limits::new().max_sessions(2).count_by(key)
+    /// }
+    ///
+    /// // At most 4 sessions, whatever they are.
+    /// let limits = Limits::new().max_sessions(4).count_by(());
+    /// ```
+    pub fn count_by(mut self, key: impl Hash) -> Self {
+        self.count_by = Some(hash(key));
+        self
+    }
+
+    /// Set what to do with one more bind over [`Limits::max_sessions`]. Default:
+    /// [`WhenFull::Refuse`].
+    pub fn when_full(mut self, when_full: WhenFull) -> Self {
+        self.when_full = when_full;
+        self
+    }
+
+    /// Set the window of this session, instead of [`Server::window`].
+    pub fn window(mut self, window: usize) -> Self {
+        self.window = Some(window.clamp(1, MAX_WINDOW));
+        self
+    }
+
+    /// Set how many messages the account can send per second, all its sessions
+    /// together. Beyond, a message is refused with `ESME_RTHROTTLED`, and does not
+    /// count. Default: no limit.
+    ///
+    /// After a pause, the account can send one second of messages at once. With
+    /// several sessions, the limit given to the last bind applies to all. Messages
+    /// to the ESME are not limited.
+    pub fn messages_per_second(mut self, rate: u32) -> Self {
+        self.messages_per_second = Some(rate);
+        self
+    }
+}
+
+fn hash(key: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What to do with one more bind over [`Limits::max_sessions`], see
+/// [`Limits::when_full`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WhenFull {
+    /// Refuse the new bind with `ESME_RALYBND`.
+    ///
+    /// A connection that died silently counts until the server notices, see
+    /// [`Server::enquire_link_interval`]. Until then, its ESME cannot come back.
+    #[default]
+    Refuse,
+    /// Accept the new bind and close the oldest session that counts with it: the server answers its
+    /// messages in progress, then sends `unbind`.
+    CloseOldest,
+}
+
 /// An ESME that asks to bind, see [`Handler::bind`].
 ///
 /// The `Debug` output hides the password.
@@ -187,6 +348,8 @@ impl BindType {
 pub struct BindRequest {
     /// Address of the ESME.
     pub peer_addr: SocketAddr,
+    /// Address and port of the server that the ESME connected to.
+    pub local_addr: SocketAddr,
     /// Type of bind.
     pub bind_type: BindType,
     /// Account of the ESME (§5.2.1).
@@ -205,10 +368,18 @@ pub struct BindRequest {
     pub address_range: String,
 }
 
+/// Both ends of a connection.
+#[derive(Clone, Copy)]
+struct Addrs {
+    peer: SocketAddr,
+    local: SocketAddr,
+}
+
 impl BindRequest {
-    fn new(peer_addr: SocketAddr, bind_type: BindType, body: BindBody) -> Self {
+    fn new(addrs: Addrs, bind_type: BindType, body: BindBody) -> Self {
         Self {
-            peer_addr,
+            peer_addr: addrs.peer,
+            local_addr: addrs.local,
             bind_type,
             version: body.version(),
             system_id: body.system_id,
@@ -225,6 +396,7 @@ impl fmt::Debug for BindRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BindRequest")
             .field("peer_addr", &self.peer_addr)
+            .field("local_addr", &self.local_addr)
             .field("bind_type", &self.bind_type)
             .field("system_id", &self.system_id)
             .field("password", &"***")
@@ -420,6 +592,8 @@ struct Config {
     enquire_link_interval: Option<Duration>,
     request_timeout: Duration,
     bind_timeout: Duration,
+    max_connections: usize,
+    silent_refusals: bool,
 }
 
 /// An SMSC server, not started yet. See the [module documentation](self).
@@ -441,6 +615,8 @@ impl<H: Handler> Server<H> {
                 enquire_link_interval: Some(Duration::from_secs(30)),
                 request_timeout: Duration::from_secs(30),
                 bind_timeout: Duration::from_secs(30),
+                max_connections: 1024,
+                silent_refusals: false,
             },
         }
     }
@@ -452,9 +628,31 @@ impl<H: Handler> Server<H> {
         self
     }
 
+    /// With `true`, a bind that [`Handler::bind`] refuses gets no response: the
+    /// connection just closes. It gives less help to someone who tries passwords,
+    /// but also to an ESME with a wrong setting. Default: `false`.
+    ///
+    /// A bind over the [`Limits`] still gets its `ESME_RALYBND`: its password is
+    /// right.
+    pub fn silent_refusals(mut self, silent: bool) -> Self {
+        self.config.silent_refusals = silent;
+        self
+    }
+
+    /// Set how many connections the server accepts at the same time, those that did
+    /// not bind yet included. Default: 1024. Beyond, a new connection is closed at
+    /// once.
+    ///
+    /// Each connection is an open file: check the limit of the system before raising
+    /// it.
+    pub fn max_connections(mut self, max: usize) -> Self {
+        self.config.max_connections = max;
+        self
+    }
+
     /// Set how many messages of one session can wait for [`Handler::submit`] at
     /// the same time. Default: 10. From 1 to 65535: a value outside counts as the
-    /// nearest one.
+    /// nearest one. [`Limits::window`] sets it for one account.
     ///
     /// A message over the window is refused with `ESME_RTHROTTLED`.
     ///
@@ -599,16 +797,23 @@ async fn accept_loop<H: Handler>(
             // Forgets the connections that ended.
             Some(_) = connections.join_next() => continue,
         };
-        let Ok((stream, peer_addr)) = accepted else {
+        let Ok((stream, peer)) = accepted else {
             time::sleep(ACCEPT_RETRY).await;
             continue;
+        };
+        while connections.try_join_next().is_some() {}
+        if connections.len() >= config.max_connections {
+            continue; // Closes it.
+        }
+        let Ok(local) = stream.local_addr() else {
+            continue; // Already closed.
         };
         // PDUs are small: send them without waiting for more. Only a matter of
         // speed, so an error does not matter.
         let _ = stream.set_nodelay(true);
         connections.spawn(connection::serve(
             stream,
-            peer_addr,
+            Addrs { peer, local },
             next_id,
             Arc::clone(&handler),
             Arc::clone(&config),
