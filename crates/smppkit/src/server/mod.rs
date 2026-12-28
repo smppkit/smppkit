@@ -4,7 +4,7 @@
 //! then give it to a [`Server`]. The server does the rest: sessions, window,
 //! `enquire_link`, errors.
 //!
-//! In progress: no clean shutdown and no TLS yet.
+//! In progress: no TLS yet.
 //!
 //! To test an ESME, use the mock SMSC of the `testkit` feature instead.
 //!
@@ -104,6 +104,12 @@
 //! To send a receipt from [`Handler::submit`], let another task do it after a
 //! moment. Otherwise it can reach the ESME before the `message_id` does.
 
+//!
+//! # Stop
+//!
+//! [`ServerHandle::shutdown`] ends the messages in progress and sends an `unbind` to
+//! each ESME. Dropping the handle closes the connections without a word.
+
 mod connection;
 mod sessions;
 
@@ -116,6 +122,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::{TcpListener, ToSocketAddrs};
+use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time;
 
@@ -717,21 +724,29 @@ impl<H: Handler> Server<H> {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let sessions = Arc::new(Sessions::default());
+        let (stop, stop_rx) = watch::channel(None);
+        let (stopped_tx, stopped) = watch::channel(None);
         let task = tokio::spawn(accept_loop(
             listener,
             Arc::new(handler),
             Arc::new(config),
             Arc::clone(&sessions),
+            Stop(stop_rx),
+            stopped_tx,
         ));
         Ok(ServerHandle {
             addr,
             sessions,
+            stop,
+            stopped,
             task,
         })
     }
 }
 
-/// A running server. Dropping it stops the server and closes the connections.
+/// A running server. Dropping it stops the server and closes the connections at
+/// once: call [`ServerHandle::shutdown`] first to end the sessions properly.
+///
 /// Calls of the [`Handler`] in progress still run to their end.
 ///
 /// Put it in an [`Arc`] to deliver messages from several tasks.
@@ -739,6 +754,10 @@ impl<H: Handler> Server<H> {
 pub struct ServerHandle {
     addr: SocketAddr,
     sessions: Arc<Sessions>,
+    /// The time limit of the shutdown, once requested.
+    stop: watch::Sender<Option<Duration>>,
+    /// How many connections were cut, once stopped.
+    stopped: watch::Receiver<Option<usize>>,
     task: JoinHandle<()>,
 }
 
@@ -746,6 +765,44 @@ impl ServerHandle {
     /// Address that the server listens on.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Stop the server properly, within `limit`:
+    ///
+    /// 1. No new connection, and those that did not bind yet are closed.
+    /// 2. The messages in progress get their response, in both directions. New ones
+    ///    are refused: `ESME_RTHROTTLED` for the ESME,
+    ///    [`DeliverError::NoReceiver`] for [`ServerHandle::deliver`].
+    /// 3. Each ESME gets an `unbind` (§4.2). Its connection closes after its
+    ///    response, or after [`Server::request_timeout`].
+    ///
+    /// Returns how many connections were still open at the `limit`, and had to be
+    /// cut: 0 when all went well.
+    ///
+    /// Once called, the server stops even if the returned future is dropped. A
+    /// second call waits for the same end, with the limit of the first one.
+    ///
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # async fn example(server: smppkit::server::ServerHandle) {
+    /// let cut = server.shutdown(Duration::from_secs(10)).await;
+    /// if cut > 0 {
+    ///     eprintln!("{cut} ESMEs did not answer in time");
+    /// }
+    /// # }
+    /// ```
+    pub async fn shutdown(&self, limit: Duration) -> usize {
+        self.stop.send_if_modified(|stop| {
+            let first = stop.is_none();
+            if first {
+                *stop = Some(limit);
+            }
+            first
+        });
+        let mut stopped = self.stopped.clone();
+        // An error means that the task is gone, and every connection with it.
+        let cut = stopped.wait_for(Option::is_some).await;
+        cut.ok().and_then(|cut| *cut).unwrap_or_default()
     }
 
     /// Send a `deliver_sm` (§4.6) to the account `system_id`, and wait until the
@@ -776,23 +833,45 @@ impl ServerHandle {
     }
 }
 
+/// Tells the tasks of the server to end.
+#[derive(Clone)]
+struct Stop(watch::Receiver<Option<Duration>>);
+
+impl Stop {
+    /// Waits for [`ServerHandle::shutdown`]. Returns its time limit.
+    async fn limit(&mut self) -> Duration {
+        match self.0.wait_for(Option::is_some).await {
+            Ok(limit) => limit.unwrap_or_default(),
+            // The handle is dropped: its tasks are aborted anyway.
+            Err(_) => Duration::ZERO,
+        }
+    }
+
+    async fn requested(&mut self) {
+        self.limit().await;
+    }
+}
+
 impl Drop for ServerHandle {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
-/// Never ends by itself. When aborted, its connections are too.
+/// Ends with [`ServerHandle::shutdown`]. When aborted, its connections are too.
 async fn accept_loop<H: Handler>(
     listener: TcpListener,
     handler: Arc<H>,
     config: Arc<Config>,
     sessions: Arc<Sessions>,
+    mut stop: Stop,
+    stopped: watch::Sender<Option<usize>>,
 ) {
     let mut connections = JoinSet::new();
     let mut next_id = 1;
-    loop {
+    let limit = loop {
         let accepted = tokio::select! {
+            limit = stop.limit() => break limit,
             accepted = listener.accept() => accepted,
             // Forgets the connections that ended.
             Some(_) = connections.join_next() => continue,
@@ -818,7 +897,15 @@ async fn accept_loop<H: Handler>(
             Arc::clone(&handler),
             Arc::clone(&config),
             Arc::clone(&sessions),
+            stop.clone(),
         ));
         next_id += 1;
-    }
+    };
+
+    drop(listener);
+    let all_ended = async { while connections.join_next().await.is_some() {} };
+    let _ = time::timeout(limit, all_ended).await;
+    let cut = connections.len();
+    connections.shutdown().await;
+    stopped.send_replace(Some(cut));
 }

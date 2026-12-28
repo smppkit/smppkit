@@ -33,8 +33,9 @@ rustls-native-certs = { version = "0.8", optional = true }
 [dev-dependencies]
 # Certificates for the TLS tests, generated at run time.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
-# Paused clock, to test timeouts without waiting.
-tokio = { version = "1", features = ["test-util"] }
+# `test-util`: paused clock, to test timeouts without waiting. `signal`: Ctrl-C in
+# the examples.
+tokio = { version = "1", features = ["signal", "test-util"] }
 
 [[test]]
 name = "mock_smsc"

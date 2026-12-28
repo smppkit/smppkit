@@ -1059,3 +1059,103 @@ async fn dropping_the_handle_stops_the_server() {
     unbound.check_closed().await;
     assert!(TcpStream::connect(addr).await.is_err());
 }
+
+// ── shutdown ──────────────────────────────────────────────────────────────────
+
+const LONG: Duration = Duration::from_secs(20);
+
+fn shutdown(server: &Arc<ServerHandle>, limit: Duration) -> tokio::task::JoinHandle<usize> {
+    let server = Arc::clone(server);
+    tokio::spawn(async move { server.shutdown(limit).await })
+}
+
+/// Messages in progress end in both directions, then comes `unbind`.
+#[tokio::test]
+async fn clean_shutdown() {
+    let smsc = TestSmsc::new();
+    let server = Arc::new(start_with(smsc.clone(), |s| s).await);
+    let addr = server.addr();
+    let mut unbound = Esme::connect(&server).await;
+    let mut esme = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
+    esme.send(&submit("wait"), 2).await;
+    esme.check_alive().await;
+    let delivery = deliver(&server, sm("Hello"));
+    let (_, deliver_seq, _) = esme.recv().await;
+
+    let stopping = shutdown(&server, LONG);
+    unbound.check_closed().await;
+    assert!(TcpStream::connect(addr).await.is_err());
+    // Nothing new, but the session still works.
+    esme.check(
+        submit("Hi"),
+        submit_resp(""),
+        CommandStatus::ESME_RTHROTTLED,
+    )
+    .await;
+    assert_eq!(
+        server.deliver("esme", sm("late")).await,
+        Err(DeliverError::NoReceiver)
+    );
+    esme.check_alive().await;
+
+    smsc.gate.add_permits(1);
+    assert_eq!(esme.recv().await, (submit_resp("waited"), 2, OK));
+    // The `deliver_sm` still waits for its response.
+    esme.check_alive().await;
+    assert!(!stopping.is_finished());
+    esme.send(&deliver_resp(), deliver_seq).await;
+    delivery.await.unwrap().unwrap();
+
+    let (request, seq, _) = esme.recv().await;
+    assert_eq!(request, Pdu::Unbind(HeaderOnlyBody));
+    esme.send(&Pdu::UnbindResp(HeaderOnlyBody), seq).await;
+    esme.check_closed().await;
+    assert_eq!(stopping.await.unwrap(), 0);
+    // Already stopped: returns at once.
+    assert_eq!(server.shutdown(LONG).await, 0);
+}
+
+/// An ESME that does not answer is cut at the limit.
+#[tokio::test]
+async fn shutdown_limit() {
+    let server = Arc::new(start(|s| s).await);
+    let mut polite = Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
+    let mut silent = Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
+    let stopping = shutdown(&server, Duration::from_millis(300));
+    for esme in [&mut polite, &mut silent] {
+        assert_eq!(esme.recv().await.0, Pdu::Unbind(HeaderOnlyBody));
+    }
+    polite.send(&Pdu::UnbindResp(HeaderOnlyBody), 1).await;
+    polite.check_closed().await;
+    silent.check_alive().await;
+    // The first limit counts.
+    assert_eq!(server.shutdown(LONG).await, 1);
+    assert_eq!(stopping.await.unwrap(), 1);
+    silent.check_closed().await;
+}
+
+/// The server stops even if nobody waits for the end.
+#[tokio::test]
+async fn shutdown_goes_on_without_its_future() {
+    let server = start(|s| s).await;
+    let mut esme = Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
+    let _ = timeout(Duration::from_millis(1), server.shutdown(LONG)).await;
+    assert_eq!(esme.recv().await.0, Pdu::Unbind(HeaderOnlyBody));
+    drop(esme);
+    assert_eq!(server.shutdown(LONG).await, 0);
+}
+
+/// The ESME sends its own `unbind` before it reads the one of the server.
+#[tokio::test]
+async fn both_ends_unbind() {
+    let server = Arc::new(start(|s| s).await);
+    let mut esme = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
+    esme.check_alive().await;
+    let stopping = shutdown(&server, LONG);
+    assert_eq!(esme.recv().await.0, Pdu::Unbind(HeaderOnlyBody));
+    let unbind_resp = Pdu::UnbindResp(HeaderOnlyBody);
+    esme.check(Pdu::Unbind(HeaderOnlyBody), unbind_resp, OK)
+        .await;
+    esme.check_closed().await;
+    assert_eq!(stopping.await.unwrap(), 0);
+}

@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+#[cfg(feature = "server")]
+use tokio::sync::SemaphorePermit;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time;
 
@@ -56,6 +58,9 @@ pub(crate) struct Link {
     /// Limits the number of concurrent in-flight requests. Closed with the
     /// session.
     window: Semaphore,
+    /// Permits of `window`.
+    #[cfg(feature = "server")]
+    window_size: u32,
 }
 
 /// Everything that changes when the session closes, under one lock: a request
@@ -78,6 +83,7 @@ impl Link {
             tx,
             len: Arc::clone(&len),
         };
+        let window = settings.window.clamp(1, Semaphore::MAX_PERMITS);
         let link = Self {
             state: Mutex::new(State {
                 write_tx: Some(write_tx),
@@ -87,7 +93,9 @@ impl Link {
             version: settings.version,
             max_pdu_len: settings.max_pdu_len,
             request_timeout: settings.request_timeout,
-            window: Semaphore::new(settings.window.clamp(1, Semaphore::MAX_PERMITS)),
+            window: Semaphore::new(window),
+            #[cfg(feature = "server")]
+            window_size: u32::try_from(window).unwrap_or(u32::MAX),
         };
         (link, WriteQueue { rx, len })
     }
@@ -150,6 +158,13 @@ impl Link {
     #[cfg(feature = "server")]
     pub(crate) fn has_room(&self) -> bool {
         self.window.available_permits() > 0
+    }
+
+    /// Waits until no request of the window waits for its response. The next ones
+    /// wait until the permit is dropped. `None` if the session is closed.
+    #[cfg(feature = "server")]
+    pub(crate) async fn wait_until_idle(&self) -> Option<SemaphorePermit<'_>> {
+        self.window.acquire_many(self.window_size).await.ok()
     }
 
     /// Gives a response to the request `seq`, if it still waits.
