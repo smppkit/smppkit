@@ -24,6 +24,9 @@ jobs:
       - run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+      # Only checks that the fuzz target builds. It runs in fuzz.yml.
+      - run: cargo fmt --manifest-path fuzz/Cargo.toml --check
+      - run: cargo clippy --manifest-path fuzz/Cargo.toml --locked
 
   # Each feature on its own. All of them together: job `check`.
   features:

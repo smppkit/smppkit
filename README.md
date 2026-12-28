@@ -198,6 +198,22 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 ```
 
+### Fuzzing
+
+Fuzzing feeds the decoder with millions of damaged PDUs, to check that it never
+panics nor allocates too much memory. It needs a nightly toolchain:
+
+```sh
+rustup toolchain install nightly
+cargo install cargo-fuzz --locked
+mkdir -p fuzz/corpus/decode
+cargo +nightly fuzz run decode fuzz/corpus/decode fuzz/seeds/decode -- -max_total_time=60 -max_len=65536 -malloc_limit_mb=16 -timeout=5
+```
+
+A failure leaves its input in `fuzz/artifacts/decode/`. Replay it with
+`cargo +nightly fuzz run decode <file>`, then add its bytes to the tests with the fix.
+It also runs every week on GitHub.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](https://github.com/smppkit/smppkit/blob/main/LICENSE-APACHE)
