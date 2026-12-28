@@ -7,12 +7,8 @@
 
 mod frame;
 #[cfg(any(feature = "client", feature = "server"))]
-// Until the server sends messages too (#101).
-#[cfg_attr(not(feature = "client"), allow(dead_code))]
 mod link;
 
 pub(crate) use frame::{Incoming, encode_pdu, read_pdu};
-#[cfg(feature = "client")]
-pub(crate) use link::RequestError;
 #[cfg(any(feature = "client", feature = "server"))]
-pub(crate) use link::{Link, LinkSettings};
+pub(crate) use link::{Link, LinkSettings, RequestError};

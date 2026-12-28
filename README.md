@@ -165,7 +165,7 @@ One crate, split by features:
 |---|---|---|
 | The client | nothing to add: `client` is on by default | tokio |
 | The mock SMSC, for tests | `features = ["testkit"]` | tokio |
-| An SMSC server (in progress: no receipts yet) | `features = ["server"]` | tokio |
+| An SMSC server (in progress: no TLS yet) | `features = ["server"]` | tokio |
 | TLS for the client or the mock | `tls`, next to `client` or `testkit` | tokio, rustls |
 | Only the codec, text, receipts, reassembly and privacy | `default-features = false` | none |
 

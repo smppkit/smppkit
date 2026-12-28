@@ -5,10 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use smppkit::codec::{
-    AlertNotification, BindBody, BindResp, CommandId, CommandStatus, DataSm, DataSmResp, Header,
-    HeaderOnlyBody, Pdu, QuerySm, SmppVersion, SubmitSm, SubmitSmResp,
+    AlertNotification, BindBody, BindResp, CommandId, CommandStatus, DataSm, DataSmResp,
+    DeliverSmResp, EncodeError, Header, HeaderOnlyBody, Pdu, QuerySm, SmppVersion, SubmitSm,
+    SubmitSmResp, Tlv,
 };
-use smppkit::server::{BindRequest, BindType, Handler, Server, ServerHandle, Session};
+use smppkit::receipt::{DeliveryReceipt, MessageState};
+use smppkit::server::{
+    BindRequest, BindType, DeliverError, Handler, Server, ServerHandle, Session,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
@@ -42,7 +46,7 @@ impl TestSmsc {
 impl Handler for TestSmsc {
     async fn bind(&self, request: &BindRequest) -> Result<(), CommandStatus> {
         match (request.system_id.as_str(), request.password.as_str()) {
-            ("esme", "secret") => Ok(()),
+            ("esme" | "other", "secret") => Ok(()),
             ("slow", _) => {
                 sleep(Duration::from_secs(60)).await;
                 Ok(())
@@ -498,6 +502,251 @@ async fn a_message_is_handled_to_the_end() {
         })
         .await
         .unwrap();
+    }
+}
+
+// ── deliver ───────────────────────────────────────────────────────────────────
+
+fn sm(text: &str) -> SubmitSm {
+    SubmitSm::new("33600000000", "12345", text)
+}
+
+fn deliver_resp() -> Pdu {
+    Pdu::DeliverSmResp(DeliverSmResp {
+        message_id: String::new(),
+    })
+}
+
+/// Starts to deliver, without waiting for the result.
+fn deliver(
+    server: &Arc<ServerHandle>,
+    message: SubmitSm,
+) -> tokio::task::JoinHandle<Result<(), DeliverError>> {
+    let server = Arc::clone(server);
+    tokio::spawn(async move { server.deliver("esme", message).await })
+}
+
+impl Esme {
+    /// Takes the next `deliver_sm` and accepts it. Returns its text.
+    async fn accept(&mut self) -> String {
+        let (Pdu::DeliverSm(message), seq, OK) = self.recv().await else {
+            panic!("not a deliver_sm");
+        };
+        self.send(&deliver_resp(), seq).await;
+        String::from_utf8(message.short_message).unwrap()
+    }
+
+    /// Checks that nothing arrives before the response to an `enquire_link`.
+    async fn check_nothing_received(&mut self) {
+        self.check_alive().await;
+    }
+}
+
+/// The result of a delivery is what the ESME answers.
+#[tokio::test]
+async fn deliver_results() {
+    let server = Arc::new(start(|s| s.request_timeout(Duration::from_millis(300))).await);
+    let mut esme = Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
+    esme.check_alive().await;
+    let full = CommandStatus::ESME_RMSGQFUL;
+    for (response, status, result) in [
+        (Some(deliver_resp()), OK, Ok(())),
+        (
+            Some(deliver_resp()),
+            full,
+            Err(DeliverError::Rejected(full)),
+        ),
+        (Some(nack()), full, Err(DeliverError::Rejected(full))),
+        (
+            Some(data_resp("")),
+            OK,
+            Err(DeliverError::UnexpectedResponse),
+        ),
+        (None, OK, Err(DeliverError::Timeout)),
+    ] {
+        let delivery = deliver(&server, sm("Hello"));
+        let (request, seq, _) = esme.recv().await;
+        assert_eq!(request, Pdu::DeliverSm(sm("Hello")));
+        if let Some(response) = response {
+            let mut buf = Vec::new();
+            response.encode(seq, status, &mut buf).unwrap();
+            esme.0.write_all(&buf).await.unwrap();
+        }
+        assert_eq!(delivery.await.unwrap(), result);
+    }
+
+    let mut too_long = sm("Hello");
+    too_long.source_addr = "1".repeat(21);
+    assert!(matches!(
+        deliver(&server, too_long).await.unwrap(),
+        Err(DeliverError::Encode(EncodeError::FieldTooLong { .. }))
+    ));
+
+    let delivery = deliver(&server, sm("Hello"));
+    esme.recv().await;
+    drop(esme);
+    assert_eq!(delivery.await.unwrap(), Err(DeliverError::Closed));
+}
+
+/// Only an RX or TRX session of the right account gets the message.
+#[tokio::test]
+async fn deliver_goes_to_the_right_session() {
+    let server = Arc::new(start(|s| s).await);
+    let no_receiver = Err(DeliverError::NoReceiver);
+    assert_eq!(server.deliver("esme", sm("1")).await, no_receiver);
+
+    let mut tx = Esme::bound(&server, Pdu::BindTransmitter, 0x34).await;
+    let mut other = Esme::connect(&server).await;
+    let bind = Pdu::BindTransceiver(body("other", "secret", 0x34));
+    other.send(&bind, 1).await;
+    assert_eq!(other.recv().await.2, OK);
+    tx.check_alive().await;
+    other.check_alive().await;
+    assert_eq!(server.deliver("esme", sm("2")).await, no_receiver);
+
+    let mut rx = Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
+    rx.check_alive().await;
+    let delivery = deliver(&server, sm("3"));
+    assert_eq!(rx.accept().await, "3");
+    assert_eq!(delivery.await.unwrap(), Ok(()));
+    tx.check_nothing_received().await;
+    other.check_nothing_received().await;
+
+    // Once unbound, the session is forgotten.
+    let unbind_resp = Pdu::UnbindResp(HeaderOnlyBody);
+    rx.check(Pdu::Unbind(HeaderOnlyBody), unbind_resp, OK).await;
+    rx.check_closed().await;
+    assert_eq!(server.deliver("esme", sm("4")).await, no_receiver);
+}
+
+/// Several sessions take turns. One with a full window is skipped.
+#[tokio::test]
+async fn deliver_in_turn() {
+    let server = Arc::new(start(|s| s.window(1)).await);
+    let mut a = Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
+    a.check_alive().await;
+    let mut b = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
+    b.check_alive().await;
+    for _ in 0..2 {
+        for esme in [&mut a, &mut b] {
+            let delivery = deliver(&server, sm("turn"));
+            esme.accept().await;
+            delivery.await.unwrap().unwrap();
+        }
+    }
+
+    // `a` does not answer: `b` takes all the others.
+    let blocked = deliver(&server, sm("blocked"));
+    let (_, seq, _) = a.recv().await;
+    for _ in 0..3 {
+        let delivery = deliver(&server, sm("free"));
+        assert_eq!(b.accept().await, "free");
+        delivery.await.unwrap().unwrap();
+    }
+    a.send(&deliver_resp(), seq).await;
+    blocked.await.unwrap().unwrap();
+}
+
+/// The window limits what the ESME gets at once. The rest waits, nothing is lost.
+#[tokio::test]
+async fn deliver_window() {
+    let server = Arc::new(start(|s| s.window(2)).await);
+    let mut esme = Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
+    esme.check_alive().await;
+    let deliveries: Vec<_> = (0..5).map(|_| deliver(&server, sm("Hi"))).collect();
+    let (_, first, _) = esme.recv().await;
+    let (_, second, _) = esme.recv().await;
+    esme.check_nothing_received().await;
+    esme.send(&deliver_resp(), first).await;
+    esme.accept().await;
+    esme.send(&deliver_resp(), second).await;
+    esme.accept().await;
+    esme.accept().await;
+    for delivery in deliveries {
+        delivery.await.unwrap().unwrap();
+    }
+}
+
+/// The TLVs of a receipt are left out in 3.3, others are refused, and so is
+/// `data_sm`.
+#[tokio::test]
+async fn deliver_smpp_33() {
+    let server = Arc::new(start(|s| s).await);
+    let receipt = DeliveryReceipt::new("42", MessageState::Delivered);
+    let message = SubmitSm::new("12345", "33600000000", "Hello");
+    for (version, tlvs) in [(0x34, 2), (0x33, 0)] {
+        let mut esme = Esme::bound(&server, Pdu::BindReceiver, version).await;
+        esme.check_alive().await;
+        let delivery = deliver(&server, receipt.to_deliver_sm(&message));
+        let (Pdu::DeliverSm(received), seq, _) = esme.recv().await else {
+            panic!("not a deliver_sm");
+        };
+        assert_eq!(received.tlvs.len(), tlvs);
+        assert_eq!(received.delivery_receipt(), Some(receipt.clone()));
+        esme.send(&deliver_resp(), seq).await;
+        delivery.await.unwrap().unwrap();
+
+        let mut other = sm("Hello");
+        other.tlvs.push(Tlv {
+            tag: 0x0204,
+            value: vec![0, 1],
+        });
+        let data = DataSm::new("33600000000", "12345", "Hello");
+        if version == 0x33 {
+            assert_eq!(
+                server.deliver("esme", other).await,
+                Err(DeliverError::TlvNotSupported { tag: 0x0204 })
+            );
+            assert_eq!(
+                server.deliver_data("esme", data).await,
+                Err(DeliverError::NoReceiver)
+            );
+        } else {
+            let (result, ()) = tokio::join!(server.deliver_data("esme", data.clone()), async {
+                let (request, seq, _) = esme.recv().await;
+                assert_eq!(request, Pdu::DataSm(data.clone()));
+                esme.send(&data_resp(""), seq).await;
+            });
+            assert_eq!(result, Ok(()));
+        }
+        drop(esme);
+        while server.deliver("esme", sm("gone?")).await != Err(DeliverError::NoReceiver) {}
+    }
+}
+
+/// What waits for an account goes out after its bind, through `Handler::bound`.
+#[tokio::test]
+async fn bound_sends_what_waits() {
+    struct Store(Mutex<Vec<&'static str>>);
+    impl Handler for Store {
+        async fn bind(&self, _: &BindRequest) -> Result<(), CommandStatus> {
+            Ok(())
+        }
+        async fn submit(&self, _: &Session, _: SubmitSm) -> Result<String, CommandStatus> {
+            unreachable!()
+        }
+        async fn bound(&self, session: &Session) {
+            if !session.bind_type().can_deliver() {
+                assert_eq!(
+                    session.deliver(sm("no")).await,
+                    Err(DeliverError::NoReceiver)
+                );
+                return;
+            }
+            let waiting = std::mem::take(&mut *self.0.lock().unwrap());
+            for text in waiting {
+                session.deliver(sm(text)).await.unwrap();
+            }
+        }
+    }
+    let store = Store(Mutex::new(vec!["1", "2", "3"]));
+    let server = Server::new(store).start("127.0.0.1:0").await.unwrap();
+    let mut tx = Esme::bound(&server, Pdu::BindTransmitter, 0x34).await;
+    tx.check_nothing_received().await;
+    // `bound` checks that the bind response comes first.
+    let mut rx = Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
+    for expected in ["1", "2", "3"] {
+        assert_eq!(rx.accept().await, expected);
     }
 }
 

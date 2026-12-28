@@ -24,8 +24,8 @@
 //! # Features
 //!
 //! - `client` (default): the async client, on tokio.
-//! - `server`: the async server, on tokio. In progress: it receives messages, but
-//!   does not send receipts yet.
+//! - `server`: the async server, on tokio. In progress: no limits per account, no
+//!   clean shutdown and no TLS yet.
 //! - `testkit`: the mock SMSC, on tokio. Enable it in `[dev-dependencies]`.
 //! - `tls`: TLS for the client and the mock SMSC, on rustls. Does not turn them on.
 //!
