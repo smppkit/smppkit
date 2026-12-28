@@ -41,7 +41,49 @@
 //! # Ok(())
 //! # }
 //! ```
-
+//!
+//! # How many times a bind can connect
+//!
+//! [`Limits::max_sessions`] limits the sessions of the same bind: same type, same
+//! `system_id`, same password. To identify a bind in another way, give your own key
+//! to [`Limits::count_by`]: the sessions of a `system_id` with the same key count
+//! together. There is nothing else to write.
+//!
+//! The key is any value that implements [`Hash`], or a tuple of them:
+//!
+//! | Sessions that count together | Key |
+//! |---|---|
+//! | Same type and password (default) | no `count_by` |
+//! | All those of the `system_id` | `()` |
+//! | Same IP address | `request.peer_addr.ip()` |
+//! | Same type, IP address and SMPP version | `(request.bind_type, request.peer_addr.ip(), request.version)` |
+//! | Your own rule, such as a customer or a site | your value |
+//!
+//! ```
+//! use smppkit::codec::{CommandStatus, SubmitSm};
+//! use smppkit::server::{BindRequest, Handler, Limits, Session, WhenFull};
+//!
+//! struct MySmsc;
+//!
+//! impl Handler for MySmsc {
+//!     async fn bind(&self, request: &BindRequest) -> Result<Limits, CommandStatus> {
+//!         if request.password != "secret" {
+//!             return Err(CommandStatus::ESME_RBINDFAIL);
+//!         }
+//!         // Each IP address can connect 4 times with each type of bind. The 5th
+//!         // time, the oldest of these sessions is closed.
+//!         let key = (request.bind_type, request.peer_addr.ip());
+//!         Ok(Limits::new()
+//!             .max_sessions(4)
+//!             .count_by(key)
+//!             .when_full(WhenFull::CloseOldest))
+//!     }
+//!
+//!     async fn submit(&self, _: &Session, _: SubmitSm) -> Result<String, CommandStatus> {
+//!         Ok("1".to_owned())
+//!     }
+//! }
+//! ```
 //!
 //! # Receipts and incoming messages
 //!
@@ -225,12 +267,21 @@ impl Limits {
     /// [`Limits::max_sessions`]: those with the same `key`. Default: the
     /// [`BindType`] and the password.
     ///
+    /// The key can be any value, or several ones in a tuple: fields of the
+    /// [`BindRequest`], or your own data.
+    ///
     /// ```
     /// use smppkit::server::{BindRequest, Limits};
     ///
     /// fn limits(request: &BindRequest) -> Limits {
-    ///     // At most 2 sessions from each IP address.
-    ///     Limits::new().max_sessions(2).count_by(request.peer_addr.ip())
+    ///     // The same bind can connect twice from each IP address, for each version.
+    ///     let key = (
+    ///         request.bind_type,
+    ///         &request.password,
+    ///         request.peer_addr.ip(),
+    ///         request.version,
+    ///     );
+    ///     Limits::new().max_sessions(2).count_by(key)
     /// }
     ///
     /// // At most 4 sessions, whatever they are.
@@ -297,6 +348,8 @@ pub enum WhenFull {
 pub struct BindRequest {
     /// Address of the ESME.
     pub peer_addr: SocketAddr,
+    /// Address and port of the server that the ESME connected to.
+    pub local_addr: SocketAddr,
     /// Type of bind.
     pub bind_type: BindType,
     /// Account of the ESME (§5.2.1).
@@ -315,10 +368,18 @@ pub struct BindRequest {
     pub address_range: String,
 }
 
+/// Both ends of a connection.
+#[derive(Clone, Copy)]
+struct Addrs {
+    peer: SocketAddr,
+    local: SocketAddr,
+}
+
 impl BindRequest {
-    fn new(peer_addr: SocketAddr, bind_type: BindType, body: BindBody) -> Self {
+    fn new(addrs: Addrs, bind_type: BindType, body: BindBody) -> Self {
         Self {
-            peer_addr,
+            peer_addr: addrs.peer,
+            local_addr: addrs.local,
             bind_type,
             version: body.version(),
             system_id: body.system_id,
@@ -335,6 +396,7 @@ impl fmt::Debug for BindRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BindRequest")
             .field("peer_addr", &self.peer_addr)
+            .field("local_addr", &self.local_addr)
             .field("bind_type", &self.bind_type)
             .field("system_id", &self.system_id)
             .field("password", &"***")
@@ -735,7 +797,7 @@ async fn accept_loop<H: Handler>(
             // Forgets the connections that ended.
             Some(_) = connections.join_next() => continue,
         };
-        let Ok((stream, peer_addr)) = accepted else {
+        let Ok((stream, peer)) = accepted else {
             time::sleep(ACCEPT_RETRY).await;
             continue;
         };
@@ -743,12 +805,15 @@ async fn accept_loop<H: Handler>(
         if connections.len() >= config.max_connections {
             continue; // Closes it.
         }
+        let Ok(local) = stream.local_addr() else {
+            continue; // Already closed.
+        };
         // PDUs are small: send them without waiting for more. Only a matter of
         // speed, so an error does not matter.
         let _ = stream.set_nodelay(true);
         connections.spawn(connection::serve(
             stream,
-            peer_addr,
+            Addrs { peer, local },
             next_id,
             Arc::clone(&handler),
             Arc::clone(&config),

@@ -151,6 +151,46 @@ To replay failures with an application in any language, give the mock a script:
 - `delay_ms`: how long to wait before the answer.
 - `answer`: a status by name, or by value for the others (`"0x58"` or `88`), `"none"`, or `"disconnect"`. Without it, the normal answer.
 
+## Write an SMSC
+
+With the `server` feature, not published yet: it comes with 0.2.0. Implement
+`Handler` to accept binds and messages, the server does the rest:
+
+```rust
+use smppkit::codec::{CommandStatus, SubmitSm};
+use smppkit::server::{BindRequest, Handler, Limits, Server, Session};
+
+struct MySmsc;
+
+impl Handler for MySmsc {
+    async fn bind(&self, request: &BindRequest) -> Result<Limits, CommandStatus> {
+        if request.system_id != "esme" || request.password != "secret" {
+            return Err(CommandStatus::ESME_RBINDFAIL);
+        }
+        Ok(Limits::new().max_sessions(4).messages_per_second(50))
+    }
+
+    async fn submit(&self, session: &Session, message: SubmitSm) -> Result<String, CommandStatus> {
+        println!("{} -> {}", session.system_id(), message.destination_addr);
+        Ok("1".to_owned()) // a unique message_id
+    }
+}
+
+let server = Server::new(MySmsc).start("0.0.0.0:2775").await?;
+```
+
+`max_sessions(4)` means that the same bind can connect 4 times. A bind is a type, a
+`system_id` and a password. To identify it in another way, give your own key, with
+one or several values:
+
+```rust
+// 4 sessions for each type of bind, IP address and SMPP version.
+let key = (request.bind_type, request.peer_addr.ip(), request.version);
+Limits::new().max_sessions(4).count_by(key)
+```
+
+A complete server, receipts included: the `smsc` example.
+
 ## Documentation
 
 - [API documentation](https://docs.rs/smppkit)

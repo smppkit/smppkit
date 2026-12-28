@@ -321,6 +321,7 @@ fn debug_hides_the_password() {
     struct Print(std::sync::mpsc::Sender<String>);
     impl Handler for Print {
         async fn bind(&self, request: &BindRequest) -> Result<Limits, CommandStatus> {
+            assert_eq!(request.local_addr.ip().to_string(), "127.0.0.1");
             self.0.send(format!("{request:?}")).unwrap();
             Ok(Limits::new())
         }
@@ -639,6 +640,37 @@ async fn close_an_oldest_session_that_does_not_answer() {
     assert_eq!(old.recv().await.0, Pdu::Unbind(HeaderOnlyBody));
     old.check_closed().await;
     new.check_alive().await;
+}
+
+/// The application can count with anything it knows of the bind. Here, one session
+/// for each version, on the port of the server.
+#[tokio::test]
+async fn count_by_several_values() {
+    struct ByVersion;
+    impl Handler for ByVersion {
+        async fn bind(&self, request: &BindRequest) -> Result<Limits, CommandStatus> {
+            assert!(request.peer_addr.ip().is_loopback());
+            let key = (request.local_addr.port(), request.version, "my own data");
+            Ok(Limits::new().max_sessions(1).count_by(key))
+        }
+        async fn submit(&self, session: &Session, _: SubmitSm) -> Result<String, CommandStatus> {
+            Ok(session.id().to_string())
+        }
+    }
+    let server = Server::new(ByVersion).start("127.0.0.1:0").await.unwrap();
+    let mut bound = Vec::new();
+    for (version, status) in [
+        (0x34, OK),
+        (0x33, OK),
+        (0x34, CommandStatus::ESME_RALYBND),
+        (0x33, CommandStatus::ESME_RALYBND),
+    ] {
+        let mut esme = Esme::connect(&server).await;
+        let bind = Pdu::BindTransceiver(body("esme", "secret", version));
+        esme.send(&bind, 1).await;
+        assert_eq!(esme.recv().await.2, status);
+        bound.push(esme);
+    }
 }
 
 /// The window of the account replaces the one of the server.

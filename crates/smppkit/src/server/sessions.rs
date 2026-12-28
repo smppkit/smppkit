@@ -237,6 +237,7 @@ mod tests {
     fn request(system_id: &str, bind_type: BindType, password: &str) -> BindRequest {
         BindRequest {
             peer_addr: ([127, 0, 0, 1], 1).into(),
+            local_addr: ([127, 0, 0, 1], 2775).into(),
             bind_type,
             system_id: system_id.into(),
             password: password.into(),

@@ -1,7 +1,6 @@
 //! One connection of an ESME: bind, then requests until it closes.
 
 use std::future::Future;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -9,7 +8,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio::time;
 
 use super::sessions::{Sessions, Slot};
-use super::{BindRequest, BindType, Config, Handler, Session, SessionInfo};
+use super::{Addrs, BindRequest, BindType, Config, Handler, Session, SessionInfo};
 use crate::codec::{
     BindResp, CommandId, CommandStatus, DataSmResp, DecodeError, Header, HeaderOnlyBody, Pdu,
     SmppVersion, SubmitSmResp, Tlv,
@@ -23,7 +22,7 @@ const MAX_UNREAD: usize = 1024;
 /// Serves one connection until it closes.
 pub(super) async fn serve<S, H>(
     stream: S,
-    peer_addr: SocketAddr,
+    addrs: Addrs,
     id: u64,
     handler: Arc<H>,
     config: Arc<Config>,
@@ -38,7 +37,7 @@ pub(super) async fn serve<S, H>(
     let bind = bind(
         &mut reader,
         &mut writer,
-        peer_addr,
+        addrs,
         id,
         &*handler,
         &config,
@@ -97,7 +96,7 @@ struct Bound {
 async fn bind<R, W, H>(
     reader: &mut R,
     writer: &mut W,
-    peer_addr: SocketAddr,
+    addrs: Addrs,
     id: u64,
     handler: &H,
     config: &Config,
@@ -126,7 +125,7 @@ where
                         continue;
                     }
                 };
-                let request = BindRequest::new(peer_addr, bind_type, body);
+                let request = BindRequest::new(addrs, bind_type, body);
                 let result = match handler.bind(&request).await {
                     Ok(limits) => sessions
                         .reserve(&request, id, &limits)
@@ -149,7 +148,7 @@ where
                     bound = Some(Bound {
                         info: SessionInfo {
                             id,
-                            peer_addr,
+                            peer_addr: addrs.peer,
                             bind_type,
                             system_id: request.system_id,
                             version: request.version,
@@ -438,6 +437,7 @@ fn error(status: CommandStatus) -> CommandStatus {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
     use std::time::Duration;
 
     use super::*;
@@ -466,7 +466,7 @@ mod tests {
         let peer = SocketAddr::from(([127, 0, 0, 1], 1));
         tokio::spawn(serve(
             server_end,
-            peer,
+            Addrs { peer, local: peer },
             1,
             Arc::new(handler),
             Arc::new(config),
