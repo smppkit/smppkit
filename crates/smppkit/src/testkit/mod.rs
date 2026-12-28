@@ -607,7 +607,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 let error = DecodeError::InvalidLength(header.command_length);
                 return decode_failed(state, peer, error);
             }
-            Incoming::Invalid(error) => return decode_failed(state, peer, error),
+            Incoming::Invalid(error) | Incoming::InvalidBody(_, error) => {
+                return decode_failed(state, peer, error);
+            }
         };
         state.lock().unwrap().emit(MockEvent::Received {
             peer,

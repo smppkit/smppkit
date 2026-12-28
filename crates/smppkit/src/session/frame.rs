@@ -13,8 +13,10 @@ pub(crate) enum Incoming {
     Pdu(Pdu, u32, CommandStatus),
     /// A PDU over the limit of the session. Its body was skipped.
     TooLong(Header),
-    /// Bytes that are not a valid PDU.
+    /// A `command_length` that cannot be right: the next PDU cannot be found.
     Invalid(DecodeError),
+    /// A PDU with an invalid body. The next PDU is still readable.
+    InvalidBody(Header, DecodeError),
 }
 
 /// Reads one PDU of at most `max_pdu_len` bytes, header included.
@@ -44,7 +46,7 @@ pub(crate) async fn read_pdu<R: AsyncRead + Unpin>(
 
     Ok(match Pdu::decode(&full) {
         Ok((pdu, seq, status)) => Incoming::Pdu(pdu, seq, status),
-        Err(e) => Incoming::Invalid(e),
+        Err(e) => Incoming::InvalidBody(header, e),
     })
 }
 
@@ -127,6 +129,22 @@ mod tests {
             read_pdu(&mut bytes.as_slice(), 4096).await.unwrap(),
             Incoming::Invalid(DecodeError::InvalidLength(15))
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_body() {
+        let (pdu, valid, len) = submit_sm();
+        let mut bytes = valid.clone();
+        // `sm_length`: one byte more than the message has.
+        let sm_length = bytes.len() - b"Hello".len() - 1;
+        bytes[sm_length] += 1;
+        bytes.extend(&valid);
+
+        let mut stream = bytes.as_slice();
+        let invalid = read_pdu(&mut stream, len).await.unwrap();
+        assert!(matches!(invalid, Incoming::InvalidBody(h, _) if h.sequence_number == 7));
+        let next = read_pdu(&mut stream, len).await.unwrap();
+        assert_eq!(next, Incoming::Pdu(pdu, 7, OK));
     }
 
     #[test]

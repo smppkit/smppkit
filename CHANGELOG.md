@@ -9,6 +9,8 @@
 - The mock SMSC reports a PDU with an invalid `command_length` as `MockEvent::DecodeFailed`. Before, it closed the connection without a word (#92).
 - Internal: CI checks each feature on its own, and that the core has no dependency (#92).
 - The README and the API docs say which feature to pick (#92).
+- New feature `server`: an SMSC server. Implement `server::Handler` to authenticate ESMEs and to accept their messages. Many sessions at once, window per session, SMPP 3.3 and 3.4. It does not send receipts yet (#100).
+- `Pdu::command_id` gives the `command_id` of any PDU (#100).
 - Internal: the decoder is fuzzed, every week in CI and by hand with `cargo fuzz` (#12).
 
 ## 0.1.0 - 2026-12-28

@@ -18,11 +18,14 @@
 )]
 //! | Hide phone numbers and texts in your logs | [`privacy`] |
 //! | Test your application without an SMSC | `testkit` |
+//! | Write an SMSC, or a gateway that ESMEs connect to | `server` |
 //! | Encode or decode PDUs yourself | [`codec`] |
 //!
 //! # Features
 //!
 //! - `client` (default): the async client, on tokio.
+//! - `server`: the async server, on tokio. In progress: it receives messages, but
+//!   does not send receipts yet.
 //! - `testkit`: the mock SMSC, on tokio. Enable it in `[dev-dependencies]`.
 //! - `tls`: TLS for the client and the mock SMSC, on rustls. Does not turn them on.
 //!
@@ -30,7 +33,7 @@
 //! behavior. Without any of them, there is no dependency at all: only [`codec`],
 //! [`text`], [`receipt`], [`reassembly`] and [`privacy`].
 //!
-//! The client and the mock SMSC work over IPv4 and IPv6.
+//! The client, the server and the mock SMSC work over IPv4 and IPv6.
 //!
 //! # Vocabulary
 //!
@@ -78,11 +81,14 @@ pub mod reassembly;
 pub mod receipt;
 pub mod text;
 
-#[cfg(any(feature = "client", feature = "testkit"))]
+#[cfg(any(feature = "client", feature = "server", feature = "testkit"))]
 mod session;
 
 #[cfg(feature = "client")]
 pub mod client;
+
+#[cfg(feature = "server")]
+pub mod server;
 
 #[cfg(feature = "testkit")]
 pub mod testkit;
