@@ -33,7 +33,7 @@ may send some); any other extra byte is an error.
 | `bind_transmitter` | §4.1.1 |
 | `bind_receiver` | §4.1.2 |
 | `bind_transceiver` | §4.1.5 |
-| `outbind` | §4.1.7 |
+| `outbind` | §4.1.7.1 |
 | `submit_sm_resp` | §4.4.2 |
 | `submit_multi_resp` | §4.5.2 |
 | `deliver_sm_resp` | §4.6.2 |
@@ -56,7 +56,7 @@ may send some); any other extra byte is an error.
 | `deliver_sm` | see §5.3 | §4.6.1 |
 | `data_sm` | see §5.3 | §4.7.1 |
 | `data_sm_resp` | `delivery_failure_reason`, `network_error_code`, `additional_status_info_text`, `dpf_result` | §4.7.2 |
-| `alert_notification` | `ms_availability_status` | §4.12 |
+| `alert_notification` | `ms_availability_status` | §4.12.1 |
 
 ## Note on SMPP v5.0
 

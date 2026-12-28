@@ -25,6 +25,16 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Reads a big-endian `u32` from the named field.
+    pub(super) fn read_u32(&mut self, field: &'static str) -> Result<u32, DecodeError> {
+        let rest = self.buf.get(self.pos..).unwrap_or(&[]);
+        let bytes = rest
+            .first_chunk::<4>()
+            .ok_or(DecodeError::Truncated { field })?;
+        self.pos += bytes.len();
+        Ok(u32::from_be_bytes(*bytes))
+    }
+
     /// Reads a NUL-terminated string and advances past the NUL.
     ///
     /// The spec only allows ASCII (§3.1), but some SMSCs send accents, for
@@ -61,6 +71,12 @@ impl<'a> Reader<'a> {
             }
             None => Err(DecodeError::Truncated { field }),
         }
+    }
+
+    /// Reads `sm_length` and the `short_message` it announces (§5.2.21, §5.2.22).
+    pub(super) fn read_short_message(&mut self) -> Result<Vec<u8>, DecodeError> {
+        let len = usize::from(self.read_u8("sm_length")?);
+        Ok(self.read_bytes(len, "short_message")?.to_vec())
     }
 
     /// Reads all remaining bytes as a sequence of TLV records (§3.2.4, §5.3).
@@ -103,5 +119,30 @@ pub(super) fn validate_cstr(
     if s.contains('\0') {
         return Err(EncodeError::NulInField { field });
     }
+    Ok(())
+}
+
+/// Validates a C-Octet String field and appends it with its NUL.
+pub(super) fn write_cstr(
+    out: &mut Vec<u8>,
+    field: &'static str,
+    s: &str,
+    max_chars: usize,
+) -> Result<(), EncodeError> {
+    validate_cstr(field, s, max_chars)?;
+    out.extend_from_slice(s.as_bytes());
+    out.push(0);
+    Ok(())
+}
+
+/// Appends `sm_length` and `short_message` (§5.2.21, §5.2.22), at most 254 bytes.
+pub(super) fn write_short_message(out: &mut Vec<u8>, message: &[u8]) -> Result<(), EncodeError> {
+    let actual = message.len();
+    let len = u8::try_from(actual)
+        .ok()
+        .filter(|&len| len <= 254)
+        .ok_or(EncodeError::MessageTooLong { actual })?;
+    out.push(len);
+    out.extend_from_slice(message);
     Ok(())
 }

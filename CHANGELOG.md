@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The codec encodes and decodes the remaining SMPP 3.4 PDUs: `data_sm`, `query_sm`, `cancel_sm`, `replace_sm`, `submit_multi` and their responses, `outbind` and `alert_notification`. They are no longer `Pdu::Unknown`. `QuerySmResp::state` gives a `MessageState` (#44).
+- The client ignores `alert_notification` and `outbind`, which have no response. Before, it sent `generic_nack` (#44).
 - `privacy::mask_number` replaces the end of a phone number with `X`, for logs. `smppkit mock --mask-numbers` does it in its log (#78).
 - `privacy::mask_receipt_text` replaces the `text:` field of a receipt with `XXXXX`. `MockSmsc::mask_receipt_text` does it in the receipts of the mock, and `smppkit mock --mask-text` in its log too (#78).
 - Every SMPP 3.4 error code and TLV tag has a named constant, and `CommandStatus::name` and `Tlv::tag_name` give the name of a raw value. `CommandStatus::from_name` does the reverse, so `smppkit mock --script` accepts every name. Error messages and the `smppkit` logs show it: `command_status=0x00000058 (ESME_RTHROTTLED)` (#45).

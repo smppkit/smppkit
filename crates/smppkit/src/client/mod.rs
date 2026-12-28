@@ -715,6 +715,11 @@ async fn read_loop<R: AsyncReadExt + Unpin>(
             | Pdu::EnquireLinkResp(_)
             | Pdu::GenericNack(_)
             | Pdu::DeliverSmResp(_)
+            | Pdu::DataSmResp(_)
+            | Pdu::QuerySmResp(_)
+            | Pdu::CancelSmResp(_)
+            | Pdu::ReplaceSmResp(_)
+            | Pdu::SubmitMultiResp(_)
             | Pdu::BindTransmitterResp(_)
             | Pdu::BindReceiverResp(_)
             | Pdu::BindTransceiverResp(_) => {
@@ -725,9 +730,16 @@ async fn read_loop<R: AsyncReadExt + Unpin>(
             }
             // Response to a request this client never sends.
             Pdu::Unknown { header, .. } if header.command_id.is_response() => {}
-            // Request that an ESME does not handle (§4.3).
+            // These have no response (§4.1.7, §4.12).
+            Pdu::Outbind(_) | Pdu::AlertNotification(_) => {}
+            // Request that this client does not handle (§4.3).
             Pdu::Unknown { .. }
             | Pdu::SubmitSm(_)
+            | Pdu::DataSm(_)
+            | Pdu::QuerySm(_)
+            | Pdu::CancelSm(_)
+            | Pdu::ReplaceSm(_)
+            | Pdu::SubmitMulti(_)
             | Pdu::BindTransmitter(_)
             | Pdu::BindReceiver(_)
             | Pdu::BindTransceiver(_) => inner.respond(

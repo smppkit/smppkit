@@ -1,8 +1,8 @@
 //! `Pdu::decode` and `Pdu::encode` round-trip tests.
 
 use smppkit::codec::{
-    BindResp, CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Header, MAX_PDU_LEN,
-    Pdu, SubmitSm, Tlv,
+    AlertNotification, BindResp, CommandId, CommandStatus, DataSm, DataSmResp, DecodeError,
+    Destination, EncodeError, HEADER_LEN, Header, MAX_PDU_LEN, Pdu, SubmitMulti, SubmitSm, Tlv,
 };
 
 // ── fixtures ─────────────────────────────────────────────────────────────────
@@ -252,12 +252,37 @@ fn pdus_with_tlvs_respect_the_max_length() {
         system_id: "smsc".into(),
         tlvs: tlvs(n),
     };
-    let pdus: [&dyn Fn(usize) -> Pdu; 5] = [
+    let pdus: [&dyn Fn(usize) -> Pdu; 9] = [
         &|n| Pdu::SubmitSm(sm(n)),
         &|n| Pdu::DeliverSm(sm(n)),
         &|n| Pdu::BindTransmitterResp(resp(n)),
         &|n| Pdu::BindReceiverResp(resp(n)),
         &|n| Pdu::BindTransceiverResp(resp(n)),
+        &|n| {
+            Pdu::DataSm(DataSm {
+                tlvs: tlvs(n),
+                ..Default::default()
+            })
+        },
+        &|n| {
+            Pdu::DataSmResp(DataSmResp {
+                message_id: "1".into(),
+                tlvs: tlvs(n),
+            })
+        },
+        &|n| {
+            Pdu::SubmitMulti(SubmitMulti {
+                destinations: vec![Destination::DistributionList("staff".into())],
+                tlvs: tlvs(n),
+                ..Default::default()
+            })
+        },
+        &|n| {
+            Pdu::AlertNotification(AlertNotification {
+                tlvs: tlvs(n),
+                ..Default::default()
+            })
+        },
     ];
     for pdu in pdus {
         let mut out = Vec::new();
