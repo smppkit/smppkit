@@ -1,0 +1,230 @@
+//! One end of a bound session: requests in flight, window, answers, keepalive.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::time;
+
+use super::encode_pdu;
+use crate::codec::{CommandStatus, EncodeError, HeaderOnlyBody, Pdu, SmppVersion, Tlv};
+
+/// Highest `sequence_number` (§3.2).
+const MAX_SEQUENCE: u32 = 0x7FFF_FFFF;
+
+/// A response and its `command_status`.
+pub(crate) type Response = (Pdu, CommandStatus);
+
+/// Why a request got no response.
+#[derive(Debug)]
+pub(crate) enum RequestError {
+    /// The PDU cannot be encoded. Nothing was sent.
+    Encode(EncodeError),
+    /// No response in time.
+    Timeout,
+    /// The session is closed.
+    Closed,
+    /// The session does not support TLVs. Nothing was sent.
+    TlvNotSupported {
+        /// Tag of the first TLV in the message.
+        tag: u16,
+    },
+}
+
+/// Settings of a [`Link`], known once the bind is done.
+pub(crate) struct LinkSettings {
+    /// Lower of the versions of both ends (§3.4).
+    pub(crate) version: SmppVersion,
+    /// Largest PDU to send, header included.
+    pub(crate) max_pdu_len: u32,
+    /// How long to wait for a response.
+    pub(crate) request_timeout: Duration,
+    /// How many requests can wait for a response at the same time. 0 counts as 1.
+    pub(crate) window: usize,
+    /// Sequence number of the first request.
+    pub(crate) next_seq: u32,
+}
+
+/// The sending side of a bound session, shared by its tasks.
+pub(crate) struct Link {
+    state: Mutex<State>,
+    version: SmppVersion,
+    max_pdu_len: u32,
+    request_timeout: Duration,
+    /// Limits the number of concurrent in-flight requests. Closed with the
+    /// session.
+    window: Semaphore,
+}
+
+/// Everything that changes when the session closes, under one lock: a request
+/// is either registered before the close, and woken by it, or refused.
+struct State {
+    /// Channel to the writer task; `None` once the session is closed.
+    write_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// Correlates in-flight requests (by sequence number) to their waiters.
+    pending: HashMap<u32, oneshot::Sender<Response>>,
+    /// Sequence number of the next request.
+    next_seq: u32,
+}
+
+impl Link {
+    /// `write_tx` goes to a [`write_loop`].
+    pub(crate) fn new(write_tx: mpsc::UnboundedSender<Vec<u8>>, settings: LinkSettings) -> Self {
+        Self {
+            state: Mutex::new(State {
+                write_tx: Some(write_tx),
+                pending: HashMap::new(),
+                next_seq: settings.next_seq,
+            }),
+            version: settings.version,
+            max_pdu_len: settings.max_pdu_len,
+            request_timeout: settings.request_timeout,
+            window: Semaphore::new(settings.window.clamp(1, Semaphore::MAX_PERMITS)),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn version(&self) -> SmppVersion {
+        self.version
+    }
+
+    /// Refuses the TLVs of a message if the session does not support them.
+    pub(crate) fn check_tlvs(&self, tlvs: &[Tlv]) -> Result<(), RequestError> {
+        match tlvs.first() {
+            Some(tlv) if !self.version.supports_tlvs() => {
+                Err(RequestError::TlvNotSupported { tag: tlv.tag })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Sends a request and waits for its response, whatever its type.
+    pub(crate) async fn request(&self, pdu: &Pdu) -> Result<Response, RequestError> {
+        let (tx, rx) = oneshot::channel();
+        let seq = {
+            let mut state = self.state();
+            let seq = state.next_seq;
+            let frame = encode_pdu(pdu, seq, CommandStatus::ESME_ROK, self.max_pdu_len)
+                .map_err(RequestError::Encode)?;
+            let write_tx = state.write_tx.as_ref().ok_or(RequestError::Closed)?;
+            write_tx.send(frame).map_err(|_| RequestError::Closed)?;
+            state.pending.insert(seq, tx);
+            state.next_seq = next_sequence(seq);
+            seq
+        };
+        // Forgets the request on timeout, or if the caller stops waiting.
+        let _guard = PendingGuard { link: self, seq };
+        match time::timeout(self.request_timeout, rx).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(_)) => Err(RequestError::Closed),
+            Err(_) => Err(RequestError::Timeout),
+        }
+    }
+
+    /// Sends a request once the window has room, and waits for its response.
+    pub(crate) async fn request_in_window(&self, pdu: &Pdu) -> Result<Response, RequestError> {
+        let _permit = self
+            .window
+            .acquire()
+            .await
+            .map_err(|_| RequestError::Closed)?;
+        self.request(pdu).await
+    }
+
+    /// Gives a response to the request `seq`, if it still waits.
+    pub(crate) fn complete(&self, seq: u32, response: Response) {
+        if let Some(tx) = self.state().pending.remove(&seq) {
+            let _ = tx.send(response);
+        }
+    }
+
+    /// Answers the request `seq` of the peer.
+    pub(crate) fn respond(&self, pdu: &Pdu, seq: u32, status: CommandStatus) {
+        let frame = encode_pdu(pdu, seq, status, self.max_pdu_len);
+        if let (Ok(frame), Some(tx)) = (frame, &self.state().write_tx) {
+            let _ = tx.send(frame);
+        }
+    }
+
+    /// Sends `enquire_link` at each interval to keep the connection alive
+    /// (§4.11). Ends when the peer does not answer: any response at all counts.
+    /// Never ends without an interval.
+    pub(crate) async fn keep_alive(&self, interval: Option<Duration>) {
+        let Some(interval) = interval else {
+            return std::future::pending().await;
+        };
+        loop {
+            time::sleep(interval).await;
+            if self
+                .request(&Pdu::EnquireLink(HeaderOnlyBody))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Closes the session: waiting requests fail with [`RequestError::Closed`],
+    /// and so do new ones. The writer task flushes what is queued, then closes
+    /// the connection.
+    pub(crate) fn close(&self) {
+        let mut state = self.state();
+        state.write_tx = None;
+        state.pending.clear();
+        self.window.close();
+    }
+}
+
+struct PendingGuard<'a> {
+    link: &'a Link,
+    seq: u32,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.link.state().pending.remove(&self.seq);
+    }
+}
+
+/// Sequence numbers go from 1 to [`MAX_SEQUENCE`], then start again.
+fn next_sequence(seq: u32) -> u32 {
+    if seq >= MAX_SEQUENCE { 1 } else { seq + 1 }
+}
+
+/// Writes frames to the stream until the session closes, then closes the
+/// stream. Ends early if the connection is broken or stuck.
+pub(crate) async fn write_loop<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    timeout: Duration,
+) {
+    while let Some(frame) = rx.recv().await {
+        let write = async {
+            writer.write_all(&frame).await?;
+            writer.flush().await
+        };
+        match time::timeout(timeout, write).await {
+            Ok(Ok(())) => {}
+            _ => return,
+        }
+    }
+    let _ = time::timeout(timeout, writer.shutdown()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequence_numbers_wrap() {
+        assert_eq!(next_sequence(1), 2);
+        assert_eq!(next_sequence(0x7FFF_FFFE), 0x7FFF_FFFF);
+        assert_eq!(next_sequence(0x7FFF_FFFF), 1);
+    }
+}
