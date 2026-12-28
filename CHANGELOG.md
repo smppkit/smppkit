@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- IPv6 is documented and tested (#41).
+- `smppkit send --tls` accepts an IPv6 address in brackets: `--host [::1]` (#41).
+
 ## 0.1.0 - 2026-12-28
 
 First release.

@@ -14,6 +14,7 @@ it without a real SMSC.
 - **Text done right**: GSM 7-bit or UCS-2 picked automatically, long messages split and joined again, receipts parsed.
 - **Testable**: a mock SMSC runs inside `cargo test`.
 - **Tolerant**: works with SMPP 3.3 SMSCs, and with the many variants of receipts.
+- **IPv4 and IPv6**: for the client, the mock SMSC and the command-line tool.
 - **Small**: tokio is the only dependency unless you need TLS, and the codec alone needs none. No `unsafe`.
 
 ## Quick start
@@ -119,6 +120,10 @@ smppkit send --host 127.0.0.1 --system-id esme --password secret --to 3360000000
 
 Type `receipt 1` in the first one to send the delivery receipt.
 
+Over IPv6, give both commands an IPv6 host: `smppkit mock --host ::1`, then
+`smppkit send --host ::1 ...`. In your code: `Client::connect("[::1]:2775")` and
+`MockSmsc::start_on("[::1]:0")`.
+
 With `--data-sm`, `smppkit send` sends a `data_sm` instead of a `submit_sm`. The mock
 then sends the receipt in another `data_sm`.
 
@@ -173,8 +178,8 @@ implementations:
 - the client, against SMSCs built with [jSMPP](https://github.com/opentelecoms-org/jsmpp) and [Cloudhopper](https://github.com/fizzed/cloudhopper-smpp);
 - the mock SMSC, with jSMPP, Cloudhopper, [smpplib](https://github.com/python-smpplib/python-smpplib) and the [Kannel](https://www.kannel.org/) gateway as clients.
 
-It has not been tested with the SMSC of an operator yet. Reports are very welcome
-in the [issues](https://github.com/smppkit/smppkit/issues).
+Reports from your SMSC are very welcome in the
+[issues](https://github.com/smppkit/smppkit/issues).
 
 The codec knows every SMPP 3.4 PDU. The client and the mock SMSC handle
 `submit_sm`, `deliver_sm` and `data_sm`, but not `query_sm`, `cancel_sm`,

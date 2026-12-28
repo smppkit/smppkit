@@ -290,6 +290,9 @@ pub struct Client<T> {
 
 impl Client<TcpStream> {
     /// Open a TCP connection to `addr`. Does not send any SMPP PDUs yet.
+    ///
+    /// `addr` is a host name, an IPv4 or an IPv6 address, with a port:
+    /// `smsc.example.com:2775`, `192.0.2.1:2775` or `[2001:db8::1]:2775`.
     pub async fn connect<A: tokio::net::ToSocketAddrs>(addr: A) -> Result<Self, ClientError> {
         Ok(Self::new(TcpStream::connect(addr).await?))
     }

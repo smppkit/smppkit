@@ -161,3 +161,32 @@ async fn receipt_keeps_ton_and_npi() {
     assert_eq!(receipt.destination_addr, "MyShop");
     assert_eq!((receipt.dest_addr_ton, receipt.dest_addr_npi), (5, 0));
 }
+
+/// Same flow over IPv6, with the address written as in the command line
+/// (`HOST:PORT`), with and without brackets. Skipped without IPv6, except in CI.
+#[tokio::test]
+async fn ipv6() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() && std::env::var_os("CI").is_none() {
+        eprintln!("skipped: no IPv6 on this machine");
+        return;
+    }
+    for host in ["::1", "[::1]"] {
+        let smsc = MockSmsc::start_on(format!("{host}:0")).await.unwrap();
+        assert!(smsc.addr().is_ipv6());
+        let session = Client::connect(format!("{host}:{}", smsc.port()))
+            .await
+            .unwrap()
+            .bind_transceiver("test", "pass")
+            .await
+            .unwrap();
+        let id = session
+            .submit(default_sm("447700900000", "hello"))
+            .await
+            .unwrap()
+            .message_id;
+        smsc.deliver_receipt(&id).await.unwrap();
+        let sm = session.delivers().recv().await.unwrap();
+        assert_eq!(sm.delivery_receipt().unwrap().message_id, id);
+        session.unbind().await.unwrap();
+    }
+}

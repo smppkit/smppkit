@@ -4,7 +4,7 @@
 
 Install: `cargo add smppkit`. For the mock SMSC in tests: `cargo add --dev smppkit --features testkit`. For TLS: `cargo add smppkit --features tls`.
 
-Status: 0.1. Async client on tokio, SMPP 3.4 with a 3.3 compatibility mode, GSM 03.38 and UCS-2 text, long message splitting, reassembly of incoming long messages, delivery receipt parsing, sending and receiving with `data_sm` (client, mock SMSC and command line), optional TLS with private CA and client certificates. Not supported yet: automatic reconnection, `query_sm`, `cancel_sm`, `replace_sm` and `submit_multi` in the client (the codec has them), SMPP 5.0, SMSC server.
+Status: 0.1. Async client on tokio, SMPP 3.4 with a 3.3 compatibility mode, GSM 03.38 and UCS-2 text, long message splitting, reassembly of incoming long messages, delivery receipt parsing, sending and receiving with `data_sm` (client, mock SMSC and command line), IPv4 and IPv6, optional TLS with private CA and client certificates. Not supported yet: automatic reconnection, `query_sm`, `cancel_sm`, `replace_sm` and `submit_multi` in the client (the codec has them), SMPP 5.0, SMSC server.
 
 ## Docs
 
