@@ -69,12 +69,21 @@ pub async fn handshake(
     host: String,
     config: Arc<ClientConfig>,
 ) -> Result<TlsStream<TcpStream>, Error> {
-    let connect = TlsConnector::from(config).connect(ServerName::try_from(host)?, stream);
+    let connect = TlsConnector::from(config).connect(server_name(&host)?, stream);
     let stream = timeout(HANDSHAKE_TIMEOUT, connect)
         .await
         .map_err(|_| "timeout: no answer to the TLS handshake")?
         .map_err(|e| format!("TLS handshake failed: {e}"))?;
     Ok(stream)
+}
+
+/// Name to check the certificate against. An IPv6 address may be in brackets.
+fn server_name(host: &str) -> Result<ServerName<'static>, Error> {
+    let name = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    Ok(ServerName::try_from(name.to_owned())?)
 }
 
 fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, Error> {
@@ -85,4 +94,20 @@ fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, Error> {
 
 fn read(path: &Path) -> Result<Vec<u8>, Error> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_names() {
+        for host in ["::1", "[::1]"] {
+            let name = server_name(host).unwrap();
+            assert!(matches!(name, ServerName::IpAddress(_)), "{host}");
+        }
+        let name = server_name("smsc.example.com").unwrap();
+        assert!(matches!(name, ServerName::DnsName(_)));
+        assert!(server_name("[::1").is_err());
+    }
 }

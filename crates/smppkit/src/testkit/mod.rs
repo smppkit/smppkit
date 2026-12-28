@@ -351,7 +351,8 @@ impl MockSmsc {
             .expect("mock SMSC: bind failed")
     }
 
-    /// Starts the mock SMSC on a given address, for example `127.0.0.1:2775`.
+    /// Starts the mock SMSC on a given address, for example `127.0.0.1:2775`, or
+    /// `[::1]:2775` for IPv6. With port 0, the system picks a free one.
     ///
     /// Returns an error if the address cannot be bound.
     pub async fn start_on<A: ToSocketAddrs>(addr: A) -> std::io::Result<Self> {

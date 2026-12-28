@@ -28,6 +28,8 @@
 //!
 //! Without any of them, there is no dependency at all.
 //!
+//! The client and the mock SMSC work over IPv4 and IPv6.
+//!
 //! # Vocabulary
 //!
 //! SMPP is the protocol used to exchange SMS with operators and aggregators.
