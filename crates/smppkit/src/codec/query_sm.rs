@@ -1,7 +1,7 @@
 //! `query_sm` (§4.8.1) and `query_sm_resp` (§4.8.2).
 
 use super::{
-    CommandId, CommandStatus, DecodeError, EncodeError,
+    CommandId, CommandStatus, DecodeError, EncodeError, SubmitSm,
     buf::{Reader, write_cstr},
     header::write_pdu,
 };
@@ -24,6 +24,19 @@ pub struct QuerySm {
 }
 
 impl QuerySm {
+    /// Asks for the state of `message`. `message_id` is the one of its response.
+    ///
+    /// Copies the source address, its TON and its NPI: an SMSC refuses the request if
+    /// they are not those of the message.
+    pub fn for_message(message_id: impl Into<String>, message: &SubmitSm) -> Self {
+        Self {
+            message_id: message_id.into(),
+            source_addr_ton: message.source_addr_ton,
+            source_addr_npi: message.source_addr_npi,
+            source_addr: message.source_addr.clone(),
+        }
+    }
+
     /// Decodes the PDU body (the bytes after the 16-byte header). Never panics
     /// on untrusted input.
     pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
@@ -93,8 +106,9 @@ pub(super) fn write_query(
 pub struct QuerySmResp {
     /// Identifier of the message (§5.2.23). Max 64 chars.
     pub message_id: String,
-    /// When the message reached its final state, in the format of §7.1.1. Empty
-    /// if it has not yet. Max 16 chars.
+    /// When the message reached its final state, in the format of §7.1.1, see
+    /// [`format_absolute_time`](crate::receipt::format_absolute_time). Empty if it has
+    /// not yet. Max 16 chars.
     pub final_date: String,
     /// State of the message (§5.2.28). See [`QuerySmResp::state`].
     pub message_state: u8,

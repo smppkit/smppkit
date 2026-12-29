@@ -132,9 +132,9 @@ use tokio_rustls::{
 };
 
 use crate::codec::{
-    BindBody, BindResp, BroadcastSm, CancelBroadcastSm, CommandStatus, DEFAULT_MAX_PDU_LEN, DataSm,
-    DisplayTag, EncodeError, MAX_PDU_LEN, Pdu, QueryBroadcastSm, QueryBroadcastSmResp, SmppVersion,
-    SubmitSm, Tlv,
+    BindBody, BindResp, BroadcastSm, CancelBroadcastSm, CancelSm, CommandStatus,
+    DEFAULT_MAX_PDU_LEN, DataSm, DisplayTag, EncodeError, MAX_PDU_LEN, Pdu, QueryBroadcastSm,
+    QueryBroadcastSmResp, QuerySm, QuerySmResp, ReplaceSm, SmppVersion, SubmitSm, Tlv,
 };
 use crate::session::{Link, RequestError};
 
@@ -156,7 +156,7 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 ///
 /// An error is a [`CommandStatus`], sent to the ESME as is. A panic is answered
 /// with `ESME_RSYSERR`. A status that only exists in SMPP 5.0 is sent to an older ESME
-/// as `ESME_RSUBMITFAIL`, or `ESME_RBINDFAIL` for a bind.
+/// as the general error of the request, such as `ESME_RSUBMITFAIL` or `ESME_RBINDFAIL`.
 pub trait Handler: Send + Sync + 'static {
     /// Accepts or refuses an ESME that binds, and sets the limits of its account:
     /// `Ok(Limits::new())` for none.
@@ -193,6 +193,60 @@ pub trait Handler: Send + Sync + 'static {
         message: DataSm,
     ) -> impl Future<Output = Result<String, CommandStatus>> + Send {
         self.submit(session, message.into())
+    }
+
+    /// Gives the state of a message (`query_sm`, §4.8), see [`QuerySmResp::new`]. By
+    /// default, refuses with `ESME_RINVCMDID`.
+    ///
+    /// Usual error: `ESME_RQUERYFAIL`. Any account can send any `message_id`: check that
+    /// the message is from this one, with the same source address.
+    ///
+    /// Before SMPP 5.0, the ESME gets [`MessageState::Scheduled`] as `Enroute`, and
+    /// [`MessageState::Skipped`] as `Rejected`.
+    ///
+    /// [`MessageState::Scheduled`]: crate::receipt::MessageState::Scheduled
+    /// [`MessageState::Skipped`]: crate::receipt::MessageState::Skipped
+    fn query(
+        &self,
+        session: &Session,
+        query: QuerySm,
+    ) -> impl Future<Output = Result<QuerySmResp, CommandStatus>> + Send {
+        let _ = (session, query);
+        async { Err(CommandStatus::ESME_RINVCMDID) }
+    }
+
+    /// Cancels a message that is not delivered yet (`cancel_sm`, §4.9). By default,
+    /// refuses with `ESME_RINVCMDID`.
+    ///
+    /// Without a `message_id`, it is for all the messages of the account with these
+    /// addresses, see [`CancelSm`].
+    ///
+    /// Usual error: `ESME_RCANCELFAIL`. Any account can send any `message_id`: check that
+    /// the message is from this one, with the same source address.
+    fn cancel(
+        &self,
+        session: &Session,
+        cancel: CancelSm,
+    ) -> impl Future<Output = Result<(), CommandStatus>> + Send {
+        let _ = (session, cancel);
+        async { Err(CommandStatus::ESME_RINVCMDID) }
+    }
+
+    /// Replaces the text of a message that is not delivered yet (`replace_sm`, §4.10).
+    /// By default, refuses with `ESME_RINVCMDID`.
+    ///
+    /// Read the new text with [`ReplaceSm::content`]. Its encoding is the one of the
+    /// original message.
+    ///
+    /// Usual error: `ESME_RREPLACEFAIL`. Any account can send any `message_id`: check that
+    /// the message is from this one, with the same source address.
+    fn replace(
+        &self,
+        session: &Session,
+        replace: ReplaceSm,
+    ) -> impl Future<Output = Result<(), CommandStatus>> + Send {
+        let _ = (session, replace);
+        async { Err(CommandStatus::ESME_RINVCMDID) }
     }
 
     /// Accepts or refuses a message for all the phones of an area (`broadcast_sm`,

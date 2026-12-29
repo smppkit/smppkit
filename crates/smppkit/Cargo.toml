@@ -51,6 +51,10 @@ name = "mock_data_sm"
 required-features = ["client", "testkit"]
 
 [[test]]
+name = "message_requests"
+required-features = ["client", "testkit"]
+
+[[test]]
 name = "client"
 required-features = ["client", "testkit"]
 

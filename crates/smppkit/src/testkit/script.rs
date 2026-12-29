@@ -11,6 +11,9 @@ enum RequestKind {
     Bind,
     SubmitSm,
     DataSm,
+    QuerySm,
+    CancelSm,
+    ReplaceSm,
     BroadcastSm,
     EnquireLink,
     Unbind,
@@ -24,6 +27,9 @@ impl RequestKind {
             }
             Pdu::SubmitSm(_) => Some(Self::SubmitSm),
             Pdu::DataSm(_) => Some(Self::DataSm),
+            Pdu::QuerySm(_) => Some(Self::QuerySm),
+            Pdu::CancelSm(_) => Some(Self::CancelSm),
+            Pdu::ReplaceSm(_) => Some(Self::ReplaceSm),
             Pdu::BroadcastSm(_) => Some(Self::BroadcastSm),
             Pdu::EnquireLink(_) => Some(Self::EnquireLink),
             Pdu::Unbind(_) => Some(Self::Unbind),
@@ -212,6 +218,22 @@ impl MockSmsc {
     /// [`on_submit`](Self::on_submit), nor a `submit_sm` here.
     pub fn on_submit_data(&self) -> MockRule<'_> {
         self.rule(RequestKind::DataSm)
+    }
+
+    /// Scripts the answer to `query_sm`. An SMSC that does not handle it can answer
+    /// [`CommandStatus::ESME_RINVCMDID`].
+    pub fn on_query(&self) -> MockRule<'_> {
+        self.rule(RequestKind::QuerySm)
+    }
+
+    /// Scripts the answer to `cancel_sm`. With an error status, nothing is cancelled.
+    pub fn on_cancel(&self) -> MockRule<'_> {
+        self.rule(RequestKind::CancelSm)
+    }
+
+    /// Scripts the answer to `replace_sm`. With an error status, nothing is replaced.
+    pub fn on_replace(&self) -> MockRule<'_> {
+        self.rule(RequestKind::ReplaceSm)
     }
 
     /// Scripts the answer to `broadcast_sm` (SMPP 5.0). An accepted one is in

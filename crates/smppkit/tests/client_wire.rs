@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use smppkit::client::{Client, ClientError, ConnectionState, Session};
 use smppkit::codec::{
-    AlertNotification, BindBody, BindResp, CommandId, CommandStatus, DataCoding, DataSm,
+    AlertNotification, BindBody, BindResp, CancelSm, CommandId, CommandStatus, DataCoding, DataSm,
     DataSmResp, DecodeError, EncodeError, EsmClass, HEADER_LEN, Header, HeaderOnlyBody,
-    MAX_PDU_LEN, Outbind, Pdu, RegisteredDelivery, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
+    MAX_PDU_LEN, Outbind, Pdu, QuerySm, QuerySmResp, RegisteredDelivery, ReplaceSm, SmppVersion,
+    SubmitSm, SubmitSmResp, Tlv,
 };
 use smppkit::receipt::MessageState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, DuplexStream};
@@ -771,6 +772,46 @@ async fn submit_data_with_a_receipt() {
     let receipt = sm.delivery_receipt().unwrap();
     assert_eq!(receipt.message_id, "42");
     assert_eq!(receipt.state, Some(MessageState::Undeliverable));
+}
+
+/// An SMSC that does not know a request, or that gives the wrong response.
+#[tokio::test]
+async fn refused_message_requests() {
+    let (session, mut smsc) = bound().await;
+    let nack = Pdu::GenericNack(HeaderOnlyBody);
+    let unknown = CommandStatus::ESME_RINVCMDID;
+    let answers = async {
+        for (response, status) in [
+            (Pdu::QuerySmResp(QuerySmResp::default()), unknown),
+            (Pdu::CancelSmResp(HeaderOnlyBody), unknown),
+            (Pdu::ReplaceSmResp(HeaderOnlyBody), unknown),
+            (nack.clone(), unknown),
+            (nack.clone(), unknown),
+            (nack, unknown),
+            (Pdu::CancelSmResp(HeaderOnlyBody), OK),
+            (Pdu::ReplaceSmResp(HeaderOnlyBody), OK),
+            (Pdu::CancelSmResp(HeaderOnlyBody), OK),
+        ] {
+            let (_, seq, _) = smsc.recv().await;
+            smsc.send(response, seq, status).await;
+        }
+    };
+    let requests = async {
+        for refused in [true, true, false] {
+            for result in [
+                session.query(QuerySm::default()).await.map(drop),
+                session.cancel(CancelSm::default()).await,
+                session.replace(ReplaceSm::default()).await,
+            ] {
+                match result {
+                    Err(ClientError::Rejected(status)) if refused => assert_eq!(status, unknown),
+                    Err(ClientError::UnexpectedResponse) => assert!(!refused),
+                    result => panic!("{result:?}"),
+                }
+            }
+        }
+    };
+    tokio::join!(answers, requests);
 }
 
 fn data_resp(message_id: &str) -> Pdu {

@@ -101,10 +101,10 @@ use self::pace::Pacer;
 use self::state::Backoff;
 
 use crate::codec::{
-    BindBody, BroadcastSm, BroadcastSmResp, CancelBroadcastSm, CommandId, CommandStatus,
+    BindBody, BroadcastSm, BroadcastSmResp, CancelBroadcastSm, CancelSm, CommandId, CommandStatus,
     DEFAULT_MAX_PDU_LEN, DataSm, DataSmResp, DecodeError, DeliverSmResp, DisplayTag, EncodeError,
-    HeaderOnlyBody, MAX_PDU_LEN, Pdu, QueryBroadcastSm, QueryBroadcastSmResp, SmppVersion,
-    SubmitSm, SubmitSmResp,
+    HeaderOnlyBody, MAX_PDU_LEN, Pdu, QueryBroadcastSm, QueryBroadcastSmResp, QuerySm, QuerySmResp,
+    ReplaceSm, SmppVersion, SubmitSm, SubmitSmResp,
 };
 use crate::session::{
     Incoming, Link, LinkSettings, RequestError, Response, WriteQueue, encode_pdu, read_pdu,
@@ -159,6 +159,9 @@ pub enum ClientError {
     /// The broadcast requests need an SMPP 5.0 session, see [`Client::version`].
     /// Nothing was sent.
     BroadcastNotSupported,
+    /// The [`ReplaceSm`] has a TLV, such as `message_payload`: this needs an SMPP 5.0
+    /// session, see [`Client::version`]. Nothing was sent.
+    ReplaceTlvNotSupported,
 }
 
 impl fmt::Display for ClientError {
@@ -184,6 +187,9 @@ impl fmt::Display for ClientError {
             }
             Self::BroadcastNotSupported => {
                 write!(f, "a broadcast needs a session in SMPP 5.0")
+            }
+            Self::ReplaceTlvNotSupported => {
+                write!(f, "a TLV in replace_sm needs a session in SMPP 5.0")
             }
         }
     }
@@ -360,7 +366,9 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
     }
 
     /// Limit how many messages [`Session::submit`], [`Session::submit_data`] and the
-    /// broadcast requests send per second, together. Default: no limit. 0 counts as 1.
+    /// broadcast requests send per second, together. [`Session::query`],
+    /// [`Session::cancel`] and [`Session::replace`] count too. Default: no limit. 0 counts
+    /// as 1.
     ///
     /// Messages are spread evenly: with 50, one every 20 ms, and never a burst.
     /// Those above the limit wait for their turn. The limit is for this session
@@ -425,7 +433,7 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
         self
     }
 
-    /// Set how many [`Session::submit`] and [`Session::submit_data`] can wait for
+    /// Set how many requests, such as [`Session::submit`], can wait for
     /// their response at the same time. Default: 10. The SMSC operator usually
     /// gives a maximum. 0 counts as 1.
     pub fn window(mut self, window: usize) -> Self {
@@ -459,8 +467,8 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
         self
     }
 
-    /// Set how long to wait for the response to `submit_sm`, `data_sm`, `enquire_link` and
-    /// `unbind`. Default: 30 seconds.
+    /// Set how long to wait for the response to any request after the bind. Default: 30
+    /// seconds.
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.config.request_timeout = timeout;
         self
@@ -587,6 +595,12 @@ impl Shared {
         // On this link: the next connection can be in another version.
         if pdu.command_id().is_broadcast_request() && !link.version().supports_broadcast() {
             return Err(ClientError::BroadcastNotSupported);
+        }
+        // `replace_sm` has no TLV at all before 5.0 (SMPP 5.0 §4.5.3.3).
+        if matches!(pdu, Pdu::ReplaceSm(r) if !r.tlvs.is_empty())
+            && link.version() < SmppVersion::V5_0
+        {
+            return Err(ClientError::ReplaceTlvNotSupported);
         }
         self.send_on(&link, pdu).await.map_err(|e| self.error(e))
     }
@@ -735,6 +749,70 @@ impl Session {
         match self.send_message(Pdu::DataSm(data)).await? {
             (Pdu::DataSmResp(r), CommandStatus::ESME_ROK) => Ok(r),
             (Pdu::DataSmResp(_) | Pdu::GenericNack(_), status) => {
+                Err(ClientError::Rejected(status))
+            }
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Ask for the state of a message (`query_sm`, §4.8). See [`QuerySmResp::state`].
+    ///
+    /// Same behaviour and same errors as [`Session::submit`]. Many operators refuse this
+    /// request: prefer receipts, see [`Session::delivers`].
+    ///
+    /// ```no_run
+    /// # use smppkit::client::{ClientError, Session};
+    /// use smppkit::codec::{CancelSm, QuerySm, ReplaceSm, SubmitSm};
+    /// use smppkit::receipt::MessageState;
+    ///
+    /// # async fn example(session: Session) -> Result<(), ClientError> {
+    /// let message = SubmitSm::new("12345", "33600000000", b"See you at 8");
+    /// let id = session.submit(message.clone()).await?.message_id;
+    ///
+    /// let status = session.query(QuerySm::for_message(&id, &message)).await?;
+    /// if status.state() == MessageState::Enroute {
+    ///     // Not delivered yet: change its text, or cancel it.
+    ///     session.replace(ReplaceSm::for_message(&id, &message, b"See you at 9")).await?;
+    ///     session.cancel(CancelSm::for_message(&id, &message)).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn query(&self, query: QuerySm) -> Result<QuerySmResp, ClientError> {
+        match self.send_message(Pdu::QuerySm(query)).await? {
+            (Pdu::QuerySmResp(r), CommandStatus::ESME_ROK) => Ok(r),
+            (Pdu::QuerySmResp(_) | Pdu::GenericNack(_), status) => {
+                Err(ClientError::Rejected(status))
+            }
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Cancel a message that is not delivered yet (`cancel_sm`, §4.9), or a group of
+    /// them, see [`CancelSm`].
+    ///
+    /// Same behaviour and same errors as [`Session::submit`]. An SMSC usually answers
+    /// `ESME_RCANCELFAIL` when it is too late.
+    pub async fn cancel(&self, cancel: CancelSm) -> Result<(), ClientError> {
+        match self.send_message(Pdu::CancelSm(cancel)).await? {
+            (Pdu::CancelSmResp(_), CommandStatus::ESME_ROK) => Ok(()),
+            (Pdu::CancelSmResp(_) | Pdu::GenericNack(_), status) => {
+                Err(ClientError::Rejected(status))
+            }
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Replace the text of a message that is not delivered yet (`replace_sm`, §4.10).
+    /// The message keeps its `message_id`.
+    ///
+    /// Same behaviour and same errors as [`Session::submit`]. An SMSC usually answers
+    /// `ESME_RREPLACEFAIL` when it is too late. A text in a `message_payload` TLV needs an
+    /// SMPP 5.0 session: otherwise, returns [`ClientError::ReplaceTlvNotSupported`].
+    pub async fn replace(&self, replace: ReplaceSm) -> Result<(), ClientError> {
+        match self.send_message(Pdu::ReplaceSm(replace)).await? {
+            (Pdu::ReplaceSmResp(_), CommandStatus::ESME_ROK) => Ok(()),
+            (Pdu::ReplaceSmResp(_) | Pdu::GenericNack(_), status) => {
                 Err(ClientError::Rejected(status))
             }
             _ => Err(ClientError::UnexpectedResponse),

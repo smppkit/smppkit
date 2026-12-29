@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+Query, cancel and replace a message, in the client, the server and the mock SMSC (#119):
+
+- Client: `Session::query`, `Session::cancel` and `Session::replace`. `QuerySm::for_message`, `CancelSm::for_message` and `ReplaceSm::for_message` build the request from the message.
+- Server: `Handler::query`, `Handler::cancel` and `Handler::replace`. By default they refuse with `ESME_RINVCMDID`, now in the response of the request instead of a `generic_nack`.
+- Mock SMSC: it answers the three requests, and `on_query`, `on_cancel` and `on_replace` script them, also in the script file of the command line. `SubmittedMessage` has the new fields `service_type`, `state`, `final_date` and `replaced`. The receipt of a cancelled message says `DELETED`.
+- `QuerySmResp::new`, `ReplaceSm::content` and `receipt::format_absolute_time`.
+
+Performance:
+
 - Faster encoding of `submit_sm`, `deliver_sm` and message responses, and fewer system calls in the client and the server: PDUs that wait are written together, and the client reads through a buffer. No change of the API nor of the bytes on the wire. New benchmark in `bench/` (#118).
 
 ## 0.2.0 - 2026-12-28

@@ -2,7 +2,7 @@
 //! [`HeaderOnlyBody`](super::HeaderOnlyBody).
 
 use super::{
-    CommandId, CommandStatus, DecodeError, EncodeError,
+    CommandId, CommandStatus, DecodeError, EncodeError, SubmitSm,
     buf::{Reader, write_cstr},
     header::write_pdu,
 };
@@ -36,6 +36,26 @@ pub struct CancelSm {
 }
 
 impl CancelSm {
+    /// Cancels `message`. `message_id` is the one of its response.
+    ///
+    /// Copies the addresses, their TON and their NPI: an SMSC refuses the request if
+    /// the source address is not the one of the message.
+    ///
+    /// Never give an empty `message_id` by mistake: it cancels every message with the
+    /// same addresses and `service_type`.
+    pub fn for_message(message_id: impl Into<String>, message: &SubmitSm) -> Self {
+        Self {
+            service_type: message.service_type.clone(),
+            message_id: message_id.into(),
+            source_addr_ton: message.source_addr_ton,
+            source_addr_npi: message.source_addr_npi,
+            source_addr: message.source_addr.clone(),
+            dest_addr_ton: message.dest_addr_ton,
+            dest_addr_npi: message.dest_addr_npi,
+            destination_addr: message.destination_addr.clone(),
+        }
+    }
+
     /// Decodes the PDU body (the bytes after the 16-byte header). Never panics
     /// on untrusted input.
     pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {

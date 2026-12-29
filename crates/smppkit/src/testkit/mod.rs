@@ -52,12 +52,12 @@ use tokio::time::sleep;
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
 use crate::codec::{
-    BindResp, BroadcastSm, BroadcastSmResp, CancelBroadcastSm, CommandStatus, DataCoding, DataSm,
-    DataSmResp, DecodeError, EncodeError, EsmClass, HeaderOnlyBody, MAX_PDU_LEN, Pdu,
-    QueryBroadcastSmResp, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
+    BindResp, BroadcastSm, BroadcastSmResp, CancelBroadcastSm, CancelSm, CommandStatus, DataCoding,
+    DataSm, DataSmResp, DecodeError, EncodeError, EsmClass, HeaderOnlyBody, MAX_PDU_LEN, Pdu,
+    QueryBroadcastSmResp, QuerySmResp, ReplaceSm, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
 };
 use crate::privacy::mask_receipt_text;
-use crate::receipt::{MessageState, format_date};
+use crate::receipt::{DeliveryReceipt, MessageState, format_absolute_time, format_date};
 use crate::session::{Incoming, encode_pdu, read_pdu};
 
 use receipts::ReceiptQueue;
@@ -75,6 +75,8 @@ pub struct SubmittedMessage {
     pub data_sm: bool,
     /// `system_id` of the ESME that submitted it, from its bind request.
     pub system_id: String,
+    /// `service_type` of the message, often empty.
+    pub service_type: String,
     /// TON of the source address (§5.2.5).
     pub source_addr_ton: u8,
     /// NPI of the source address (§5.2.6).
@@ -93,10 +95,66 @@ pub struct SubmittedMessage {
     /// `data_coding` of the message: encoding of `short_message`.
     pub data_coding: DataCoding,
     /// Content: `short_message` of a `submit_sm`, `message_payload` TLV of a
-    /// `data_sm`.
+    /// `data_sm`. After a replacement, the new one.
     pub short_message: Vec<u8>,
+    /// The contents that a `replace_sm` replaced, oldest first.
+    pub replaced: Vec<Vec<u8>>,
+    /// `ENROUTE` at first, `DELIVERED` after [`MockSmsc::deliver_receipt`], or `DELETED`
+    /// if the ESME cancelled it.
+    pub state: MessageState,
+    /// When it was delivered or cancelled, as in `query_sm_resp`. Empty before.
+    pub final_date: String,
     /// When the mock received it, as `YYMMDDhhmm` in UTC.
     pub submit_date: String,
+}
+
+impl SubmittedMessage {
+    fn is_from(&self, source: (u8, u8, &str)) -> bool {
+        source
+            == (
+                self.source_addr_ton,
+                self.source_addr_npi,
+                &*self.source_addr,
+            )
+    }
+
+    /// Neither delivered nor cancelled yet.
+    fn is_pending(&self) -> bool {
+        self.state == MessageState::Enroute
+    }
+
+    /// Whether a cancellation without a `message_id` is about this one (§4.9).
+    fn is_in_group(&self, cancel: &CancelSm) -> bool {
+        let destination = (
+            self.dest_addr_ton,
+            self.dest_addr_npi,
+            &self.destination_addr,
+        );
+        self.is_from((
+            cancel.source_addr_ton,
+            cancel.source_addr_npi,
+            &cancel.source_addr,
+        )) && destination
+            == (
+                cancel.dest_addr_ton,
+                cancel.dest_addr_npi,
+                &cancel.destination_addr,
+            )
+            && (cancel.service_type.is_empty() || cancel.service_type == self.service_type)
+    }
+
+    fn end(&mut self, state: MessageState) {
+        self.state = state;
+        self.final_date = format_absolute_time(SystemTime::now());
+    }
+
+    /// The answer to a `query_sm`.
+    fn status(&self) -> QuerySmResp {
+        QuerySmResp {
+            final_date: self.final_date.clone(),
+            ..QuerySmResp::new(&self.message_id, &self.state)
+        }
+    }
 }
 
 /// A `broadcast_sm` recorded by the mock SMSC.
@@ -440,6 +498,68 @@ impl MockState {
         any
     }
 
+    /// The message that a request names, if the same ESME sent it, from the same source
+    /// address.
+    fn find_message(
+        &mut self,
+        conn_id: u64,
+        message_id: &str,
+        source: (u8, u8, &str),
+    ) -> Option<&mut SubmittedMessage> {
+        let system_id = self.system_id_of(conn_id);
+        self.submitted
+            .iter_mut()
+            .find(|m| m.system_id == system_id && m.message_id == message_id && m.is_from(source))
+    }
+
+    /// Cancels the messages that a request is about. `false` if there is none.
+    fn cancel_messages(&mut self, conn_id: u64, cancel: &CancelSm) -> bool {
+        if !cancel.message_id.is_empty() {
+            let source = (
+                cancel.source_addr_ton,
+                cancel.source_addr_npi,
+                &*cancel.source_addr,
+            );
+            return self
+                .find_message(conn_id, &cancel.message_id, source)
+                .filter(|m| m.is_pending())
+                .map(|m| m.end(MessageState::Deleted))
+                .is_some();
+        }
+        let system_id = self.system_id_of(conn_id);
+        let mut any = false;
+        for message in &mut self.submitted {
+            if message.system_id == system_id && message.is_pending() && message.is_in_group(cancel)
+            {
+                message.end(MessageState::Deleted);
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Replaces the content of a message. `false` if it cannot be replaced.
+    fn replace_message(&mut self, conn_id: u64, replace: ReplaceSm) -> bool {
+        // Before 5.0, `replace_sm` has no TLV: ignored (§3.3).
+        let content = if self.version_of(conn_id) >= SmppVersion::V5_0 {
+            replace.content().to_vec()
+        } else {
+            replace.short_message
+        };
+        let source = (
+            replace.source_addr_ton,
+            replace.source_addr_npi,
+            &*replace.source_addr,
+        );
+        self.find_message(conn_id, &replace.message_id, source)
+            .filter(|m| m.is_pending())
+            .map(|m| {
+                m.replaced
+                    .push(std::mem::replace(&mut m.short_message, content))
+            })
+            .is_some()
+    }
+
     /// Records a message that is accepted, and returns its new `message_id`.
     fn record(&mut self, conn_id: u64, sm: SubmitSm, data_sm: bool) -> String {
         let (message_id, system_id) = (self.next_message_id(conn_id), self.system_id_of(conn_id));
@@ -452,6 +572,7 @@ impl MockState {
             message_id: message_id.clone(),
             data_sm,
             system_id,
+            service_type: sm.service_type,
             source_addr_ton: sm.source_addr_ton,
             source_addr_npi: sm.source_addr_npi,
             source_addr: sm.source_addr,
@@ -461,6 +582,9 @@ impl MockState {
             esm_class: sm.esm_class,
             data_coding: sm.data_coding,
             short_message,
+            replaced: Vec::new(),
+            state: MessageState::Enroute,
+            final_date: String::new(),
             submit_date: format_date(SystemTime::now()),
         });
         message_id
@@ -485,9 +609,10 @@ impl MockState {
 ///   messages.
 /// - TRX sessions do both.
 ///
-/// Automatically answers each message with an incrementing `message_id` and
-/// answers `enquire_link`, unless scripted otherwise, see [`MockRule`]. Use
-/// [`MockSmsc::deliver_receipt`] to push a delivery receipt to the bound ESME.
+/// Automatically answers each message with an incrementing `message_id`, and
+/// answers `enquire_link`, `query_sm`, `cancel_sm` and `replace_sm`, unless scripted
+/// otherwise, see [`MockRule`]. Use [`MockSmsc::deliver_receipt`] to push a delivery
+/// receipt to the bound ESME.
 ///
 /// It speaks SMPP 5.0, 3.4 and 3.3: each session is in the version that the ESME
 /// asks for. See [`MockSmsc::start_v34`] and [`MockSmsc::start_v33`] for an older
@@ -607,6 +732,14 @@ impl MockSmsc {
 
     /// Returns all messages accepted so far. A message refused with an error status
     /// is not one of them.
+    ///
+    /// The mock answers `query_sm`, `cancel_sm` and `replace_sm` by itself, and
+    /// [`SubmittedMessage`] shows the result. A message is on its way (`ENROUTE`) until
+    /// [`deliver_receipt`](Self::deliver_receipt) or a cancellation: after that, it can
+    /// only be queried. It is found by its `message_id`, for the ESME that sent it, with
+    /// the same source address. A cancellation without a `message_id` is for all the
+    /// messages between its two addresses. When there is nothing to act on, the answer is
+    /// `ESME_RQUERYFAIL`, `ESME_RCANCELFAIL` or `ESME_RREPLACEFAIL`.
     pub fn submitted(&self) -> Vec<SubmittedMessage> {
         self.state.lock().unwrap().submitted.clone()
     }
@@ -650,6 +783,9 @@ impl MockSmsc {
     /// Sends a delivery receipt to the bound ESME for the given `message_id`: a
     /// `deliver_sm` for a `submit_sm`, a `data_sm` for a `data_sm`.
     ///
+    /// The message is then delivered (`DELIVRD`). If the ESME cancelled it, the receipt
+    /// says so (`DELETED`).
+    ///
     /// In a `data_sm`, the text of the receipt is in the `message_payload` TLV.
     /// The `receipted_message_id` and `message_state` TLVs are there too.
     ///
@@ -671,19 +807,23 @@ impl MockSmsc {
         let state = &mut *guard;
         let msg = state
             .submitted
-            .iter()
+            .iter_mut()
             .find(|m| m.message_id == message_id)
             .ok_or(MockError::UnknownMessageId)?;
 
-        // Appendix B format; `text` is the first 20 bytes of the message.
-        let mut short_message = format!(
-            "id:{message_id} sub:001 dlvrd:001 submit date:{} done date:{} \
-             stat:DELIVRD err:000 text:",
-            msg.submit_date,
-            format_date(SystemTime::now()),
-        )
-        .into_bytes();
-        short_message.extend(msg.short_message.iter().take(20));
+        let new_state = if msg.is_pending() {
+            MessageState::Delivered
+        } else {
+            msg.state.clone()
+        };
+        let mut short_message = DeliveryReceipt {
+            submit_date: Some(msg.submit_date.clone()),
+            done_date: Some(format_date(SystemTime::now())),
+            // The first 20 bytes of the message (Appendix B).
+            text: Some(msg.short_message.iter().take(20).copied().collect()),
+            ..DeliveryReceipt::new(message_id, new_state.clone())
+        }
+        .to_text();
         if state.mask_receipt_text {
             short_message = mask_receipt_text(&short_message);
         }
@@ -698,13 +838,16 @@ impl MockSmsc {
         .dest_ton_npi(msg.source_addr_ton, msg.source_addr_npi);
         deliver.esm_class = EsmClass::DELIVERY_RECEIPT;
         let receipt = if msg.data_sm {
-            Pdu::DataSm(data_sm_receipt(message_id, deliver))
+            Pdu::DataSm(data_sm_receipt(message_id, &new_state, deliver))
         } else {
             Pdu::DeliverSm(deliver)
         };
         receipt
             .encode(1, CommandStatus::ESME_ROK, &mut Vec::new())
             .map_err(MockError::InvalidReceipt)?;
+        if msg.is_pending() {
+            msg.end(new_state);
+        }
 
         let sent = state
             .receipts
@@ -944,7 +1087,14 @@ fn check_session_rules(
         {
             return Some(nack(CommandStatus::ESME_RINVCMDID));
         }
-        (Pdu::SubmitSm(_) | Pdu::DataSm(_), Some(kind)) if kind.can_submit() => return None,
+        (
+            Pdu::SubmitSm(_)
+            | Pdu::DataSm(_)
+            | Pdu::QuerySm(_)
+            | Pdu::CancelSm(_)
+            | Pdu::ReplaceSm(_),
+            Some(kind),
+        ) if kind.can_submit() => return None,
         (pdu, Some(kind)) if pdu.command_id().is_broadcast_request() && kind.can_submit() => {
             return None;
         }
@@ -994,6 +1144,26 @@ fn accept(
             message_id: s.record(conn_id, data.into(), true),
             tlvs: vec![],
         }),
+        Pdu::QuerySm(ref q) => {
+            let source = (q.source_addr_ton, q.source_addr_npi, &*q.source_addr);
+            match s.find_message(conn_id, &q.message_id, source) {
+                Some(message) => Pdu::QuerySmResp(message.status()),
+                None => return refusal(&pdu, CommandStatus::ESME_RQUERYFAIL),
+            }
+        }
+        Pdu::CancelSm(ref c) => {
+            if !s.cancel_messages(conn_id, c) {
+                return refusal(&pdu, CommandStatus::ESME_RCANCELFAIL);
+            }
+            Pdu::CancelSmResp(HeaderOnlyBody)
+        }
+        Pdu::ReplaceSm(replace) => {
+            let response = Pdu::ReplaceSmResp(HeaderOnlyBody);
+            if !s.replace_message(conn_id, replace) {
+                return (response, CommandStatus::ESME_RREPLACEFAIL);
+            }
+            response
+        }
         Pdu::BroadcastSm(ref broadcast) if misses_a_tlv(broadcast) => {
             return refusal(&pdu, CommandStatus::ESME_RMISSINGOPTPARAM);
         }
@@ -1065,21 +1235,17 @@ fn bind_resp(version: SmppVersion) -> BindResp {
 }
 
 /// The receipt of a `data_sm`, from the one that a `submit_sm` would get.
-fn data_sm_receipt(message_id: &str, deliver: SubmitSm) -> DataSm {
+fn data_sm_receipt(message_id: &str, state: &MessageState, deliver: SubmitSm) -> DataSm {
+    let mut tlvs = vec![Tlv::receipted_message_id(message_id)];
+    tlvs.extend(Tlv::message_state(state));
+    tlvs.push(Tlv::message_payload(deliver.short_message));
     DataSm {
         source_addr_ton: deliver.source_addr_ton,
         source_addr_npi: deliver.source_addr_npi,
         dest_addr_ton: deliver.dest_addr_ton,
         dest_addr_npi: deliver.dest_addr_npi,
         esm_class: deliver.esm_class,
-        tlvs: vec![
-            Tlv::receipted_message_id(message_id),
-            Tlv {
-                tag: Tlv::MESSAGE_STATE,
-                value: vec![2], // DELIVERED (§5.2.28)
-            },
-            Tlv::message_payload(deliver.short_message),
-        ],
+        tlvs,
         ..DataSm::new(deliver.source_addr, deliver.destination_addr, "")
     }
 }
@@ -1127,6 +1293,9 @@ fn refusal(request: &Pdu, status: CommandStatus) -> (Pdu, CommandStatus) {
         Pdu::BindTransceiver(_) => Pdu::BindTransceiverResp(bind_resp),
         Pdu::SubmitSm(_) => Pdu::SubmitSmResp(SubmitSmResp::default()),
         Pdu::DataSm(_) => Pdu::DataSmResp(DataSmResp::default()),
+        Pdu::QuerySm(_) => Pdu::QuerySmResp(QuerySmResp::default()),
+        Pdu::CancelSm(_) => Pdu::CancelSmResp(HeaderOnlyBody),
+        Pdu::ReplaceSm(_) => Pdu::ReplaceSmResp(HeaderOnlyBody),
         Pdu::BroadcastSm(_) => Pdu::BroadcastSmResp(BroadcastSmResp::default()),
         Pdu::QueryBroadcastSm(_) => Pdu::QueryBroadcastSmResp(QueryBroadcastSmResp::default()),
         Pdu::CancelBroadcastSm(_) => Pdu::CancelBroadcastSmResp(HeaderOnlyBody),

@@ -10,7 +10,8 @@
 //! ```
 //!
 //! Each rule is a [`MockRule`] of the `testkit` feature:
-//! - `on`: `bind`, `submit_sm`, `data_sm`, `broadcast_sm`, `enquire_link` or `unbind`.
+//! - `on`: `bind`, `submit_sm`, `data_sm`, `query_sm`, `cancel_sm`, `replace_sm`,
+//!   `broadcast_sm`, `enquire_link` or `unbind`.
 //! - `nth` or `first`: only the nth request, or the first ones. Default: all.
 //! - `delay_ms`: wait before the answer. Default: 0.
 //! - `answer`: a `command_status` (`"ESME_RTHROTTLED"`, `"0x58"` or `88`),
@@ -51,6 +52,9 @@ enum Request {
     Bind,
     SubmitSm,
     DataSm,
+    QuerySm,
+    CancelSm,
+    ReplaceSm,
     BroadcastSm,
     EnquireLink,
     Unbind,
@@ -145,6 +149,9 @@ impl Script {
                 Request::Bind => smsc.on_bind(),
                 Request::SubmitSm => smsc.on_submit(),
                 Request::DataSm => smsc.on_submit_data(),
+                Request::QuerySm => smsc.on_query(),
+                Request::CancelSm => smsc.on_cancel(),
+                Request::ReplaceSm => smsc.on_replace(),
                 Request::BroadcastSm => smsc.on_broadcast(),
                 Request::EnquireLink => smsc.on_enquire_link(),
                 Request::Unbind => smsc.on_unbind(),
@@ -169,7 +176,7 @@ impl Script {
 mod tests {
     use super::*;
     use smppkit::client::{Client, ClientError, Session};
-    use smppkit::codec::{DataSm, SubmitSm};
+    use smppkit::codec::{CancelSm, DataSm, QuerySm, ReplaceSm, SubmitSm};
     use std::time::Instant;
 
     fn answer(json: &str) -> Result<Answer, String> {
@@ -325,5 +332,27 @@ mod tests {
             session.submit_data(DataSm::new("1", "2", "hi")).await,
             Err(ClientError::Rejected(CommandStatus::ESME_RTHROTTLED))
         ));
+    }
+
+    #[tokio::test]
+    async fn message_request_rules() {
+        let script = r#"{ "rules": [
+            { "on": "query_sm", "answer": 1 },
+            { "on": "cancel_sm", "answer": 2 },
+            { "on": "replace_sm", "answer": 3 }
+        ] }"#;
+        let smsc = MockSmsc::start().await;
+        Script::parse(script).unwrap().apply(&smsc);
+        let session = bind(&smsc).await.unwrap();
+        for (result, expected) in [
+            (session.query(QuerySm::default()).await.map(drop), 1),
+            (session.cancel(CancelSm::default()).await, 2),
+            (session.replace(ReplaceSm::default()).await, 3),
+        ] {
+            let Err(ClientError::Rejected(CommandStatus(status))) = result else {
+                panic!("{result:?}");
+            };
+            assert_eq!(status, expected);
+        }
     }
 }

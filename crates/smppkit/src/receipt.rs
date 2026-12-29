@@ -160,6 +160,29 @@ impl MessageState {
 }
 
 impl QuerySmResp {
+    /// The answer to a `query_sm`, for an SMSC. Set `final_date` too if the state is
+    /// final.
+    ///
+    /// A [`MessageState::Other`] that is not a number becomes [`MessageState::Unknown`].
+    ///
+    /// ```
+    /// use std::time::SystemTime;
+    /// use smppkit::codec::QuerySmResp;
+    /// use smppkit::receipt::{MessageState, format_absolute_time};
+    ///
+    /// let mut resp = QuerySmResp::new("42", &MessageState::Delivered);
+    /// resp.final_date = format_absolute_time(SystemTime::now());
+    /// assert_eq!(resp.state(), MessageState::Delivered);
+    /// ```
+    pub fn new(message_id: impl Into<String>, state: &MessageState) -> Self {
+        const UNKNOWN: u8 = 7;
+        Self {
+            message_id: message_id.into(),
+            message_state: state.code().unwrap_or(UNKNOWN),
+            ..Self::default()
+        }
+    }
+
     /// State of the message: `message_state` as a [`MessageState`].
     pub fn state(&self) -> MessageState {
         MessageState::from_code(self.message_state)
@@ -401,6 +424,14 @@ pub fn format_date(time: SystemTime) -> String {
     format!("{:02}{month:02}{day:02}{hour:02}{minute:02}", year % 100)
 }
 
+/// Formats a time as `YYMMDDhhmmss000+`, the absolute time of SMPP in UTC (§7.1.1): for
+/// `final_date`, `schedule_delivery_time` and `validity_period`.
+pub fn format_absolute_time(time: SystemTime) -> String {
+    let secs = time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    // Tenths of a second, then the offset from UTC.
+    format!("{}{:02}000+", format_date(time), secs % 60)
+}
+
 /// Parses what can be; `message_id` is empty when missing.
 fn parse_fields(bytes: &[u8]) -> DeliveryReceipt {
     // `text` runs to the end: whatever it contains is not a field. It may be in
@@ -489,6 +520,14 @@ mod tests {
                 format_date(UNIX_EPOCH + Duration::from_secs(secs)),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn absolute_times() {
+        for (secs, expected) in [(0, "700101000000000+"), (1_798_761_599, "261231235959000+")] {
+            let time = UNIX_EPOCH + Duration::from_secs(secs);
+            assert_eq!(format_absolute_time(time), expected);
         }
     }
 }
