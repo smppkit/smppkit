@@ -7,7 +7,7 @@ mod common;
 use common::{check_optional_tlv, check_text_limit, check_trailing_bytes, check_wire, with_body};
 use smppkit::codec::{
     CancelSm, CommandStatus, EncodeError, HeaderOnlyBody, Pdu, QuerySm, QuerySmResp,
-    RegisteredDelivery, ReplaceSm,
+    RegisteredDelivery, ReplaceSm, SubmitSm, Tlv,
 };
 use smppkit::receipt::MessageState;
 
@@ -251,5 +251,72 @@ fn replace_limits() {
             text(actual).encode(1, &mut Vec::new()),
             Err(EncodeError::MessageTooLong { actual })
         );
+    }
+}
+
+/// The SMSC compares the addresses, TON and NPI included.
+#[test]
+fn requests_about_a_message() {
+    let message = SubmitSm::new("123", "456", "old")
+        .source_ton_npi(1, 2)
+        .dest_ton_npi(3, 4)
+        .service_type("VMA")
+        .registered_delivery(RegisteredDelivery::RECEIPT);
+    assert_eq!(
+        QuerySm::for_message("78", &message),
+        QuerySm {
+            message_id: "78".into(),
+            source_addr_ton: 1,
+            source_addr_npi: 2,
+            source_addr: "123".into(),
+        }
+    );
+    assert_eq!(
+        CancelSm::for_message("78", &message),
+        CancelSm {
+            service_type: "VMA".into(),
+            message_id: "78".into(),
+            source_addr_ton: 1,
+            source_addr_npi: 2,
+            source_addr: "123".into(),
+            dest_addr_ton: 3,
+            dest_addr_npi: 4,
+            destination_addr: "456".into(),
+        }
+    );
+    let replace = ReplaceSm::for_message("78", &message, "new");
+    assert_eq!(
+        replace,
+        ReplaceSm {
+            message_id: "78".into(),
+            source_addr_ton: 1,
+            source_addr_npi: 2,
+            source_addr: "123".into(),
+            registered_delivery: RegisteredDelivery::RECEIPT,
+            short_message: b"new".to_vec(),
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn content_of_a_replacement() {
+    let mut replace = ReplaceSm::default();
+    assert_eq!(replace.content(), b"");
+    replace.tlvs.push(Tlv::message_payload("long"));
+    assert_eq!(replace.content(), b"long");
+    replace.short_message = b"short".to_vec();
+    assert_eq!(replace.content(), b"short");
+}
+
+#[test]
+fn query_response_of_a_state() {
+    for (state, code) in [
+        (MessageState::Scheduled, 0),
+        (MessageState::Deleted, 4),
+        (MessageState::Other("42".into()), 42),
+        (MessageState::Other("BUFFRED".into()), 7),
+    ] {
+        assert_eq!(QuerySmResp::new("1", &state).message_state, code);
     }
 }
