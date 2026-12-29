@@ -14,7 +14,8 @@ use super::{
 };
 use crate::codec::{
     BindResp, BroadcastSmResp, CommandId, CommandStatus, DataSmResp, DecodeError, EncodeError,
-    Header, HeaderOnlyBody, Pdu, QueryBroadcastSmResp, QuerySmResp, SmppVersion, SubmitSmResp, Tlv,
+    Header, HeaderOnlyBody, Pdu, QueryBroadcastSmResp, QuerySmResp, SmppVersion, SubmitMultiResp,
+    SubmitSmResp, Tlv,
 };
 use crate::receipt::MessageState;
 use crate::session::{Incoming, Link, LinkSettings, encode_pdu, read_pdu};
@@ -297,6 +298,18 @@ impl<H: Handler> Connection<H> {
                         Ok(message_response(CommandId::DataSm, message_id))
                     });
                 }
+                Pdu::SubmitMulti(message) => {
+                    let (handler, session) = (Arc::clone(&self.handler), self.session.clone());
+                    // At most 255: it is one byte in the PDU. One without destinations
+                    // still counts.
+                    let messages = u8::try_from(message.destinations.len()).unwrap_or(u8::MAX);
+                    let messages = u32::from(messages.max(1));
+                    self.run_messages(CommandId::SubmitMulti, seq, messages, async move {
+                        let response = handler.submit_multi(&session, message).await?;
+                        let response = multi_for_version(response, session.version());
+                        Ok(Pdu::SubmitMultiResp(response))
+                    });
+                }
                 Pdu::QuerySm(query) => {
                     let (handler, session) = (Arc::clone(&self.handler), self.session.clone());
                     self.run(CommandId::QuerySm, seq, async move {
@@ -373,12 +386,6 @@ impl<H: Handler> Connection<H> {
     where
         F: Future<Output = Result<Pdu, CommandStatus>> + Send + 'static,
     {
-        if !self.session.bind_type().can_submit() {
-            return self.refuse(command, seq, CommandStatus::ESME_RINVBNDSTS);
-        }
-        let Ok(permit) = Arc::clone(&self.in_progress).try_acquire_owned() else {
-            return self.refuse(command, seq, CommandStatus::ESME_RTHROTTLED);
-        };
         // The limit is on new messages.
         let is_message = !matches!(
             command,
@@ -388,7 +395,21 @@ impl<H: Handler> Connection<H> {
                 | CommandId::QueryBroadcastSm
                 | CommandId::CancelBroadcastSm
         );
-        if is_message && !self.slot.throttle.allow(time::Instant::now()) {
+        self.run_messages(command, seq, u32::from(is_message), response);
+    }
+
+    /// Same, for a request that counts as this number of messages in the rate limit.
+    fn run_messages<F>(&self, command: CommandId, seq: u32, messages: u32, response: F)
+    where
+        F: Future<Output = Result<Pdu, CommandStatus>> + Send + 'static,
+    {
+        if !self.session.bind_type().can_submit() {
+            return self.refuse(command, seq, CommandStatus::ESME_RINVBNDSTS);
+        }
+        let Ok(permit) = Arc::clone(&self.in_progress).try_acquire_owned() else {
+            return self.refuse(command, seq, CommandStatus::ESME_RTHROTTLED);
+        };
+        if messages > 0 && !self.slot.throttle.allow(time::Instant::now(), messages) {
             return self.refuse(command, seq, CommandStatus::ESME_RTHROTTLED);
         }
         let answer = Answer {
@@ -544,6 +565,18 @@ fn for_version(response: QuerySmResp, version: SmppVersion) -> QuerySmResp {
     }
 }
 
+/// The response to a `submit_multi`, as the ESME can understand it.
+fn multi_for_version(mut response: SubmitMultiResp, version: SmppVersion) -> SubmitMultiResp {
+    if version < SmppVersion::V5_0 {
+        response.tlvs.clear();
+    }
+    for sme in &mut response.unsuccessful {
+        let status = sme.error_status_code;
+        sme.error_status_code = error(status, version, CommandStatus::ESME_RSUBMITFAIL);
+    }
+    response
+}
+
 /// Refuses a request with its own response, or with a `generic_nack` for a command
 /// that this server does not handle (§4.3). `None` if it expects no response.
 fn refuse(command: CommandId, status: CommandStatus) -> Option<(Pdu, CommandStatus)> {
@@ -558,6 +591,7 @@ fn refuse(command: CommandId, status: CommandStatus) -> Option<(Pdu, CommandStat
         CommandId::SubmitSm | CommandId::DataSm | CommandId::BroadcastSm => {
             message_response(command, String::new())
         }
+        CommandId::SubmitMulti => Pdu::SubmitMultiResp(SubmitMultiResp::default()),
         CommandId::QuerySm => Pdu::QuerySmResp(QuerySmResp::default()),
         CommandId::CancelSm => Pdu::CancelSmResp(HeaderOnlyBody),
         CommandId::ReplaceSm => Pdu::ReplaceSmResp(HeaderOnlyBody),

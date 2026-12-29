@@ -37,7 +37,7 @@
 mod receipts;
 mod script;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -53,8 +53,9 @@ use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
 use crate::codec::{
     BindResp, BroadcastSm, BroadcastSmResp, CancelBroadcastSm, CancelSm, CommandStatus, DataCoding,
-    DataSm, DataSmResp, DecodeError, EncodeError, EsmClass, HeaderOnlyBody, MAX_PDU_LEN, Pdu,
-    QueryBroadcastSmResp, QuerySmResp, ReplaceSm, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
+    DataSm, DataSmResp, DecodeError, Destination, EncodeError, EsmClass, HeaderOnlyBody,
+    MAX_PDU_LEN, Pdu, QueryBroadcastSmResp, QuerySmResp, ReplaceSm, SmppVersion, SubmitMulti,
+    SubmitMultiResp, SubmitSm, SubmitSmResp, Tlv,
 };
 use crate::privacy::mask_receipt_text;
 use crate::receipt::{DeliveryReceipt, MessageState, format_absolute_time, format_date};
@@ -66,10 +67,12 @@ use script::{Action, Script};
 
 // ── public types ──────────────────────────────────────────────────────────────
 
-/// A message recorded by the mock SMSC, from a `submit_sm` or a `data_sm`.
+/// A message recorded by the mock SMSC, from a `submit_sm` or a `data_sm`, or for one
+/// destination of a `submit_multi`.
 #[derive(Debug, Clone)]
 pub struct SubmittedMessage {
-    /// SMSC-assigned message identifier, given in the response.
+    /// SMSC-assigned message identifier, given in the response. The same one for all
+    /// the destinations of a `submit_multi`.
     pub message_id: String,
     /// Whether it came in a `data_sm`. Its receipt is then a `data_sm` too.
     pub data_sm: bool,
@@ -87,8 +90,11 @@ pub struct SubmittedMessage {
     pub dest_addr_ton: u8,
     /// NPI of the destination address (§5.2.6).
     pub dest_addr_npi: u8,
-    /// Destination address.
+    /// Destination address, or the name of a distribution list.
     pub destination_addr: String,
+    /// Whether `destination_addr` is the name of a distribution list, in a
+    /// `submit_multi`.
+    pub distribution_list: bool,
     /// `esm_class` of the message. With [`EsmClass::UDHI`],
     /// `short_message` starts with a user data header.
     pub esm_class: EsmClass,
@@ -146,6 +152,37 @@ impl SubmittedMessage {
     fn end(&mut self, state: MessageState) {
         self.state = state;
         self.final_date = format_absolute_time(SystemTime::now());
+    }
+
+    /// The receipt to send now: the message is delivered, unless it ended before.
+    fn receipt(&self, mask_text: bool) -> Result<Pdu, EncodeError> {
+        let state = if self.is_pending() {
+            MessageState::Delivered
+        } else {
+            self.state.clone()
+        };
+        let mut text = DeliveryReceipt {
+            submit_date: Some(self.submit_date.clone()),
+            done_date: Some(format_date(SystemTime::now())),
+            // The first 20 bytes of the message (Appendix B).
+            text: Some(self.short_message.iter().take(20).copied().collect()),
+            ..DeliveryReceipt::new(&self.message_id, state.clone())
+        }
+        .to_text();
+        if mask_text {
+            text = mask_receipt_text(&text);
+        }
+        let mut deliver = SubmitSm::new(&self.destination_addr, &self.source_addr, text)
+            .source_ton_npi(self.dest_addr_ton, self.dest_addr_npi)
+            .dest_ton_npi(self.source_addr_ton, self.source_addr_npi);
+        deliver.esm_class = EsmClass::DELIVERY_RECEIPT;
+        let receipt = if self.data_sm {
+            Pdu::DataSm(data_sm_receipt(&self.message_id, &state, deliver))
+        } else {
+            Pdu::DeliverSm(deliver)
+        };
+        receipt.encode(1, CommandStatus::ESME_ROK, &mut Vec::new())?;
+        Ok(receipt)
     }
 
     /// The answer to a `query_sm`.
@@ -382,6 +419,8 @@ struct MockState {
     submitted: Vec<SubmittedMessage>,
     broadcasts: Vec<SubmittedBroadcast>,
     congestion: Option<u8>,
+    /// By phone number, see [`MockSmsc::refuse_destination`].
+    refused: HashMap<String, CommandStatus>,
     next_message_id: u32,
     receipts: ReceiptQueue,
     /// Active sessions keyed by connection ID. Multiple connections may be
@@ -499,17 +538,17 @@ impl MockState {
     }
 
     /// The message that a request names, if the same ESME sent it, from the same source
-    /// address.
-    fn find_message(
-        &mut self,
+    /// address. Several ones for a `submit_multi`: one per destination.
+    fn find_messages<'a>(
+        &'a mut self,
         conn_id: u64,
-        message_id: &str,
-        source: (u8, u8, &str),
-    ) -> Option<&mut SubmittedMessage> {
+        message_id: &'a str,
+        source: (u8, u8, &'a str),
+    ) -> impl Iterator<Item = &'a mut SubmittedMessage> {
         let system_id = self.system_id_of(conn_id);
-        self.submitted
-            .iter_mut()
-            .find(|m| m.system_id == system_id && m.message_id == message_id && m.is_from(source))
+        self.submitted.iter_mut().filter(move |m| {
+            m.message_id == message_id && m.system_id == system_id && m.is_from(source)
+        })
     }
 
     /// Cancels the messages that a request is about. `false` if there is none.
@@ -520,11 +559,12 @@ impl MockState {
                 cancel.source_addr_npi,
                 &*cancel.source_addr,
             );
-            return self
-                .find_message(conn_id, &cancel.message_id, source)
+            let count = self
+                .find_messages(conn_id, &cancel.message_id, source)
                 .filter(|m| m.is_pending())
                 .map(|m| m.end(MessageState::Deleted))
-                .is_some();
+                .count();
+            return count > 0;
         }
         let system_id = self.system_id_of(conn_id);
         let mut any = false;
@@ -551,25 +591,74 @@ impl MockState {
             replace.source_addr_npi,
             &*replace.source_addr,
         );
-        self.find_message(conn_id, &replace.message_id, source)
+        let count = self
+            .find_messages(conn_id, &replace.message_id, source)
             .filter(|m| m.is_pending())
             .map(|m| {
-                m.replaced
-                    .push(std::mem::replace(&mut m.short_message, content))
+                let old = std::mem::replace(&mut m.short_message, content.clone());
+                m.replaced.push(old);
             })
-            .is_some()
+            .count();
+        count > 0
     }
 
     /// Records a message that is accepted, and returns its new `message_id`.
     fn record(&mut self, conn_id: u64, sm: SubmitSm, data_sm: bool) -> String {
-        let (message_id, system_id) = (self.next_message_id(conn_id), self.system_id_of(conn_id));
+        let message_id = self.next_message_id(conn_id);
+        self.add_message(conn_id, message_id.clone(), sm, data_sm, false);
+        message_id
+    }
+
+    /// Records a `submit_multi` for each destination that is not refused, and returns its
+    /// answer.
+    fn record_multi(
+        &mut self,
+        conn_id: u64,
+        multi: &SubmitMulti,
+    ) -> (SubmitMultiResp, CommandStatus) {
+        let (mut accepted, mut unsuccessful) = (Vec::new(), Vec::new());
+        for destination in &multi.destinations {
+            let refusal = match destination {
+                Destination::Address { addr, .. } => self.refused.get(addr),
+                Destination::DistributionList(_) => None,
+            };
+            match refusal.and_then(|&status| destination.refused(status)) {
+                Some(refused) => unsuccessful.push(refused),
+                None => accepted.push(destination),
+            }
+        }
+        let mut resp = SubmitMultiResp {
+            unsuccessful,
+            ..Default::default()
+        };
+        if accepted.is_empty() {
+            return (resp, CommandStatus::ESME_RSUBMITFAIL);
+        }
+        resp.message_id = self.next_message_id(conn_id);
+        for destination in accepted {
+            let is_list = matches!(destination, Destination::DistributionList(_));
+            let sm = multi.to_message(destination);
+            self.add_message(conn_id, resp.message_id.clone(), sm, false, is_list);
+        }
+        (resp, CommandStatus::ESME_ROK)
+    }
+
+    fn add_message(
+        &mut self,
+        conn_id: u64,
+        message_id: String,
+        sm: SubmitSm,
+        data_sm: bool,
+        distribution_list: bool,
+    ) {
+        let system_id = self.system_id_of(conn_id);
         let short_message = if data_sm {
             sm.content().to_vec()
         } else {
             sm.short_message
         };
         self.submitted.push(SubmittedMessage {
-            message_id: message_id.clone(),
+            message_id,
             data_sm,
             system_id,
             service_type: sm.service_type,
@@ -579,6 +668,7 @@ impl MockState {
             dest_addr_ton: sm.dest_addr_ton,
             dest_addr_npi: sm.dest_addr_npi,
             destination_addr: sm.destination_addr,
+            distribution_list,
             esm_class: sm.esm_class,
             data_coding: sm.data_coding,
             short_message,
@@ -587,7 +677,6 @@ impl MockState {
             final_date: String::new(),
             submit_date: format_date(SystemTime::now()),
         });
-        message_id
     }
 
     fn end_session(&mut self, conn_id: u64) {
@@ -603,7 +692,7 @@ impl MockState {
 ///
 /// Accepts `bind_transmitter`, `bind_receiver`, and `bind_transceiver` and
 /// enforces SMPP 3.4 session rules (§2.1):
-/// - TX sessions send messages (`submit_sm`, `data_sm`, and in SMPP 5.0
+/// - TX sessions send messages (`submit_sm`, `submit_multi`, `data_sm`, and in SMPP 5.0
 ///   `broadcast_sm`) but receive nothing.
 /// - RX sessions receive receipts (`deliver_sm`, `data_sm`) but may not send
 ///   messages.
@@ -688,6 +777,7 @@ impl MockSmsc {
             submitted: Vec::new(),
             broadcasts: Vec::new(),
             congestion: None,
+            refused: HashMap::new(),
             next_message_id: 1,
             receipts: ReceiptQueue::default(),
             sessions: BTreeMap::new(),
@@ -740,6 +830,11 @@ impl MockSmsc {
     /// the same source address. A cancellation without a `message_id` is for all the
     /// messages between its two addresses. When there is nothing to act on, the answer is
     /// `ESME_RQUERYFAIL`, `ESME_RCANCELFAIL` or `ESME_RREPLACEFAIL`.
+    ///
+    /// A `submit_multi` gives one message per destination, all with the same `message_id`.
+    /// A receipt, a cancellation or a replacement is for all of them, and a query gives the
+    /// state of the first one. The mock does not know the members of a distribution list:
+    /// it is one message, with the name of the list.
     pub fn submitted(&self) -> Vec<SubmittedMessage> {
         self.state.lock().unwrap().submitted.clone()
     }
@@ -763,6 +858,43 @@ impl MockSmsc {
         self.state.lock().unwrap().broadcasts.clone()
     }
 
+    /// Refuses the next messages to this phone number with this status, or accepts them
+    /// again with [`CommandStatus::ESME_ROK`].
+    ///
+    /// In a `submit_multi`, only this destination is refused: it is in the `unsuccessful`
+    /// list of the response. If all of them are, the answer is `ESME_RSUBMITFAIL`.
+    ///
+    #[cfg_attr(feature = "client", doc = "```")]
+    #[cfg_attr(not(feature = "client"), doc = "```ignore")]
+    /// use smppkit::client::Client;
+    /// use smppkit::codec::{CommandStatus, SubmitMulti, SubmitSm};
+    /// use smppkit::testkit::MockSmsc;
+    ///
+    /// # #[tokio::main] async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let smsc = MockSmsc::start().await;
+    /// smsc.refuse_destination("33600000001", CommandStatus::ESME_RINVDSTADR);
+    ///
+    /// let session = Client::connect(smsc.addr())
+    ///     .await?
+    ///     .bind_transceiver("esme", "secret")
+    ///     .await?;
+    /// let message = SubmitSm::new("12345", "", b"hi");
+    /// let multi = SubmitMulti::from_message(message, ["33600000000", "33600000001"]);
+    /// let resp = session.submit_multi(multi).await?;
+    /// assert_eq!(resp.unsuccessful[0].destination_addr, "33600000001");
+    /// assert_eq!(smsc.submitted().len(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn refuse_destination(&self, number: impl Into<String>, status: CommandStatus) {
+        let refused = &mut self.state.lock().unwrap().refused;
+        if status.is_ok() {
+            refused.remove(&number.into());
+        } else {
+            refused.insert(number.into(), status);
+        }
+    }
+
     /// Adds `congestion_state` to the next responses to messages, on SMPP 5.0
     /// sessions: from 0 (idle) to 100 (congested), see
     /// [`Tlv::congestion_state`]. `None`, the default, stops.
@@ -781,7 +913,8 @@ impl MockSmsc {
     }
 
     /// Sends a delivery receipt to the bound ESME for the given `message_id`: a
-    /// `deliver_sm` for a `submit_sm`, a `data_sm` for a `data_sm`.
+    /// `deliver_sm` for a `submit_sm`, a `data_sm` for a `data_sm`, a `deliver_sm` per
+    /// destination for a `submit_multi`.
     ///
     /// The message is then delivered (`DELIVRD`). If the ESME cancelled it, the receipt
     /// says so (`DELETED`).
@@ -805,58 +938,35 @@ impl MockSmsc {
     pub async fn deliver_receipt(&self, message_id: &str) -> Result<(), MockError> {
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
-        let msg = state
-            .submitted
-            .iter_mut()
-            .find(|m| m.message_id == message_id)
-            .ok_or(MockError::UnknownMessageId)?;
-
-        let new_state = if msg.is_pending() {
-            MessageState::Delivered
-        } else {
-            msg.state.clone()
+        let mask = state.mask_receipt_text;
+        let messages = || {
+            state
+                .submitted
+                .iter()
+                .filter(|m| m.message_id == message_id)
         };
-        let mut short_message = DeliveryReceipt {
-            submit_date: Some(msg.submit_date.clone()),
-            done_date: Some(format_date(SystemTime::now())),
-            // The first 20 bytes of the message (Appendix B).
-            text: Some(msg.short_message.iter().take(20).copied().collect()),
-            ..DeliveryReceipt::new(message_id, new_state.clone())
-        }
-        .to_text();
-        if state.mask_receipt_text {
-            short_message = mask_receipt_text(&short_message);
-        }
-
-        let system_id = msg.system_id.clone();
-        let mut deliver = SubmitSm::new(
-            msg.destination_addr.clone(),
-            msg.source_addr.clone(),
-            short_message,
-        )
-        .source_ton_npi(msg.dest_addr_ton, msg.dest_addr_npi)
-        .dest_ton_npi(msg.source_addr_ton, msg.source_addr_npi);
-        deliver.esm_class = EsmClass::DELIVERY_RECEIPT;
-        let receipt = if msg.data_sm {
-            Pdu::DataSm(data_sm_receipt(message_id, &new_state, deliver))
-        } else {
-            Pdu::DeliverSm(deliver)
-        };
-        receipt
-            .encode(1, CommandStatus::ESME_ROK, &mut Vec::new())
+        let receipts = messages()
+            .map(|m| Ok((m.system_id.clone(), m.receipt(mask)?)))
+            .collect::<Result<Vec<_>, _>>()
             .map_err(MockError::InvalidReceipt)?;
-        if msg.is_pending() {
-            msg.end(new_state);
+        if receipts.is_empty() {
+            return Err(MockError::UnknownMessageId);
         }
-
-        let sent = state
-            .receipts
-            .push(system_id.clone(), receipt, &state.sessions);
-        if !sent {
-            state.emit(MockEvent::ReceiptQueued {
-                system_id,
-                message_id: message_id.to_owned(),
-            });
+        for message in &mut state.submitted {
+            if message.message_id == message_id && message.is_pending() {
+                message.end(MessageState::Delivered);
+            }
+        }
+        for (system_id, receipt) in receipts {
+            let sent = state
+                .receipts
+                .push(system_id.clone(), receipt, &state.sessions);
+            if !sent {
+                state.emit(MockEvent::ReceiptQueued {
+                    system_id,
+                    message_id: message_id.to_owned(),
+                });
+            }
         }
         Ok(())
     }
@@ -1090,6 +1200,7 @@ fn check_session_rules(
         (
             Pdu::SubmitSm(_)
             | Pdu::DataSm(_)
+            | Pdu::SubmitMulti(_)
             | Pdu::QuerySm(_)
             | Pdu::CancelSm(_)
             | Pdu::ReplaceSm(_),
@@ -1136,6 +1247,20 @@ fn accept(
             );
             resp
         }
+        Pdu::SubmitSm(SubmitSm {
+            ref destination_addr,
+            ..
+        })
+        | Pdu::DataSm(DataSm {
+            ref destination_addr,
+            ..
+        }) if s.refused.contains_key(destination_addr) => {
+            return refusal(&pdu, s.refused[destination_addr]);
+        }
+        Pdu::SubmitMulti(multi) => {
+            let (resp, status) = s.record_multi(conn_id, &multi);
+            return (Pdu::SubmitMultiResp(resp), status);
+        }
         Pdu::SubmitSm(sm) => Pdu::SubmitSmResp(SubmitSmResp {
             message_id: s.record(conn_id, sm, false),
             tlvs: vec![],
@@ -1146,8 +1271,9 @@ fn accept(
         }),
         Pdu::QuerySm(ref q) => {
             let source = (q.source_addr_ton, q.source_addr_npi, &*q.source_addr);
-            match s.find_message(conn_id, &q.message_id, source) {
-                Some(message) => Pdu::QuerySmResp(message.status()),
+            let found = s.find_messages(conn_id, &q.message_id, source).next();
+            match found.map(|message| message.status()) {
+                Some(status) => Pdu::QuerySmResp(status),
                 None => return refusal(&pdu, CommandStatus::ESME_RQUERYFAIL),
             }
         }
@@ -1293,6 +1419,7 @@ fn refusal(request: &Pdu, status: CommandStatus) -> (Pdu, CommandStatus) {
         Pdu::BindTransceiver(_) => Pdu::BindTransceiverResp(bind_resp),
         Pdu::SubmitSm(_) => Pdu::SubmitSmResp(SubmitSmResp::default()),
         Pdu::DataSm(_) => Pdu::DataSmResp(DataSmResp::default()),
+        Pdu::SubmitMulti(_) => Pdu::SubmitMultiResp(SubmitMultiResp::default()),
         Pdu::QuerySm(_) => Pdu::QuerySmResp(QuerySmResp::default()),
         Pdu::CancelSm(_) => Pdu::CancelSmResp(HeaderOnlyBody),
         Pdu::ReplaceSm(_) => Pdu::ReplaceSmResp(HeaderOnlyBody),

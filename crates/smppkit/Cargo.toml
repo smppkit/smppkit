@@ -55,6 +55,10 @@ name = "message_requests"
 required-features = ["client", "testkit"]
 
 [[test]]
+name = "submit_multi_requests"
+required-features = ["client", "testkit"]
+
+[[test]]
 name = "client"
 required-features = ["client", "testkit"]
 

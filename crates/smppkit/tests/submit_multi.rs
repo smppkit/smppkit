@@ -6,7 +6,7 @@ mod common;
 use common::{check_optional_tlv, check_text_limit, check_wire, with_body};
 use smppkit::codec::{
     CommandStatus, DataCoding, DecodeError, Destination, EncodeError, EsmClass, HEADER_LEN, Pdu,
-    RegisteredDelivery, SubmitMulti, SubmitMultiResp, Tlv, UnsuccessfulSme,
+    RegisteredDelivery, SubmitMulti, SubmitMultiResp, SubmitSm, Tlv, UnsuccessfulSme,
 };
 
 const OK: CommandStatus = CommandStatus::ESME_ROK;
@@ -265,4 +265,59 @@ fn short_message_limit() {
         text(255).encode(1, &mut Vec::new()),
         Err(EncodeError::MessageTooLong { actual: 255 })
     );
+}
+
+/// Every field goes from one PDU to the other.
+#[test]
+fn from_and_to_a_message() {
+    let message = SubmitSm {
+        service_type: "VMA".into(),
+        source_addr_ton: 1,
+        source_addr_npi: 2,
+        source_addr: "123".into(),
+        dest_addr_ton: 3,
+        dest_addr_npi: 4,
+        destination_addr: "456".into(),
+        esm_class: EsmClass(5),
+        protocol_id: 6,
+        priority_flag: 7,
+        schedule_delivery_time: "8".into(),
+        validity_period: "9".into(),
+        registered_delivery: RegisteredDelivery(10),
+        replace_if_present_flag: 0,
+        data_coding: DataCoding(11),
+        sm_default_msg_id: 12,
+        short_message: b"hi".to_vec(),
+        tlvs: vec![Tlv::message_payload("x")],
+    };
+    let multi = SubmitMulti::from_message(message.clone(), ["456"]);
+    let destination = Destination::Address {
+        ton: 3,
+        npi: 4,
+        addr: "456".into(),
+    };
+    assert_eq!(multi.destinations, std::slice::from_ref(&destination));
+    assert_eq!(multi.to_message(&destination), message);
+
+    // Reserved in `submit_multi`.
+    let replacing = SubmitSm {
+        replace_if_present_flag: 1,
+        ..message
+    };
+    let multi = SubmitMulti::from_message(replacing, ["456"]);
+    assert_eq!(multi.replace_if_present_flag, 0);
+
+    let status = CommandStatus::ESME_RINVDSTADR;
+    assert_eq!(
+        destination.refused(status),
+        Some(UnsuccessfulSme {
+            dest_addr_ton: 3,
+            dest_addr_npi: 4,
+            destination_addr: "456".into(),
+            error_status_code: status,
+        })
+    );
+    let list = Destination::DistributionList("staff".into());
+    assert_eq!(list.refused(status), None);
+    assert_eq!(multi.to_message(&list).destination_addr, "staff");
 }

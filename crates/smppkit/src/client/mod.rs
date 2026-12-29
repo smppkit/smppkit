@@ -104,7 +104,7 @@ use crate::codec::{
     BindBody, BroadcastSm, BroadcastSmResp, CancelBroadcastSm, CancelSm, CommandId, CommandStatus,
     DEFAULT_MAX_PDU_LEN, DataSm, DataSmResp, DecodeError, DeliverSmResp, DisplayTag, EncodeError,
     HeaderOnlyBody, MAX_PDU_LEN, Pdu, QueryBroadcastSm, QueryBroadcastSmResp, QuerySm, QuerySmResp,
-    ReplaceSm, SmppVersion, SubmitSm, SubmitSmResp,
+    ReplaceSm, SmppVersion, SubmitMulti, SubmitMultiResp, SubmitSm, SubmitSmResp,
 };
 use crate::session::{
     Incoming, Link, LinkSettings, RequestError, Response, WriteQueue, encode_pdu, read_pdu,
@@ -367,7 +367,8 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
 
     /// Limit how many messages [`Session::submit`], [`Session::submit_data`] and the
     /// broadcast requests send per second, together. [`Session::query`],
-    /// [`Session::cancel`] and [`Session::replace`] count too. Default: no limit. 0 counts
+    /// [`Session::cancel`] and [`Session::replace`] count too, and
+    /// [`Session::submit_multi`] counts once per destination. Default: no limit. 0 counts
     /// as 1.
     ///
     /// Messages are spread evenly: with 50, one every 20 ms, and never a burst.
@@ -606,16 +607,24 @@ impl Shared {
     }
 
     async fn send_on(&self, link: &Link, pdu: &Pdu) -> Result<Response, RequestError> {
-        if let Pdu::SubmitSm(SubmitSm { tlvs, .. }) | Pdu::DataSm(DataSm { tlvs, .. }) = pdu {
+        if let Pdu::SubmitSm(SubmitSm { tlvs, .. })
+        | Pdu::DataSm(DataSm { tlvs, .. })
+        | Pdu::SubmitMulti(SubmitMulti { tlvs, .. }) = pdu
+        {
             link.check_tlvs(tlvs)?;
         }
+        let messages = match pdu {
+            // Too many of them: refused by the encoder, before anything is sent.
+            Pdu::SubmitMulti(m) => u8::try_from(m.destinations.len()).map_or(1, u32::from),
+            _ => 1,
+        };
         // The window first: a message that waits for it must not leave late, right
         // behind the next one.
         let _place = link.enter_window().await?;
         tokio::select! {
             biased;
             () = link.closed() => return Err(RequestError::NotSent),
-            () = self.pacer.wait() => {}
+            () = self.pacer.wait(messages) => {}
         }
         let response = link.request(pdu).await?;
         if response.1 == CommandStatus::ESME_RTHROTTLED {
@@ -749,6 +758,43 @@ impl Session {
         match self.send_message(Pdu::DataSm(data)).await? {
             (Pdu::DataSmResp(r), CommandStatus::ESME_ROK) => Ok(r),
             (Pdu::DataSmResp(_) | Pdu::GenericNack(_), status) => {
+                Err(ClientError::Rejected(status))
+            }
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Submit one message for several destinations (`submit_multi`, §4.5) and wait for
+    /// the response.
+    ///
+    /// **`Ok` does not mean that every destination was accepted**: check
+    /// [`SubmitMultiResp::unsuccessful`]. The others share one `message_id`.
+    ///
+    /// Same behaviour and same errors as [`Session::submit`]. It takes one place in the
+    /// window, but counts once per destination in [`Client::messages_per_second`]. Many
+    /// operators refuse this request: [`Session::submit`] works everywhere.
+    ///
+    /// The response can be longer than the request. With more than 148 destinations, raise
+    /// [`Client::max_pdu_len`], or a response that refuses them all may be lost.
+    ///
+    /// ```no_run
+    /// # use smppkit::client::{ClientError, Session};
+    /// use smppkit::codec::{SubmitMulti, SubmitSm};
+    ///
+    /// # async fn example(session: Session) -> Result<(), ClientError> {
+    /// let message = SubmitSm::new("12345", "", b"Hello").dest_ton_npi(1, 1);
+    /// let multi = SubmitMulti::from_message(message, ["33600000000", "33600000001"]);
+    /// let resp = session.submit_multi(multi).await?;
+    /// for refused in &resp.unsuccessful {
+    ///     eprintln!("{}: {}", refused.destination_addr, refused.error_status_code);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn submit_multi(&self, message: SubmitMulti) -> Result<SubmitMultiResp, ClientError> {
+        match self.send_message(Pdu::SubmitMulti(message)).await? {
+            (Pdu::SubmitMultiResp(r), CommandStatus::ESME_ROK) => Ok(r),
+            (Pdu::SubmitMultiResp(_) | Pdu::GenericNack(_), status) => {
                 Err(ClientError::Rejected(status))
             }
             _ => Err(ClientError::UnexpectedResponse),

@@ -8,8 +8,8 @@ use smppkit::codec::{
     AlertNotification, BindBody, BindResp, BroadcastArea, BroadcastContentType, BroadcastSm,
     BroadcastSmResp, CancelBroadcastSm, CancelSm, CommandId, CommandStatus, DataSm, DataSmResp,
     DeliverSmResp, Destination, EncodeError, Header, HeaderOnlyBody, Pdu, QueryBroadcastSm,
-    QueryBroadcastSmResp, QuerySm, QuerySmResp, ReplaceSm, SmppVersion, SubmitMulti, SubmitSm,
-    SubmitSmResp, Tlv,
+    QueryBroadcastSmResp, QuerySm, QuerySmResp, ReplaceSm, SmppVersion, SubmitMulti,
+    SubmitMultiResp, SubmitSm, SubmitSmResp, Tlv,
 };
 use smppkit::receipt::{DeliveryReceipt, MessageState};
 use smppkit::server::{
@@ -82,6 +82,28 @@ impl Handler for TestSmsc {
             .unwrap()
             .push((session.version(), message));
         result
+    }
+
+    /// Refuses the numbers that start with 9.
+    async fn submit_multi(
+        &self,
+        _: &Session,
+        multi: SubmitMulti,
+    ) -> Result<SubmitMultiResp, CommandStatus> {
+        let refused = |d: &Destination| match d {
+            Destination::Address { addr, .. } if addr.starts_with('9') => {
+                d.refused(CommandStatus::ESME_RPROHIBITED)
+            }
+            _ => None,
+        };
+        match multi.short_message.as_slice() {
+            b"refuse" => Err(CommandStatus::ESME_RINVNUMDESTS),
+            _ => Ok(SubmitMultiResp {
+                message_id: "m1".into(),
+                unsuccessful: multi.destinations.iter().filter_map(refused).collect(),
+                tlvs: vec![Tlv::congestion_state(1)],
+            }),
+        }
     }
 
     /// The `message_id` says what to answer.
@@ -478,14 +500,9 @@ async fn other_pdus() {
         },
         body: vec![],
     };
-    let multi = Pdu::SubmitMulti(SubmitMulti {
-        destinations: vec![Destination::DistributionList("staff".into())],
-        ..Default::default()
-    });
-    for request in [multi, unknown(0x0000_0999)] {
-        esme.check(request, nack(), CommandStatus::ESME_RINVCMDID)
-            .await;
-    }
+    let request = unknown(0x0000_0999);
+    esme.check(request, nack(), CommandStatus::ESME_RINVCMDID)
+        .await;
 
     // No answer to these: the next response is the one of `enquire_link`.
     let alert = Pdu::AlertNotification(AlertNotification {
@@ -1237,6 +1254,86 @@ async fn both_ends_unbind() {
     assert_eq!(stopping.await.unwrap(), 0);
 }
 
+// ── submit_multi ──────────────────────────────────────────────────────────────
+
+fn submit_multi(text: &str, numbers: &[&str]) -> Pdu {
+    let message = SubmitSm::new("12345", "", text);
+    Pdu::SubmitMulti(SubmitMulti::from_message(message, numbers.iter().copied()))
+}
+
+fn no_multi_resp() -> Pdu {
+    Pdu::SubmitMultiResp(SubmitMultiResp::default())
+}
+
+/// The statuses and the TLVs of SMPP 5.0 only go to a 5.0 ESME.
+#[tokio::test]
+async fn submit_multi_requests() {
+    let server = start(|s| s).await;
+    let fail = CommandStatus::ESME_RSUBMITFAIL;
+    let prohibited = CommandStatus::ESME_RPROHIBITED;
+    for (version, status, tlvs) in [
+        (0x33, fail, vec![]),
+        (0x34, fail, vec![]),
+        (0x50, prohibited, vec![Tlv::congestion_state(1)]),
+    ] {
+        let mut esme = Esme::bound(&server, Pdu::BindTransmitter, version).await;
+        let nine = Destination::Address {
+            ton: 0,
+            npi: 0,
+            addr: "9".into(),
+        };
+        let resp = Pdu::SubmitMultiResp(SubmitMultiResp {
+            message_id: "m1".into(),
+            unsuccessful: nine.refused(status).into_iter().collect(),
+            tlvs,
+        });
+        esme.check(submit_multi("hi", &["1", "9"]), resp, OK).await;
+        let refused = CommandStatus::ESME_RINVNUMDESTS;
+        esme.check(submit_multi("refuse", &["1"]), no_multi_resp(), refused)
+            .await;
+    }
+    let mut esme = Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
+    let refused = CommandStatus::ESME_RINVBNDSTS;
+    esme.check(submit_multi("hi", &["1"]), no_multi_resp(), refused)
+        .await;
+}
+
+/// The longest response that fits in the default `max_pdu_len`, as documented.
+#[tokio::test]
+async fn long_submit_multi_response() {
+    let server = start(|s| s).await;
+    let mut esme = Esme::bound(&server, Pdu::BindTransmitter, 0x34).await;
+    let number = "9".repeat(20);
+    esme.send(&submit_multi("hi", &vec![&*number; 148]), 1)
+        .await;
+    let (Pdu::SubmitMultiResp(resp), _, OK) = esme.recv().await else {
+        panic!("refused");
+    };
+    assert_eq!(resp.unsuccessful.len(), 148);
+    let number = "9".repeat(11);
+    let request = submit_multi("hi", &vec![&*number; 254]);
+    esme.check(request, no_multi_resp(), CommandStatus::ESME_RSYSERR)
+        .await;
+    esme.check_alive().await;
+}
+
+#[tokio::test]
+async fn submit_multi_counts_each_destination() {
+    let server = start_limited(Limits::new().messages_per_second(2)).await;
+    let mut esme = Esme::bound(&server, Pdu::BindTransmitter, 0x34).await;
+    let resp = Pdu::SubmitMultiResp(SubmitMultiResp {
+        message_id: "m1".into(),
+        ..Default::default()
+    });
+    let request = submit_multi("hi", &["1", "2", "3"]);
+    esme.check(request.clone(), resp, OK).await;
+    // One message too many: 600 ms are enough for one, but not for two.
+    sleep(Duration::from_millis(600)).await;
+    let throttled = CommandStatus::ESME_RTHROTTLED;
+    esme.check(request, no_multi_resp(), throttled).await;
+    esme.check(submit("Hi"), submit_resp(""), throttled).await;
+}
+
 // ── query, cancel, replace ────────────────────────────────────────────────────
 
 fn query(message_id: &str) -> Pdu {
@@ -1495,6 +1592,7 @@ async fn other_requests_are_refused_by_default() {
     let mut esme = Esme::bound(&server, Pdu::BindTransmitter, 0x50).await;
     let unknown = CommandStatus::ESME_RINVCMDID;
     for (request, response) in [
+        (submit_multi("hi", &["1"]), no_multi_resp()),
         (query("1"), no_query_resp()),
         (cancel("1"), cancel_resp()),
         (replace("1"), replace_resp()),
