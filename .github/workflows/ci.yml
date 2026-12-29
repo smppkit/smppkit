@@ -27,6 +27,9 @@ jobs:
       # Only checks that the fuzz target builds. It runs in fuzz.yml.
       - run: cargo fmt --manifest-path fuzz/Cargo.toml --check
       - run: cargo clippy --manifest-path fuzz/Cargo.toml --locked
+      # Same for the benchmark, which is run by hand.
+      - run: cargo fmt --manifest-path bench/Cargo.toml --check
+      - run: cargo clippy --manifest-path bench/Cargo.toml --all-targets --locked
 
   # Each feature on its own. All of them together: job `check`.
   features:

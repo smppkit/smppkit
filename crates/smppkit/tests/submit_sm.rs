@@ -184,6 +184,29 @@ fn encode_rejects_message_too_long() {
     ));
 }
 
+/// Several PDUs can share a buffer: one that is invalid must not leave a part of
+/// itself after the others.
+#[test]
+fn encode_error_keeps_the_buffer() {
+    let mut out = SUBMIT_SM.to_vec();
+    let long = SubmitSm::new("1", "2", vec![0; 255]);
+    assert!(long.encode(1, &mut out).is_err());
+    assert!(long.encode_deliver_sm(1, &mut out).is_err());
+    let resp = SubmitSmResp {
+        message_id: "x".repeat(65),
+        tlvs: vec![],
+    };
+    assert!(resp.encode(1, CommandStatus::ESME_ROK, &mut out).is_err());
+    assert_eq!(out, SUBMIT_SM);
+
+    // The next one goes after what is already there.
+    let valid = SubmitSm::new("1", "2", b"hi");
+    valid.encode(1, &mut out).unwrap();
+    let mut alone = Vec::new();
+    valid.encode(1, &mut alone).unwrap();
+    assert_eq!(out, [&SUBMIT_SM[..], &alone].concat());
+}
+
 #[test]
 fn encode_accepts_message_max_len() {
     let pdu = SubmitSm {

@@ -14,6 +14,7 @@ smppkit is a simple, testable SMPP client for Rust (3.4 and 5.0), with a built-i
   - `tls` feature: rustls, for `client`, `server` and `testkit`. Turns none on.
 - `crates/smppkit-cli`: the `smppkit` binary (`mock`, `send`), not published.
 - `fuzz/`: the fuzz target of the decoder, outside the workspace. Run every week, see the README.
+- `bench/`: the benchmark against smpp34, outside the workspace too. Run by hand, see the README.
 
 ## Crate and features
 

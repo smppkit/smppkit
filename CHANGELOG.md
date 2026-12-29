@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Faster encoding of `submit_sm`, `deliver_sm` and message responses, and fewer system calls in the client and the server: PDUs that wait are written together, and the client reads through a buffer. No change of the API nor of the bytes on the wire. New benchmark in `bench/` (#118).
+
 ## 0.2.0 - 2026-12-28
 
 An SMSC server, SMPP 5.0, automatic reconnection, and typed fields. Some changes
