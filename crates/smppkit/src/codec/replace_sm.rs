@@ -2,9 +2,10 @@
 //! [`HeaderOnlyBody`](super::HeaderOnlyBody).
 
 use super::{
-    CommandId, CommandStatus, DecodeError, EncodeError, RegisteredDelivery, Tlv,
+    CommandId, CommandStatus, DecodeError, EncodeError, RegisteredDelivery, SubmitSm, Tlv,
     buf::{Reader, write_cstr, write_short_message, write_tlvs},
     header::write_pdu,
+    tlv,
 };
 
 /// `replace_sm` PDU body (§4.10.1): replaces the text of a message that is not
@@ -38,6 +39,40 @@ pub struct ReplaceSm {
 }
 
 impl ReplaceSm {
+    /// Replaces the content of `message`. `message_id` is the one of its response.
+    ///
+    /// Copies the source address, its TON and its NPI: an SMSC refuses the request if
+    /// they are not those of the message. Also copies `registered_delivery`, which the
+    /// request sets again: without it, the receipt would be lost.
+    ///
+    /// `short_message` must be in the encoding of the original, see
+    /// [`Encoding::from_data_coding`](crate::text::Encoding::from_data_coding), and
+    /// start with a user data header if the original has one.
+    pub fn for_message(
+        message_id: impl Into<String>,
+        message: &SubmitSm,
+        short_message: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self {
+            message_id: message_id.into(),
+            source_addr_ton: message.source_addr_ton,
+            source_addr_npi: message.source_addr_npi,
+            source_addr: message.source_addr.clone(),
+            registered_delivery: message.registered_delivery,
+            short_message: short_message.into(),
+            ..Self::default()
+        }
+    }
+
+    /// The new content: `short_message` or, when it is empty, the `message_payload` TLV
+    /// of SMPP 5.0.
+    pub fn content(&self) -> &[u8] {
+        match tlv::values(&self.tlvs, Tlv::MESSAGE_PAYLOAD).next() {
+            Some(payload) if self.short_message.is_empty() => payload,
+            _ => &self.short_message,
+        }
+    }
+
     /// Decodes the PDU body (the bytes after the 16-byte header). Never panics
     /// on untrusted input.
     pub fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {

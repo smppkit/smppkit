@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use smppkit::codec::{
     AlertNotification, BindBody, BindResp, BroadcastArea, BroadcastContentType, BroadcastSm,
-    BroadcastSmResp, CancelBroadcastSm, CommandId, CommandStatus, DataSm, DataSmResp,
-    DeliverSmResp, EncodeError, Header, HeaderOnlyBody, Pdu, QueryBroadcastSm,
-    QueryBroadcastSmResp, QuerySm, SmppVersion, SubmitSm, SubmitSmResp, Tlv,
+    BroadcastSmResp, CancelBroadcastSm, CancelSm, CommandId, CommandStatus, DataSm, DataSmResp,
+    DeliverSmResp, Destination, EncodeError, Header, HeaderOnlyBody, Pdu, QueryBroadcastSm,
+    QueryBroadcastSmResp, QuerySm, QuerySmResp, ReplaceSm, SmppVersion, SubmitMulti, SubmitSm,
+    SubmitSmResp, Tlv,
 };
 use smppkit::receipt::{DeliveryReceipt, MessageState};
 use smppkit::server::{
@@ -81,6 +82,39 @@ impl Handler for TestSmsc {
             .unwrap()
             .push((session.version(), message));
         result
+    }
+
+    /// The `message_id` says what to answer.
+    async fn query(&self, _: &Session, query: QuerySm) -> Result<QuerySmResp, CommandStatus> {
+        let state = match query.message_id.as_str() {
+            "refuse 5.0" => return Err(CommandStatus::ESME_RPROHIBITED),
+            "scheduled" => MessageState::Scheduled,
+            "skipped" => MessageState::Skipped,
+            "delivered" => MessageState::Delivered,
+            _ => return Err(CommandStatus::ESME_RINVMSGID),
+        };
+        Ok(QuerySmResp {
+            final_date: "261231235959000+".into(),
+            error_code: 3,
+            ..QuerySmResp::new(query.message_id, &state)
+        })
+    }
+
+    async fn cancel(&self, session: &Session, cancel: CancelSm) -> Result<(), CommandStatus> {
+        assert_eq!(session.system_id(), "esme");
+        match cancel.message_id.as_str() {
+            "1" => Ok(()),
+            "refuse 5.0" => Err(CommandStatus::ESME_RPROHIBITED),
+            _ => Err(CommandStatus::ESME_RINVMSGID),
+        }
+    }
+
+    async fn replace(&self, _: &Session, replace: ReplaceSm) -> Result<(), CommandStatus> {
+        match (replace.message_id.as_str(), replace.content()) {
+            ("1", b"new") => Ok(()),
+            ("refuse 5.0", _) => Err(CommandStatus::ESME_RPROHIBITED),
+            _ => Err(CommandStatus::ESME_RINVMSGID),
+        }
     }
 
     async fn broadcast(&self, _: &Session, message: BroadcastSm) -> Result<String, CommandStatus> {
@@ -435,12 +469,6 @@ async fn other_pdus() {
     let server = start(|s| s).await;
     let mut esme = Esme::bound(&server, Pdu::BindTransceiver, 0x34).await;
 
-    let query = Pdu::QuerySm(QuerySm {
-        message_id: "1".into(),
-        source_addr_ton: 0,
-        source_addr_npi: 0,
-        source_addr: String::new(),
-    });
     let unknown = |id| Pdu::Unknown {
         header: Header {
             command_length: 16,
@@ -450,7 +478,11 @@ async fn other_pdus() {
         },
         body: vec![],
     };
-    for request in [query, unknown(0x0000_0999)] {
+    let multi = Pdu::SubmitMulti(SubmitMulti {
+        destinations: vec![Destination::DistributionList("staff".into())],
+        ..Default::default()
+    });
+    for request in [multi, unknown(0x0000_0999)] {
         esme.check(request, nack(), CommandStatus::ESME_RINVCMDID)
             .await;
     }
@@ -1205,6 +1237,118 @@ async fn both_ends_unbind() {
     assert_eq!(stopping.await.unwrap(), 0);
 }
 
+// ── query, cancel, replace ────────────────────────────────────────────────────
+
+fn query(message_id: &str) -> Pdu {
+    Pdu::QuerySm(QuerySm {
+        message_id: message_id.into(),
+        ..Default::default()
+    })
+}
+
+fn query_resp(message_id: &str, state: &MessageState) -> Pdu {
+    Pdu::QuerySmResp(QuerySmResp {
+        final_date: "261231235959000+".into(),
+        error_code: 3,
+        ..QuerySmResp::new(message_id, state)
+    })
+}
+
+fn no_query_resp() -> Pdu {
+    Pdu::QuerySmResp(QuerySmResp::default())
+}
+
+fn cancel(message_id: &str) -> Pdu {
+    Pdu::CancelSm(CancelSm {
+        message_id: message_id.into(),
+        ..Default::default()
+    })
+}
+
+fn cancel_resp() -> Pdu {
+    Pdu::CancelSmResp(HeaderOnlyBody)
+}
+
+fn replace(message_id: &str) -> Pdu {
+    Pdu::ReplaceSm(ReplaceSm {
+        message_id: message_id.into(),
+        short_message: b"new".to_vec(),
+        ..Default::default()
+    })
+}
+
+fn replace_resp() -> Pdu {
+    Pdu::ReplaceSmResp(HeaderOnlyBody)
+}
+
+#[tokio::test]
+async fn message_requests() {
+    let server = start(|s| s).await;
+    let unknown = CommandStatus::ESME_RINVMSGID;
+    let delivered = query_resp("delivered", &MessageState::Delivered);
+    // They exist in every version.
+    for version in [0x33, 0x34, 0x50] {
+        let mut esme = Esme::bound(&server, Pdu::BindTransmitter, version).await;
+        for (request, response, status) in [
+            (query("delivered"), delivered.clone(), OK),
+            (query("9"), no_query_resp(), unknown),
+            (cancel("1"), cancel_resp(), OK),
+            (cancel("9"), cancel_resp(), unknown),
+            (replace("1"), replace_resp(), OK),
+            (replace("9"), replace_resp(), unknown),
+        ] {
+            esme.check(request, response, status).await;
+        }
+    }
+
+    let mut esme = Esme::bound(&server, Pdu::BindReceiver, 0x34).await;
+    let refused = CommandStatus::ESME_RINVBNDSTS;
+    for (request, response) in [
+        (query("delivered"), no_query_resp()),
+        (cancel("1"), cancel_resp()),
+        (replace("1"), replace_resp()),
+    ] {
+        esme.check(request, response, refused).await;
+    }
+}
+
+/// The states and the errors of SMPP 5.0 only go to a 5.0 ESME.
+#[tokio::test]
+async fn message_requests_before_50() {
+    use MessageState::{Enroute, Rejected, Scheduled, Skipped};
+    let server = start(|s| s).await;
+    let prohibited = CommandStatus::ESME_RPROHIBITED;
+    for (version, scheduled, skipped, statuses) in [
+        (0x50, Scheduled, Skipped, [prohibited; 3]),
+        (
+            0x34,
+            Enroute,
+            Rejected,
+            [
+                CommandStatus::ESME_RQUERYFAIL,
+                CommandStatus::ESME_RCANCELFAIL,
+                CommandStatus::ESME_RREPLACEFAIL,
+            ],
+        ),
+    ] {
+        let mut esme = Esme::bound(&server, Pdu::BindTransceiver, version).await;
+        for (id, state) in [("scheduled", scheduled), ("skipped", skipped)] {
+            esme.check(query(id), query_resp(id, &state), OK).await;
+        }
+        let id = "refuse 5.0";
+        for ((request, response), status) in [
+            (query(id), no_query_resp()),
+            (cancel(id), cancel_resp()),
+            (replace(id), replace_resp()),
+        ]
+        .into_iter()
+        .zip(statuses)
+        {
+            esme.check(request, response, status).await;
+        }
+    }
+}
+
 // ── SMPP 5.0 ──────────────────────────────────────────────────────────────────
 
 fn broadcast(text: &str) -> Pdu {
@@ -1335,9 +1479,9 @@ async fn no_broadcast_before_50() {
     }
 }
 
-/// An application that does not handle broadcasts.
+/// An application that only handles messages.
 #[tokio::test]
-async fn broadcast_is_refused_by_default() {
+async fn other_requests_are_refused_by_default() {
     struct Minimal;
     impl Handler for Minimal {
         async fn bind(&self, _: &BindRequest) -> Result<Limits, CommandStatus> {
@@ -1351,6 +1495,9 @@ async fn broadcast_is_refused_by_default() {
     let mut esme = Esme::bound(&server, Pdu::BindTransmitter, 0x50).await;
     let unknown = CommandStatus::ESME_RINVCMDID;
     for (request, response) in [
+        (query("1"), no_query_resp()),
+        (cancel("1"), cancel_resp()),
+        (replace("1"), replace_resp()),
         (broadcast("hi"), broadcast_resp("", vec![])),
         (query_broadcast("b1"), query_broadcast_resp("", vec![])),
         (cancel_broadcast("b1"), cancel_broadcast_resp()),
@@ -1415,7 +1562,7 @@ async fn statuses_of_50() {
     }
 }
 
-/// A query or a cancellation is not a message.
+/// Only a new message counts.
 #[tokio::test]
 async fn queries_do_not_count_in_the_rate() {
     let smsc = TestSmsc {
@@ -1427,6 +1574,10 @@ async fn queries_do_not_count_in_the_rate() {
     for _ in 0..3 {
         esme.check(cancel_broadcast("b1"), cancel_broadcast_resp(), OK)
             .await;
+        let delivered = query_resp("delivered", &MessageState::Delivered);
+        esme.check(query("delivered"), delivered, OK).await;
+        esme.check(cancel("1"), cancel_resp(), OK).await;
+        esme.check(replace("1"), replace_resp(), OK).await;
     }
     esme.check(broadcast("hi"), broadcast_resp("b1", vec![]), OK)
         .await;

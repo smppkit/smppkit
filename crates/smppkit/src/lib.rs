@@ -11,6 +11,10 @@
 )]
 //! | Send accents, emoji or long texts | [`text`], [`SubmitSm::split_text`](codec::SubmitSm::split_text) |
 //! | Join the parts of long incoming messages | [`reassembly`] |
+#![cfg_attr(
+    feature = "client",
+    doc = "| Follow, change or cancel a message | [`Session::query`](client::Session::query), [`Session::replace`](client::Session::replace), [`Session::cancel`](client::Session::cancel) |"
+)]
 //! | Know if a message was delivered | [`receipt`], [`SubmitSm::delivery_receipt`](codec::SubmitSm::delivery_receipt) |
 #![cfg_attr(
     all(feature = "client", feature = "tls"),

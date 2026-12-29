@@ -60,6 +60,22 @@ the bind: `.system_type("VMA").window(50)`.
 A PDU is limited to 4096 bytes, far above the size of an SMS. To exchange large
 `message_payload` TLVs, raise the limit: `.max_pdu_len(65_536)`.
 
+## Follow, change or cancel a message
+
+Keep the message and its `message_id`. While it is not delivered:
+
+```rust
+let id = session.submit(message.clone()).await?.message_id;
+
+let status = session.query(QuerySm::for_message(&id, &message)).await?;
+println!("{:?}", status.state());
+session.replace(ReplaceSm::for_message(&id, &message, "See you at 9")).await?;
+session.cancel(CancelSm::for_message(&id, &message)).await?;
+```
+
+Many operators refuse these requests. To know if a message was delivered, prefer
+receipts.
+
 ## Reconnection and rate limit
 
 `Client::reconnecting` connects and binds again when the connection is lost:
@@ -162,6 +178,9 @@ smsc.on_submit_data().reply(CommandStatus::ESME_RTHROTTLED); // data_sm
 smsc.on_enquire_link().no_reply();
 ```
 
+The mock follows each message: `smsc.submitted()[0].state` is `Enroute`, then `Delivered`
+after its receipt, or `Deleted` if your application cancelled it.
+
 By hand, with the command-line tool, in two terminals:
 
 ```sh
@@ -202,7 +221,7 @@ To replay failures with an application in any language, give the mock a script:
 }
 ```
 
-- `on`: `bind`, `submit_sm`, `data_sm`, `broadcast_sm`, `enquire_link` or `unbind`.
+- `on`: `bind`, `submit_sm`, `data_sm`, `query_sm`, `cancel_sm`, `replace_sm`, `broadcast_sm`, `enquire_link` or `unbind`.
 - `nth` or `first`: only the nth request, or the first ones. Without them, all requests. When several rules match, the last one wins.
 - `delay_ms`: how long to wait before the answer.
 - `answer`: a status by name, or by value for the others (`"0x58"` or `88`), `"none"`, or `"disconnect"`. Without it, the normal answer.
@@ -286,8 +305,7 @@ Reports from your SMSC are very welcome in the
 [issues](https://github.com/smppkit/smppkit/issues).
 
 The codec knows every PDU of SMPP 3.4 and 5.0. The client, the server and the mock
-SMSC handle `submit_sm`, `deliver_sm`, `data_sm` and the broadcast PDUs, but not
-`query_sm`, `cancel_sm`, `replace_sm` and `submit_multi` yet.
+SMSC handle all of them, except `submit_multi`, `outbind` and `alert_notification`.
 
 Minimum Rust version: 1.85.
 

@@ -14,8 +14,9 @@ use super::{
 };
 use crate::codec::{
     BindResp, BroadcastSmResp, CommandId, CommandStatus, DataSmResp, DecodeError, EncodeError,
-    Header, HeaderOnlyBody, Pdu, QueryBroadcastSmResp, SmppVersion, SubmitSmResp, Tlv,
+    Header, HeaderOnlyBody, Pdu, QueryBroadcastSmResp, QuerySmResp, SmppVersion, SubmitSmResp, Tlv,
 };
+use crate::receipt::MessageState;
 use crate::session::{Incoming, Link, LinkSettings, encode_pdu, read_pdu};
 
 /// How many PDUs can wait for an ESME that does not read them. Beyond, the server
@@ -296,6 +297,27 @@ impl<H: Handler> Connection<H> {
                         Ok(message_response(CommandId::DataSm, message_id))
                     });
                 }
+                Pdu::QuerySm(query) => {
+                    let (handler, session) = (Arc::clone(&self.handler), self.session.clone());
+                    self.run(CommandId::QuerySm, seq, async move {
+                        let response = handler.query(&session, query).await?;
+                        Ok(Pdu::QuerySmResp(for_version(response, session.version())))
+                    });
+                }
+                Pdu::CancelSm(cancel) => {
+                    let (handler, session) = (Arc::clone(&self.handler), self.session.clone());
+                    self.run(CommandId::CancelSm, seq, async move {
+                        handler.cancel(&session, cancel).await?;
+                        Ok(Pdu::CancelSmResp(HeaderOnlyBody))
+                    });
+                }
+                Pdu::ReplaceSm(replace) => {
+                    let (handler, session) = (Arc::clone(&self.handler), self.session.clone());
+                    self.run(CommandId::ReplaceSm, seq, async move {
+                        handler.replace(&session, replace).await?;
+                        Ok(Pdu::ReplaceSmResp(HeaderOnlyBody))
+                    });
+                }
                 // Older than SMPP 5.0: refused below, as an unknown command.
                 Pdu::BroadcastSm(message) if self.session.version().supports_broadcast() => {
                     let (handler, session) = (Arc::clone(&self.handler), self.session.clone());
@@ -357,10 +379,14 @@ impl<H: Handler> Connection<H> {
         let Ok(permit) = Arc::clone(&self.in_progress).try_acquire_owned() else {
             return self.refuse(command, seq, CommandStatus::ESME_RTHROTTLED);
         };
-        // The limit is on messages: a query or a cancellation is not one.
+        // The limit is on new messages.
         let is_message = !matches!(
             command,
-            CommandId::QueryBroadcastSm | CommandId::CancelBroadcastSm
+            CommandId::QuerySm
+                | CommandId::CancelSm
+                | CommandId::ReplaceSm
+                | CommandId::QueryBroadcastSm
+                | CommandId::CancelBroadcastSm
         );
         if is_message && !self.slot.throttle.allow(time::Instant::now()) {
             return self.refuse(command, seq, CommandStatus::ESME_RTHROTTLED);
@@ -470,7 +496,12 @@ impl Drop for Answer {
             Err(status) => error(
                 status,
                 self.session.version(),
-                CommandStatus::ESME_RSUBMITFAIL,
+                match self.command {
+                    CommandId::QuerySm => CommandStatus::ESME_RQUERYFAIL,
+                    CommandId::CancelSm => CommandStatus::ESME_RCANCELFAIL,
+                    CommandId::ReplaceSm => CommandStatus::ESME_RREPLACEFAIL,
+                    _ => CommandStatus::ESME_RSUBMITFAIL,
+                },
             ),
         };
         if let Some((response, status)) = refuse(self.command, status) {
@@ -499,6 +530,20 @@ fn message_response(command: CommandId, message_id: String) -> Pdu {
     }
 }
 
+/// The state of a message, as the ESME can understand it: two of them are new in SMPP 5.0.
+fn for_version(response: QuerySmResp, version: SmppVersion) -> QuerySmResp {
+    let state = match response.state() {
+        MessageState::Scheduled if version < SmppVersion::V5_0 => MessageState::Enroute,
+        MessageState::Skipped if version < SmppVersion::V5_0 => MessageState::Rejected,
+        _ => return response,
+    };
+    QuerySmResp {
+        final_date: response.final_date,
+        error_code: response.error_code,
+        ..QuerySmResp::new(response.message_id, &state)
+    }
+}
+
 /// Refuses a request with its own response, or with a `generic_nack` for a command
 /// that this server does not handle (§4.3). `None` if it expects no response.
 fn refuse(command: CommandId, status: CommandStatus) -> Option<(Pdu, CommandStatus)> {
@@ -513,6 +558,9 @@ fn refuse(command: CommandId, status: CommandStatus) -> Option<(Pdu, CommandStat
         CommandId::SubmitSm | CommandId::DataSm | CommandId::BroadcastSm => {
             message_response(command, String::new())
         }
+        CommandId::QuerySm => Pdu::QuerySmResp(QuerySmResp::default()),
+        CommandId::CancelSm => Pdu::CancelSmResp(HeaderOnlyBody),
+        CommandId::ReplaceSm => Pdu::ReplaceSmResp(HeaderOnlyBody),
         CommandId::QueryBroadcastSm => Pdu::QueryBroadcastSmResp(QueryBroadcastSmResp::default()),
         CommandId::CancelBroadcastSm => Pdu::CancelBroadcastSmResp(HeaderOnlyBody),
         CommandId::EnquireLink => Pdu::EnquireLinkResp(HeaderOnlyBody),
