@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Dependabot updates the dependencies and the GitHub Actions once a month (#127).
+- Tests: `time` 0.3.47 or later, for RUSTSEC-2026-0009. The library does not use it. Running the tests now needs Rust 1.88, using the library still 1.85 (#130).
 
 ## 0.3.0 - 2026-12-30
 

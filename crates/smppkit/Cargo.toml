@@ -34,6 +34,9 @@ rustls-native-certs = { version = "0.8", optional = true }
 [dev-dependencies]
 # Certificates for the TLS tests, generated at run time.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+# Not used here. rcgen accepts a `time` with RUSTSEC-2026-0009, and cargo would pick it
+# because the fix needs Rust 1.88. So the tests need 1.88, the library still 1.85.
+time = { version = "0.3.47", default-features = false }
 # `test-util`: paused clock, to test timeouts without waiting. `signal`: Ctrl-C in
 # the examples.
 tokio = { version = "1", features = ["signal", "test-util"] }
