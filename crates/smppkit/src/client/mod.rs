@@ -507,7 +507,7 @@ impl<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static> Client<T> {
         bind(self, CommandId::BindTransmitter, system_id, password).await
     }
 
-    /// Bind as a receiver (RX only, §4.1.2).
+    /// Bind as a receiver (RX only, §4.1.3).
     pub async fn bind_receiver(
         self,
         system_id: &str,
