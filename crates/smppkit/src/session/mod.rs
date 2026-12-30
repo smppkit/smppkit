@@ -9,6 +9,8 @@ mod frame;
 #[cfg(any(feature = "client", feature = "server"))]
 mod link;
 
+#[cfg(any(feature = "server", feature = "testkit"))]
+pub(crate) use frame::body_error;
 pub(crate) use frame::{Incoming, encode_pdu, read_pdu};
 #[cfg(any(feature = "client", feature = "server"))]
 pub(crate) use link::{Link, LinkSettings, RequestError};

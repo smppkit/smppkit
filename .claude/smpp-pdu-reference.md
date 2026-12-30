@@ -32,7 +32,7 @@ extra byte is an error.
 | PDU | Section |
 |---|---|
 | `bind_transmitter` | §4.1.1 |
-| `bind_receiver` | §4.1.2 |
+| `bind_receiver` | §4.1.3 |
 | `bind_transceiver` | §4.1.5 |
 | `outbind` | §4.1.7.1 |
 | `query_sm` | §4.8.1 |
@@ -45,9 +45,9 @@ extra byte is an error.
 
 | PDU | Allowed TLVs | Section |
 |---|---|---|
-| `bind_transmitter_resp` | `sc_interface_version` | §4.1.1.1 |
-| `bind_receiver_resp` | `sc_interface_version` | §4.1.2.1 |
-| `bind_transceiver_resp` | `sc_interface_version` | §4.1.5.1 |
+| `bind_transmitter_resp` | `sc_interface_version` | §4.1.2 |
+| `bind_receiver_resp` | `sc_interface_version` | §4.1.4 |
+| `bind_transceiver_resp` | `sc_interface_version` | §4.1.6 |
 | `submit_sm` | see §5.3 | §4.4.1 |
 | `submit_multi` | see §5.3 | §4.5.1 |
 | `deliver_sm` | see §5.3 | §4.6.1 |

@@ -13,12 +13,12 @@ use super::{
     Accepted, BindRequest, BindType, Config, Handler, Session, SessionInfo, Stop, Transport,
 };
 use crate::codec::{
-    BindResp, BroadcastSmResp, CommandId, CommandStatus, DataSmResp, DecodeError, EncodeError,
-    Header, HeaderOnlyBody, Pdu, QueryBroadcastSmResp, QuerySmResp, SmppVersion, SubmitMultiResp,
+    BindResp, BroadcastSmResp, CommandId, CommandStatus, DataSmResp, EncodeError, Header,
+    HeaderOnlyBody, Pdu, QueryBroadcastSmResp, QuerySmResp, SmppVersion, SubmitMultiResp,
     SubmitSmResp, Tlv,
 };
 use crate::receipt::MessageState;
-use crate::session::{Incoming, Link, LinkSettings, encode_pdu, read_pdu};
+use crate::session::{Incoming, Link, LinkSettings, body_error, encode_pdu, read_pdu};
 
 /// How many PDUs can wait for an ESME that does not read them. Beyond, the server
 /// stops reading its requests.
@@ -613,14 +613,6 @@ fn too_long(header: Header) -> Option<(Pdu, CommandStatus)> {
 
 fn nack(status: CommandStatus) -> (Pdu, CommandStatus) {
     (Pdu::GenericNack(HeaderOnlyBody), status)
-}
-
-/// Status that says why a body is invalid.
-fn body_error(e: &DecodeError) -> CommandStatus {
-    match e {
-        DecodeError::Tlv { .. } => CommandStatus::ESME_RINVOPTPARSTREAM,
-        _ => CommandStatus::ESME_RINVCMDLEN,
-    }
 }
 
 /// The error of the handler, as the ESME can understand it: `fallback` replaces a

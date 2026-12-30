@@ -1,4 +1,4 @@
-//! Bind request (§4.1.1 / §4.1.2 / §4.1.5) and bind response (§4.1.1.1 / §4.1.2.1 / §4.1.5.1).
+//! Bind request (§4.1.1 / §4.1.3 / §4.1.5) and bind response (§4.1.2 / §4.1.4 / §4.1.6).
 //!
 //! All three bind variants (`bind_transmitter`, `bind_receiver`,
 //! `bind_transceiver`) carry identical bodies on the wire, so they share
@@ -85,7 +85,7 @@ impl BindBody {
         self.encode_with(CommandId::BindTransmitter, sequence_number, out)
     }
 
-    /// Serialises as a `bind_receiver` PDU (§4.1.2).
+    /// Serialises as a `bind_receiver` PDU (§4.1.3).
     ///
     /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode_receiver(
@@ -145,7 +145,7 @@ impl BindBody {
 
 // ── response ──────────────────────────────────────────────────────────────────
 
-/// Body shared by all three bind response PDUs (§4.1.1.1 Table 4-2).
+/// Body shared by all three bind response PDUs (§4.1.2 Table 4-2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindResp {
     /// SMSC identifier echoed back to the ESME (§5.2.1). Max 15 chars.
@@ -174,7 +174,7 @@ impl BindResp {
         Ok(Self { system_id, tlvs })
     }
 
-    /// Serialises as a `bind_transmitter_resp` PDU (§4.1.1.1).
+    /// Serialises as a `bind_transmitter_resp` PDU (§4.1.2).
     ///
     /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode_transmitter_resp(
@@ -186,7 +186,7 @@ impl BindResp {
         self.encode_with(CommandId::BindTransmitterResp, sequence_number, status, out)
     }
 
-    /// Serialises as a `bind_receiver_resp` PDU (§4.1.2.1).
+    /// Serialises as a `bind_receiver_resp` PDU (§4.1.4).
     ///
     /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode_receiver_resp(
@@ -198,7 +198,7 @@ impl BindResp {
         self.encode_with(CommandId::BindReceiverResp, sequence_number, status, out)
     }
 
-    /// Serialises as a `bind_transceiver_resp` PDU (§4.1.5.1).
+    /// Serialises as a `bind_transceiver_resp` PDU (§4.1.6).
     ///
     /// Returns [`EncodeError`] if any field fails validation.
     pub fn encode_transceiver_resp(

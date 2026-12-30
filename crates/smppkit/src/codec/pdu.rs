@@ -21,15 +21,15 @@ use super::{
 pub enum Pdu {
     /// `bind_transmitter` request (§4.1.1).
     BindTransmitter(BindBody),
-    /// `bind_transmitter_resp` response (§4.1.1.1).
+    /// `bind_transmitter_resp` response (§4.1.2).
     BindTransmitterResp(BindResp),
-    /// `bind_receiver` request (§4.1.2).
+    /// `bind_receiver` request (§4.1.3).
     BindReceiver(BindBody),
-    /// `bind_receiver_resp` response (§4.1.2.1).
+    /// `bind_receiver_resp` response (§4.1.4).
     BindReceiverResp(BindResp),
     /// `bind_transceiver` request (§4.1.5).
     BindTransceiver(BindBody),
-    /// `bind_transceiver_resp` response (§4.1.5.1).
+    /// `bind_transceiver_resp` response (§4.1.6).
     BindTransceiverResp(BindResp),
     /// `submit_sm` request (§4.4.1).
     SubmitSm(SubmitSm),
