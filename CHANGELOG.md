@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Dependabot updates the dependencies and the GitHub Actions once a month (#127).
+
 ## 0.3.0 - 2026-12-30
 
 Follow, change or cancel a message, send one message to several numbers, and faster
