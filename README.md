@@ -4,18 +4,40 @@
 [![docs.rs](https://img.shields.io/docsrs/smppkit)](https://docs.rs/smppkit)
 [![CI](https://github.com/smppkit/smppkit/actions/workflows/ci.yml/badge.svg)](https://github.com/smppkit/smppkit/actions/workflows/ci.yml)
 
-Simple, testable SMPP client for Rust (3.4 and 5.0), with a built-in mock SMSC. Send SMS
-through an operator or an aggregator, receive delivery receipts, and test all of
-it without a real SMSC.
+Simple, testable SMPP client and server for Rust, with a built-in mock SMSC. SMPP 3.3,
+3.4 and 5.0 are supported. Send SMS through an operator or an aggregator, receive
+delivery receipts, and test all of it without a real SMSC.
 
 ## Why smppkit
 
 - **Simple**: bind, submit and receive with `async`/`await`. Window, timeouts and `enquire_link` are handled for you.
 - **Text done right**: GSM 7-bit or UCS-2 picked automatically, long messages split and joined again, receipts parsed.
 - **Testable**: a mock SMSC runs inside `cargo test`.
-- **Tolerant**: works with SMPP 3.3, 3.4 and 5.0 SMSCs, and with the many variants of receipts.
+- **Compatible**: SMPP 3.3, 3.4 and 5.0, and the many variants of receipts.
+- **Fast**: about 245,000 `submit_sm` per second on one connection, see [Performance](#performance).
 - **IPv4 and IPv6**: for the client, the mock SMSC and the command-line tool.
 - **Small**: tokio is the only dependency unless you need TLS, and the codec alone needs none. No `unsafe`.
+
+## Supported SMPP versions and PDUs
+
+SMPP 3.3, 3.4 and 5.0. The version is negotiated at bind time, and the other side never
+receives anything that its version does not have.
+
+| PDU | Use | SMPP versions |
+|---|---|---|
+| `bind_transmitter`, `bind_receiver` | Log in, to send or to receive | 3.3, 3.4, 5.0 |
+| `bind_transceiver` | Log in, to send and receive | 3.4, 5.0 |
+| `submit_sm` | Send a message | 3.3, 3.4, 5.0 |
+| `submit_multi` | Send a message to several numbers | 3.3, 3.4, 5.0 |
+| `deliver_sm` | Receive a message or a delivery receipt | 3.3, 3.4, 5.0 |
+| `data_sm` | Send or receive a message, in a shorter form | 3.4, 5.0 |
+| `query_sm`, `replace_sm`, `cancel_sm` | Follow, change or cancel a message | 3.3, 3.4, 5.0 |
+| `broadcast_sm`, `query_broadcast_sm`, `cancel_broadcast_sm` | Cell broadcast to an area | 5.0 |
+| `enquire_link`, `unbind`, `generic_nack` | Keep the connection alive, log out, reject a PDU | 3.3, 3.4, 5.0 |
+| `outbind`, `alert_notification` | Codec only | 3.4, 5.0 |
+
+The client, the server and the mock SMSC handle all of them, with their responses
+(`submit_sm_resp`, `deliver_sm_resp`...), except the last line.
 
 ## Quick start
 
@@ -59,20 +81,6 @@ the bind: `.system_type("VMA").window(50)`.
 
 A PDU is limited to 4096 bytes, far above the size of an SMS. To exchange large
 `message_payload` TLVs, raise the limit: `.max_pdu_len(65_536)`.
-
-## One message for several numbers
-
-```rust
-let message = SubmitSm::new("12345", "", "Hello");
-let multi = SubmitMulti::from_message(message, ["33600000000", "33600000001"]);
-let response = session.submit_multi(multi).await?;
-for refused in &response.unsuccessful {
-    eprintln!("{}: {}", refused.destination_addr, refused.error_status_code);
-}
-```
-
-Up to 254 numbers, with one `message_id` for all. Many operators refuse this request:
-`submit` works everywhere.
 
 ## Follow, change or cancel a message
 
@@ -284,6 +292,21 @@ client certificates, `request.client_certificate` holds the one of the client.
 
 A complete server, receipts included: the `smsc` example.
 
+## Performance
+
+smppkit 0.3.0, on a cloud machine with 4 cores (Intel Xeon, 2.3 GHz):
+
+| | Per second |
+|---|---:|
+| Decode a `submit_sm` | 10.4 million |
+| Encode a `submit_sm` | 9.8 million |
+| Send a `submit_sm` and receive its response, 1 connection | 245,000 |
+| The same, 4 connections | 404,000 |
+
+The last two lines are over local TCP, with the smppkit client and server on the same
+machine and a window of 64. With a real SMSC, the network and the rate limit of your
+operator decide. To measure on your machine, see [Benchmark](#benchmark).
+
 ## Documentation
 
 - [API documentation](https://docs.rs/smppkit)
@@ -319,9 +342,6 @@ implementations:
 
 Reports from your SMSC are very welcome in the
 [issues](https://github.com/smppkit/smppkit/issues).
-
-The codec knows every PDU of SMPP 3.4 and 5.0. The client, the server and the mock
-SMSC handle all of them, except `outbind` and `alert_notification`.
 
 Minimum Rust version: 1.85.
 

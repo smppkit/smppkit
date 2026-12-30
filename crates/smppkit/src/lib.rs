@@ -1,6 +1,6 @@
 //! # smppkit
 //!
-//! Simple, testable SMPP client for Rust (3.4 and 5.0), with a built-in mock SMSC.
+//! Simple, testable SMPP client and server for Rust (3.3, 3.4 and 5.0), with a built-in mock SMSC.
 //!
 //! | You want to | Look at |
 //! |---|---|

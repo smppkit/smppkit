@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- README: the supported SMPP versions and PDUs, and the performance. `llms.txt`: examples to copy, the PDUs and the common mistakes (#125).
+
 ## 0.3.0 - 2026-12-30
 
 Follow, change or cancel a message, send one message to several numbers, and faster
