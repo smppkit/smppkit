@@ -1,0 +1,33 @@
+# Checked once a month. Minor and patch updates come in one pull request per
+# ecosystem, major updates in one each. Security updates do not wait.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    # Three workspaces, each with its own Cargo.lock.
+    directories: ["/", "/fuzz", "/bench"]
+    schedule:
+      interval: monthly
+    # Users of the library pick their own versions: only raise a requirement when it
+    # does not allow the new version.
+    versioning-strategy: increase-if-necessary
+    groups:
+      cargo:
+        update-types: [minor, patch]
+    ignore:
+      # The reference of the benchmark: a new version means new measurements.
+      - dependency-name: smpp34
+    commit-message:
+      prefix: chore
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        update-types: [minor, patch]
+    ignore:
+      # Its version is the Rust version: 1.85 is our minimum, not an old release.
+      - dependency-name: dtolnay/rust-toolchain
+    commit-message:
+      prefix: chore

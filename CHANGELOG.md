@@ -3,6 +3,7 @@
 ## Unreleased
 
 - README: the supported SMPP versions and PDUs, and the performance. `llms.txt`: examples to copy, the PDUs and the common mistakes (#125).
+- Dependabot updates the dependencies and the GitHub Actions once a month (#127).
 
 ## 0.3.0 - 2026-12-30
 
