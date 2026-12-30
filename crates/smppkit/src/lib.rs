@@ -13,6 +13,10 @@
 //! | Join the parts of long incoming messages | [`reassembly`] |
 #![cfg_attr(
     feature = "client",
+    doc = "| Send one message to several numbers | [`Session::submit_multi`](client::Session::submit_multi) |"
+)]
+#![cfg_attr(
+    feature = "client",
     doc = "| Follow, change or cancel a message | [`Session::query`](client::Session::query), [`Session::replace`](client::Session::replace), [`Session::cancel`](client::Session::cancel) |"
 )]
 //! | Know if a message was delivered | [`receipt`], [`SubmitSm::delivery_receipt`](codec::SubmitSm::delivery_receipt) |

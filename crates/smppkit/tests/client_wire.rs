@@ -8,7 +8,7 @@ use smppkit::codec::{
     AlertNotification, BindBody, BindResp, CancelSm, CommandId, CommandStatus, DataCoding, DataSm,
     DataSmResp, DecodeError, EncodeError, EsmClass, HEADER_LEN, Header, HeaderOnlyBody,
     MAX_PDU_LEN, Outbind, Pdu, QuerySm, QuerySmResp, RegisteredDelivery, ReplaceSm, SmppVersion,
-    SubmitSm, SubmitSmResp, Tlv,
+    SubmitMulti, SubmitMultiResp, SubmitSm, SubmitSmResp, Tlv,
 };
 use smppkit::receipt::MessageState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, DuplexStream};
@@ -961,6 +961,32 @@ async fn messages_per_second() {
 }
 
 /// A rate above the precision of the timers is reached, and not exceeded.
+#[tokio::test(start_paused = true)]
+async fn submit_multi_counts_each_destination() {
+    let (session, mut smsc) = bound_with(|c| {
+        c.messages_per_second(10)
+            .assume_smsc_version(SmppVersion::V3_4)
+    })
+    .await;
+    let start = Instant::now();
+    let requests = async {
+        let multi = SubmitMulti::from_message(message("x"), ["1", "2", "3"]);
+        session.submit_multi(multi).await.unwrap();
+        session.submit(message("x")).await.unwrap();
+        start.elapsed()
+    };
+    let answers = async {
+        let (_, seq, _) = smsc.recv().await;
+        let resp = SubmitMultiResp::default();
+        smsc.send(Pdu::SubmitMultiResp(resp), seq, OK).await;
+        let (_, seq, _) = smsc.recv().await;
+        smsc.send(submit_resp(), seq, OK).await;
+    };
+    let (elapsed, ()) = tokio::join!(requests, answers);
+    let expected = Duration::from_millis(300);
+    assert!(elapsed >= expected && elapsed < expected * 2, "{elapsed:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn high_rate() {
     let (session, mut smsc) = bound_with(|c| c.messages_per_second(5000)).await;

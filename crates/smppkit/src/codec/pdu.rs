@@ -245,6 +245,7 @@ impl Pdu {
     pub(crate) fn add_congestion_state(&mut self, percentage: u8) {
         if let Self::SubmitSmResp(SubmitSmResp { tlvs, .. })
         | Self::DataSmResp(DataSmResp { tlvs, .. })
+        | Self::SubmitMultiResp(SubmitMultiResp { tlvs, .. })
         | Self::BroadcastSmResp(BroadcastSmResp { tlvs, .. })
         | Self::QueryBroadcastSmResp(QueryBroadcastSmResp { tlvs, .. }) = self
         {

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+One message for several destinations, `submit_multi`, in the client, the server and the mock SMSC (#120):
+
+- Client: `Session::submit_multi`, with `SubmitMulti::from_message`. The destinations that the SMSC refused are in `SubmitMultiResp::unsuccessful`.
+- Server: `Handler::submit_multi`. By default it refuses with `ESME_RINVCMDID`, now in a `submit_multi_resp` instead of a `generic_nack`. `SubmitMulti::to_message` and `Destination::refused` help to answer.
+- In the rate limits of the client and of the server, it counts once per destination.
+- Mock SMSC: one `SubmittedMessage` per destination, with the new field `distribution_list`. `MockSmsc::refuse_destination` refuses a number, and `on_submit_multi` scripts the answer, also in the script file of the command line.
+
 Query, cancel and replace a message, in the client, the server and the mock SMSC (#119):
 
 - Client: `Session::query`, `Session::cancel` and `Session::replace`. `QuerySm::for_message`, `CancelSm::for_message` and `ReplaceSm::for_message` build the request from the message.

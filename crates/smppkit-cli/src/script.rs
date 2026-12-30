@@ -10,8 +10,8 @@
 //! ```
 //!
 //! Each rule is a [`MockRule`] of the `testkit` feature:
-//! - `on`: `bind`, `submit_sm`, `data_sm`, `query_sm`, `cancel_sm`, `replace_sm`,
-//!   `broadcast_sm`, `enquire_link` or `unbind`.
+//! - `on`: `bind`, `submit_sm`, `submit_multi`, `data_sm`, `query_sm`, `cancel_sm`,
+//!   `replace_sm`, `broadcast_sm`, `enquire_link` or `unbind`.
 //! - `nth` or `first`: only the nth request, or the first ones. Default: all.
 //! - `delay_ms`: wait before the answer. Default: 0.
 //! - `answer`: a `command_status` (`"ESME_RTHROTTLED"`, `"0x58"` or `88`),
@@ -51,6 +51,7 @@ struct Rule {
 enum Request {
     Bind,
     SubmitSm,
+    SubmitMulti,
     DataSm,
     QuerySm,
     CancelSm,
@@ -148,6 +149,7 @@ impl Script {
             let mut mock_rule = match rule.on {
                 Request::Bind => smsc.on_bind(),
                 Request::SubmitSm => smsc.on_submit(),
+                Request::SubmitMulti => smsc.on_submit_multi(),
                 Request::DataSm => smsc.on_submit_data(),
                 Request::QuerySm => smsc.on_query(),
                 Request::CancelSm => smsc.on_cancel(),
@@ -176,7 +178,7 @@ impl Script {
 mod tests {
     use super::*;
     use smppkit::client::{Client, ClientError, Session};
-    use smppkit::codec::{CancelSm, DataSm, QuerySm, ReplaceSm, SubmitSm};
+    use smppkit::codec::{CancelSm, DataSm, QuerySm, ReplaceSm, SubmitMulti, SubmitSm};
     use std::time::Instant;
 
     fn answer(json: &str) -> Result<Answer, String> {
@@ -339,15 +341,18 @@ mod tests {
         let script = r#"{ "rules": [
             { "on": "query_sm", "answer": 1 },
             { "on": "cancel_sm", "answer": 2 },
-            { "on": "replace_sm", "answer": 3 }
+            { "on": "replace_sm", "answer": 3 },
+            { "on": "submit_multi", "answer": 4 }
         ] }"#;
         let smsc = MockSmsc::start().await;
         Script::parse(script).unwrap().apply(&smsc);
         let session = bind(&smsc).await.unwrap();
+        let multi = SubmitMulti::from_message(SubmitSm::new("1", "", "hi"), ["2"]);
         for (result, expected) in [
             (session.query(QuerySm::default()).await.map(drop), 1),
             (session.cancel(CancelSm::default()).await, 2),
             (session.replace(ReplaceSm::default()).await, 3),
+            (session.submit_multi(multi).await.map(drop), 4),
         ] {
             let Err(ClientError::Rejected(CommandStatus(status))) = result else {
                 panic!("{result:?}");

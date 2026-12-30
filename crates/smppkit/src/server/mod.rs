@@ -134,7 +134,8 @@ use tokio_rustls::{
 use crate::codec::{
     BindBody, BindResp, BroadcastSm, CancelBroadcastSm, CancelSm, CommandStatus,
     DEFAULT_MAX_PDU_LEN, DataSm, DisplayTag, EncodeError, MAX_PDU_LEN, Pdu, QueryBroadcastSm,
-    QueryBroadcastSmResp, QuerySm, QuerySmResp, ReplaceSm, SmppVersion, SubmitSm, Tlv,
+    QueryBroadcastSmResp, QuerySm, QuerySmResp, ReplaceSm, SmppVersion, SubmitMulti,
+    SubmitMultiResp, SubmitSm, Tlv,
 };
 use crate::session::{Link, RequestError};
 
@@ -193,6 +194,45 @@ pub trait Handler: Send + Sync + 'static {
         message: DataSm,
     ) -> impl Future<Output = Result<String, CommandStatus>> + Send {
         self.submit(session, message.into())
+    }
+
+    /// Accepts or refuses one message for several destinations (`submit_multi`, §4.5). By
+    /// default, refuses with `ESME_RINVCMDID`.
+    ///
+    /// Returns one `message_id` for all, as [`Handler::submit`] does, and the destinations
+    /// that you refuse in [`SubmitMultiResp::unsuccessful`]. If you refuse them all, return
+    /// an error instead. To handle the destinations one by one, see
+    /// [`SubmitMulti::to_message`].
+    ///
+    /// The response must fit in [`Server::max_pdu_len`]: otherwise, the ESME gets
+    /// `ESME_RSYSERR`. 148 refused destinations always fit in the default one, but 254 may
+    /// not. Before SMPP 5.0, the TLVs of the response are left out.
+    ///
+    /// ```
+    /// use smppkit::codec::{CommandStatus, SubmitMulti, SubmitMultiResp};
+    ///
+    /// fn accept(message: &SubmitMulti) -> SubmitMultiResp {
+    ///     let mut resp = SubmitMultiResp {
+    ///         message_id: "42".to_owned(),
+    ///         ..Default::default()
+    ///     };
+    ///     for destination in &message.destinations {
+    ///         let sm = message.to_message(destination);
+    ///         if sm.destination_addr.is_empty() {
+    ///             resp.unsuccessful
+    ///                 .extend(destination.refused(CommandStatus::ESME_RINVDSTADR));
+    ///         }
+    ///     }
+    ///     resp
+    /// }
+    /// ```
+    fn submit_multi(
+        &self,
+        session: &Session,
+        message: SubmitMulti,
+    ) -> impl Future<Output = Result<SubmitMultiResp, CommandStatus>> + Send {
+        let _ = (session, message);
+        async { Err(CommandStatus::ESME_RINVCMDID) }
     }
 
     /// Gives the state of a message (`query_sm`, §4.8), see [`QuerySmResp::new`]. By
@@ -429,7 +469,8 @@ impl Limits {
 
     /// Set how many messages the account can send per second, all its sessions
     /// together. Beyond, a message is refused with `ESME_RTHROTTLED`, and does not
-    /// count. Default: no limit.
+    /// count. A `submit_multi` counts once per destination: it is accepted if there is room
+    /// for one, and the next messages wait for the others. Default: no limit.
     ///
     /// After a pause, the account can send one second of messages at once. With
     /// several sessions, the limit given to the last bind applies to all. Messages

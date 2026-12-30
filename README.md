@@ -60,6 +60,20 @@ the bind: `.system_type("VMA").window(50)`.
 A PDU is limited to 4096 bytes, far above the size of an SMS. To exchange large
 `message_payload` TLVs, raise the limit: `.max_pdu_len(65_536)`.
 
+## One message for several numbers
+
+```rust
+let message = SubmitSm::new("12345", "", "Hello");
+let multi = SubmitMulti::from_message(message, ["33600000000", "33600000001"]);
+let response = session.submit_multi(multi).await?;
+for refused in &response.unsuccessful {
+    eprintln!("{}: {}", refused.destination_addr, refused.error_status_code);
+}
+```
+
+Up to 254 numbers, with one `message_id` for all. Many operators refuse this request:
+`submit` works everywhere.
+
 ## Follow, change or cancel a message
 
 Keep the message and its `message_id`. While it is not delivered:
@@ -175,6 +189,7 @@ smsc.on_submit().nth(2).reply(CommandStatus::ESME_RTHROTTLED);
 smsc.on_submit().nth(3).delay(Duration::from_secs(5)).reply(CommandStatus::ESME_ROK);
 smsc.on_submit().nth(4).disconnect();
 smsc.on_submit_data().reply(CommandStatus::ESME_RTHROTTLED); // data_sm
+smsc.refuse_destination("33600000001", CommandStatus::ESME_RINVDSTADR);
 smsc.on_enquire_link().no_reply();
 ```
 
@@ -221,7 +236,7 @@ To replay failures with an application in any language, give the mock a script:
 }
 ```
 
-- `on`: `bind`, `submit_sm`, `data_sm`, `query_sm`, `cancel_sm`, `replace_sm`, `broadcast_sm`, `enquire_link` or `unbind`.
+- `on`: `bind`, `submit_sm`, `submit_multi`, `data_sm`, `query_sm`, `cancel_sm`, `replace_sm`, `broadcast_sm`, `enquire_link` or `unbind`.
 - `nth` or `first`: only the nth request, or the first ones. Without them, all requests. When several rules match, the last one wins.
 - `delay_ms`: how long to wait before the answer.
 - `answer`: a status by name, or by value for the others (`"0x58"` or `88`), `"none"`, or `"disconnect"`. Without it, the normal answer.
@@ -305,7 +320,7 @@ Reports from your SMSC are very welcome in the
 [issues](https://github.com/smppkit/smppkit/issues).
 
 The codec knows every PDU of SMPP 3.4 and 5.0. The client, the server and the mock
-SMSC handle all of them, except `submit_multi`, `outbind` and `alert_notification`.
+SMSC handle all of them, except `outbind` and `alert_notification`.
 
 Minimum Rust version: 1.85.
 

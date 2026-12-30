@@ -37,18 +37,19 @@ impl Pacer {
         }
     }
 
-    /// Waits until one more message can leave. A caller that gives up takes no
+    /// Waits until one more request can leave, with this number of messages. The next
+    /// one waits longer after several messages. A caller that gives up takes no
     /// place in the schedule.
-    pub(super) async fn wait(&self) {
+    pub(super) async fn wait(&self, messages: u32) {
         let _turn = self.turn.lock().await;
-        while let Err(next) = self.try_take() {
+        while let Err(next) = self.try_take(messages) {
             // Checked again after: a pause may have started.
             time::sleep_until(next).await;
         }
     }
 
     /// Takes the next place in the schedule, or says when it comes.
-    fn try_take(&self) -> Result<(), Instant> {
+    fn try_take(&self, messages: u32) -> Result<(), Instant> {
         let mut next = self.next();
         let now = Instant::now();
         if *next > now {
@@ -56,7 +57,7 @@ impl Pacer {
         }
         // Idle time gives no right to go faster: the schedule starts again.
         let slot = if now - *next <= CATCH_UP { *next } else { now };
-        *next = slot + self.interval;
+        *next = slot + self.interval * messages;
         Ok(())
     }
 

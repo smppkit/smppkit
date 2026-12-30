@@ -2,7 +2,7 @@
 
 use super::{
     CommandId, CommandStatus, DataCoding, DecodeError, EncodeError, EsmClass, RegisteredDelivery,
-    Tlv,
+    SubmitSm, Tlv,
     buf::{Reader, write_cstr, write_short_message, write_tlvs},
     header::write_pdu,
 };
@@ -33,6 +33,20 @@ pub enum Destination {
 }
 
 impl Destination {
+    /// The refusal of this destination, for a [`SubmitMultiResp`]. `None` for a
+    /// distribution list: the response can only name phone numbers (§4.5.2.1).
+    pub fn refused(&self, status: CommandStatus) -> Option<UnsuccessfulSme> {
+        match self {
+            Self::Address { ton, npi, addr } => Some(UnsuccessfulSme {
+                dest_addr_ton: *ton,
+                dest_addr_npi: *npi,
+                destination_addr: addr.clone(),
+                error_status_code: status,
+            }),
+            Self::DistributionList(_) => None,
+        }
+    }
+
     fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         match r.read_u8("dest_flag")? {
             SME_ADDRESS => Ok(Self::Address {
@@ -64,7 +78,8 @@ impl Destination {
 
 /// `submit_multi` PDU body (§4.5.1): one message for several destinations.
 ///
-/// Same fields as [`SubmitSm`](super::SubmitSm), with a list of destinations.
+/// Same fields as [`SubmitSm`], with a list of destinations. For phone numbers only,
+/// [`SubmitMulti::from_message`] is shorter.
 ///
 /// ```
 /// use smppkit::codec::{Destination, SubmitMulti};
@@ -116,6 +131,86 @@ pub struct SubmitMulti {
 }
 
 impl SubmitMulti {
+    /// Sends `message` to several phone numbers, 1 to 254.
+    ///
+    /// Its `destination_addr` is not used, but its destination TON and NPI are those of
+    /// all the numbers. For a distribution list, add it to `destinations`.
+    ///
+    /// ```
+    /// use smppkit::codec::{SubmitMulti, SubmitSm};
+    ///
+    /// let message = SubmitSm::new("12345", "", "").dest_ton_npi(1, 1);
+    /// // One request per part, each for all the numbers.
+    /// let parts: Vec<SubmitMulti> = message
+    ///     .split_text("Hello 👋", 1)?
+    ///     .into_iter()
+    ///     .map(|part| SubmitMulti::from_message(part, ["33600000000", "33600000001"]))
+    ///     .collect();
+    /// assert_eq!(parts[0].destinations.len(), 2);
+    /// # Ok::<(), smppkit::text::TextError>(())
+    /// ```
+    pub fn from_message(
+        message: SubmitSm,
+        numbers: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let (ton, npi) = (message.dest_addr_ton, message.dest_addr_npi);
+        Self {
+            service_type: message.service_type,
+            source_addr_ton: message.source_addr_ton,
+            source_addr_npi: message.source_addr_npi,
+            source_addr: message.source_addr,
+            destinations: numbers
+                .into_iter()
+                .map(|addr| Destination::Address {
+                    ton,
+                    npi,
+                    addr: addr.into(),
+                })
+                .collect(),
+            esm_class: message.esm_class,
+            protocol_id: message.protocol_id,
+            priority_flag: message.priority_flag,
+            schedule_delivery_time: message.schedule_delivery_time,
+            validity_period: message.validity_period,
+            registered_delivery: message.registered_delivery,
+            replace_if_present_flag: 0,
+            data_coding: message.data_coding,
+            sm_default_msg_id: message.sm_default_msg_id,
+            short_message: message.short_message,
+            tlvs: message.tlvs,
+        }
+    }
+
+    /// The same message for one destination, as a `submit_sm`: for an SMSC that handles
+    /// them one by one, or to build a receipt. The name of a distribution list becomes
+    /// the `destination_addr`.
+    pub fn to_message(&self, destination: &Destination) -> SubmitSm {
+        let (dest_addr_ton, dest_addr_npi, addr) = match destination {
+            Destination::Address { ton, npi, addr } => (*ton, *npi, addr),
+            Destination::DistributionList(name) => (0, 0, name),
+        };
+        SubmitSm {
+            service_type: self.service_type.clone(),
+            source_addr_ton: self.source_addr_ton,
+            source_addr_npi: self.source_addr_npi,
+            source_addr: self.source_addr.clone(),
+            dest_addr_ton,
+            dest_addr_npi,
+            destination_addr: addr.clone(),
+            esm_class: self.esm_class,
+            protocol_id: self.protocol_id,
+            priority_flag: self.priority_flag,
+            schedule_delivery_time: self.schedule_delivery_time.clone(),
+            validity_period: self.validity_period.clone(),
+            registered_delivery: self.registered_delivery,
+            replace_if_present_flag: 0,
+            data_coding: self.data_coding,
+            sm_default_msg_id: self.sm_default_msg_id,
+            short_message: self.short_message.clone(),
+            tlvs: self.tlvs.clone(),
+        }
+    }
+
     /// Decodes the PDU body (the bytes after the 16-byte header). Never panics
     /// on untrusted input.
     ///

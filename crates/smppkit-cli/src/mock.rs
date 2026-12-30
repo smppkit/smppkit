@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-use smppkit::codec::{BroadcastArea, DataCoding, DataSmResp, Pdu, SubmitSm, SubmitSmResp};
+use smppkit::codec::{
+    BroadcastArea, DataCoding, DataSmResp, Pdu, SubmitMultiResp, SubmitSm, SubmitSmResp,
+};
 use smppkit::privacy::{mask_number, mask_receipt_text};
 use smppkit::receipt::DeliveryReceipt;
 use smppkit::testkit::{MockEvent, MockSmsc};
@@ -121,6 +123,7 @@ fn describe(event: &MockEvent, mask: Mask) -> String {
             if !status.is_ok() {
                 line += &format!("  command_status={status}");
             } else if let Pdu::SubmitSmResp(SubmitSmResp { message_id, .. })
+            | Pdu::SubmitMultiResp(SubmitMultiResp { message_id, .. })
             | Pdu::DataSmResp(DataSmResp { message_id, .. }) = pdu
             {
                 line +=

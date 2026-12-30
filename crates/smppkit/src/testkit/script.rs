@@ -11,6 +11,7 @@ enum RequestKind {
     Bind,
     SubmitSm,
     DataSm,
+    SubmitMulti,
     QuerySm,
     CancelSm,
     ReplaceSm,
@@ -27,6 +28,7 @@ impl RequestKind {
             }
             Pdu::SubmitSm(_) => Some(Self::SubmitSm),
             Pdu::DataSm(_) => Some(Self::DataSm),
+            Pdu::SubmitMulti(_) => Some(Self::SubmitMulti),
             Pdu::QuerySm(_) => Some(Self::QuerySm),
             Pdu::CancelSm(_) => Some(Self::CancelSm),
             Pdu::ReplaceSm(_) => Some(Self::ReplaceSm),
@@ -218,6 +220,12 @@ impl MockSmsc {
     /// [`on_submit`](Self::on_submit), nor a `submit_sm` here.
     pub fn on_submit_data(&self) -> MockRule<'_> {
         self.rule(RequestKind::DataSm)
+    }
+
+    /// Scripts the answer to `submit_multi`, for all its destinations. To refuse only some
+    /// of them, see [`MockSmsc::refuse_destination`].
+    pub fn on_submit_multi(&self) -> MockRule<'_> {
+        self.rule(RequestKind::SubmitMulti)
     }
 
     /// Scripts the answer to `query_sm`. An SMSC that does not handle it can answer

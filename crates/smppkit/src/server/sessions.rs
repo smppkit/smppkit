@@ -193,8 +193,11 @@ impl Throttle {
         }
     }
 
-    /// Whether one more message is allowed now. Counts it if so.
-    pub(super) fn allow(&self, now: Instant) -> bool {
+    /// Whether one more request is allowed now. Counts its messages if so.
+    ///
+    /// Room for one message is enough, or a `submit_multi` above the rate would never
+    /// pass. The next requests wait until the others are paid back.
+    pub(super) fn allow(&self, now: Instant, messages: u32) -> bool {
         let mut bucket = lock(&self.0);
         let Some(bucket) = &mut *bucket else {
             return true;
@@ -202,7 +205,7 @@ impl Throttle {
         bucket.refill(now);
         let allowed = bucket.tokens >= 1.0;
         if allowed {
-            bucket.tokens -= 1.0;
+            bucket.tokens -= f64::from(messages);
         }
         allowed
     }
@@ -253,7 +256,7 @@ mod tests {
 
     /// How many messages of 1000 pass at the same moment.
     fn burst(throttle: &Throttle, now: Instant) -> usize {
-        (0..1000).filter(|_| throttle.allow(now)).count()
+        (0..1000).filter(|_| throttle.allow(now, 1)).count()
     }
 
     #[test]
@@ -376,5 +379,19 @@ mod tests {
             .reserve(&request("b", TX, "pw"), 2, &limits)
             .unwrap();
         assert_eq!(sessions.accounts().len(), 1);
+    }
+
+    /// A request with several messages passes, then the next ones wait for all of them.
+    #[test]
+    fn several_messages_at_once() {
+        let throttle = Throttle::default();
+        let start = Instant::now();
+        throttle.set_rate(Some(10), start);
+        let after = |ms| start + Duration::from_millis(ms);
+        assert!(throttle.allow(start, 25));
+        // 15 messages too many, then room for one: 1.6 seconds.
+        assert!(!throttle.allow(after(1550), 1));
+        assert!(!throttle.is_full(after(1550)));
+        assert!(throttle.allow(after(1650), 1));
     }
 }
