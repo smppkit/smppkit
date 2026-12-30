@@ -2,8 +2,6 @@
 
 ## Unreleased
 
-- README: the supported SMPP versions and PDUs, and the performance. `llms.txt`: examples to copy, the PDUs and the common mistakes (#125).
-
 ## 0.3.0 - 2026-12-30
 
 Follow, change or cancel a message, send one message to several numbers, and faster
@@ -44,6 +42,10 @@ Most applications have nothing to change.
 ### Performance
 
 - Faster encoding of `submit_sm`, `deliver_sm` and message responses, and fewer system calls in the client and the server: PDUs that wait are written together, and the client reads through a buffer. No change of the API nor of the bytes on the wire. New benchmark in `bench/` (#118).
+
+### Documentation
+
+- README: the supported SMPP versions and PDUs, and the performance. `llms.txt`: examples to copy, the PDUs and the common mistakes (#125, #128).
 
 ## 0.2.0 - 2026-12-28
 
