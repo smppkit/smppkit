@@ -21,7 +21,7 @@ cargo bench --locked --bench codec -- --warm-up-time 1 --measurement-time 3 --no
 echo "== TCP round trips: $ROUNDS rounds of $COUNT submit_sm, window 64"
 : > results/loopback.tsv
 for ((i = 0; i < ROUNDS; i++)); do
-  for sessions in 1 4; do
+  for sessions in 1 2 4; do
     # The two crates take turns, so that a slow moment of the machine hits both.
     for pair in smppkit:smppkit smpp34:smpp34 smppkit:smpp34 smpp34:smppkit; do
       CLIENT=${pair%:*} SERVER=${pair#*:} SESSIONS=$sessions \

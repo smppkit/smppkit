@@ -14,7 +14,7 @@ delivery receipts, and test all of it without a real SMSC.
 - **Text done right**: GSM 7-bit or UCS-2 picked automatically, long messages split and joined again, receipts parsed.
 - **Testable**: a mock SMSC runs inside `cargo test`.
 - **Compatible**: SMPP 3.3, 3.4 and 5.0, and the many variants of receipts.
-- **Fast**: about 245,000 `submit_sm` per second on one connection, see [Performance](#performance).
+- **Fast**: about 233,000 `submit_sm` per second on one connection, see [Performance](#performance).
 - **IPv4 and IPv6**: for the client, the mock SMSC and the command-line tool.
 - **Small**: tokio is the only dependency unless you need TLS, and the codec alone needs none. No `unsafe`.
 
@@ -298,12 +298,13 @@ smppkit 0.3.0, on a cloud machine with 4 cores (Intel Xeon, 2.3 GHz):
 
 | | Per second |
 |---|---:|
-| Decode a `submit_sm` | 10.4 million |
-| Encode a `submit_sm` | 9.8 million |
-| Send a `submit_sm` and receive its response, 1 connection | 245,000 |
-| The same, 4 connections | 404,000 |
+| Decode a `submit_sm` | 9.4 million |
+| Encode a `submit_sm` | 9.7 million |
+| Send a `submit_sm` and receive its response, 1 connection | 233,000 |
+| The same, 2 connections | 323,000 |
+| The same, 4 connections | 378,000 |
 
-The last two lines are over local TCP, with the smppkit client and server on the same
+The last three lines are over local TCP, with the smppkit client and server on the same
 machine and a window of 64. With a real SMSC, the network and the rate limit of your
 operator decide. To measure on your machine, see [Benchmark](#benchmark).
 
