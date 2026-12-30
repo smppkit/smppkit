@@ -1,21 +1,138 @@
 # smppkit
 
-> Simple, testable SMPP client for Rust (3.4 and 5.0), with a built-in mock SMSC. Use it to send SMS through an SMSC or SMS aggregator over SMPP, receive delivery receipts, and test all of it locally without a real SMSC.
+> Simple, testable SMPP client and server for Rust, with a built-in mock SMSC. SMPP 3.3, 3.4 and 5.0 are supported. Use it to send SMS through an SMSC or an SMS aggregator, receive delivery receipts, write an SMSC, and test all of it without a real SMSC.
 
-Install: `cargo add smppkit`. For the mock SMSC in tests: `cargo add --dev smppkit --features testkit`. For TLS: `cargo add smppkit --features tls`.
+Install, for version 0.3 (Rust 1.85 or later, tokio):
 
-Status: 0.3. Async client on tokio with automatic reconnection (`Client::reconnecting`) and a rate limit, SMSC server, SMPP 3.4 and 5.0 with a 3.3 compatibility mode, GSM 03.38 and UCS-2 text, long message splitting, reassembly of incoming long messages, delivery receipt parsing, sending and receiving with `data_sm` (client, mock SMSC and command line), IPv4 and IPv6, optional TLS with private CA and client certificates. Query, cancel and replace a submitted message: `Session::query`, `cancel` and `replace`, with `QuerySm::for_message(&message_id, &message)` and the same for `CancelSm` and `ReplaceSm` (also in `server::Handler` and in the mock SMSC). One message for several numbers: `Session::submit_multi` with `SubmitMulti::from_message(message, numbers)`; check `unsuccessful` in the response (also in `server::Handler` and in the mock SMSC, with `MockSmsc::refuse_destination`).
+- Client: `cargo add smppkit`
+- Mock SMSC, for tests: `cargo add --dev smppkit --features testkit`
+- SMSC server: `cargo add smppkit --features server`
+- TLS, for any of them: add the `tls` feature
+- Codec only, without any dependency: `cargo add smppkit --no-default-features`
 
-In 0.1.0, `esm_class`, `registered_delivery` and `data_coding` were `u8`. They are now `EsmClass`, `RegisteredDelivery` and `DataCoding`: see the migration guide in the changelog.
+Vocabulary: your application is the ESME, the other side is the SMSC. The ESME binds (logs in), then sends `submit_sm` and receives `deliver_sm`, for incoming messages and delivery receipts.
 
-SMPP 5.0: ask for it with `Client::version(SmppVersion::V5_0)`. The version is negotiated at bind time (`Session::version`). It adds `Session::broadcast`, `query_broadcast` and `cancel_broadcast` (also in `server::Handler` and in the mock SMSC), and `Session::congestion_state`.
+## Send a message and wait for its receipt
 
-SMSC server: behind the `server` feature. Implement `server::Handler` (`bind` authenticates and returns `Limits`, `submit` returns a `message_id`), then `Server::new(handler).start(addr)`, or `start_tls(addr, config)` with the `tls` feature and a rustls `ServerConfig`. Send receipts with `ServerHandle::deliver`. `Limits::max_sessions(n)` limits how many times the same bind can connect; a bind is a type, a `system_id` and a password. To identify binds in another way (IP address, SMPP version, your own value), do not change the library: pass any `Hash` value or tuple to `Limits::count_by`, for example `Limits::new().max_sessions(4).count_by((request.bind_type, request.peer_addr.ip()))`.
+```rust
+use smppkit::client::Client;
+use smppkit::codec::{RegisteredDelivery, SubmitSm};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let session = Client::connect("127.0.0.1:2775")
+        .await?
+        .bind_transceiver("esme", "secret")
+        .await?;
+    let delivers = session.delivers();
+
+    let message = SubmitSm::new("12345", "33600000000", "")
+        .registered_delivery(RegisteredDelivery::RECEIPT);
+    // Picks the encoding and splits a long text. The reference (1) must change for each long message.
+    for part in message.split_text("Hello 🎉", 1)? {
+        let response = session.submit(part).await?;
+        println!("submitted: {}", response.message_id);
+    }
+
+    if let Some(sm) = delivers.recv().await {
+        match sm.delivery_receipt() {
+            Some(receipt) => println!("{}: {:?}", receipt.message_id, receipt.state),
+            None => println!("incoming message from {}", sm.source_addr),
+        }
+    }
+    session.unbind().await?;
+    Ok(())
+}
+```
+
+For a service that stays connected, start with `Client::reconnecting(|| Client::connect("smsc.example.com:2775")).await?` instead of `Client::connect`, and limit the rate with `.messages_per_second(50)`.
+
+## Test without an SMSC
+
+```rust
+use smppkit::client::Client;
+use smppkit::codec::{CommandStatus, SubmitSm};
+use smppkit::testkit::MockSmsc;
+
+#[tokio::test]
+async fn sends_a_message() {
+    let smsc = MockSmsc::start().await;
+    smsc.on_submit().nth(2).reply(CommandStatus::ESME_RTHROTTLED);
+
+    let client = Client::connect(smsc.addr()).await.unwrap();
+    let session = client.bind_transceiver("esme", "secret").await.unwrap();
+    let message = SubmitSm::new("12345", "33600000000", "Hello");
+    let id = session.submit(message.clone()).await.unwrap().message_id;
+    assert_eq!(smsc.submitted().len(), 1);
+    assert!(session.submit(message).await.is_err()); // the second one is throttled
+
+    smsc.deliver_receipt(&id).await.unwrap();
+    let receipt = session.delivers().recv().await.unwrap().delivery_receipt().unwrap();
+    assert_eq!(receipt.message_id, id);
+}
+```
+
+## Write an SMSC
+
+```rust
+use smppkit::codec::{CommandStatus, SubmitSm};
+use smppkit::server::{BindRequest, Handler, Limits, Server, Session};
+
+struct MySmsc;
+
+impl Handler for MySmsc {
+    async fn bind(&self, request: &BindRequest) -> Result<Limits, CommandStatus> {
+        if request.system_id != "esme" || request.password != "secret" {
+            return Err(CommandStatus::ESME_RBINDFAIL);
+        }
+        Ok(Limits::new().max_sessions(4))
+    }
+
+    async fn submit(&self, _: &Session, message: SubmitSm) -> Result<String, CommandStatus> {
+        println!("message for {}", message.destination_addr);
+        Ok("1".to_owned()) // a unique message_id
+    }
+}
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let _server = Server::new(MySmsc).start("0.0.0.0:2775").await?;
+    std::future::pending().await
+}
+```
+
+Send receipts and messages with `ServerHandle::deliver`. The other requests are optional methods of `Handler`, refused by default. To count sessions by IP address, SMPP version or any other key, use `Limits::count_by`.
+
+## PDUs and methods
+
+The methods are those of `client::Session`. `server::Handler` and the mock SMSC handle the same requests.
+
+- `submit_sm`: `submit`
+- `submit_multi`: `submit_multi`, with `SubmitMulti::from_message(message, numbers)`
+- `data_sm`: `submit_data` to send. Received ones arrive in `delivers`, like `deliver_sm`
+- `deliver_sm`: `delivers`
+- `query_sm`, `cancel_sm`, `replace_sm`: `query`, `cancel`, `replace`, with `QuerySm::for_message(&message_id, &message)` and the same for the others
+- `broadcast_sm`, `query_broadcast_sm`, `cancel_broadcast_sm`: `broadcast`, `query_broadcast`, `cancel_broadcast`, in SMPP 5.0 only
+- `bind_transmitter`, `bind_receiver`, `bind_transceiver`: methods of `Client`
+- `enquire_link` and the responses: automatic
+- `unbind`: `unbind`
+- `outbind`, `alert_notification`: codec only
+
+## Common mistakes
+
+- `SubmitSm::new(from, to, text)` sends the bytes of `text` as they are. For accents, emoji or a long text, use `split_text`.
+- Receipts only arrive on a receiver or transceiver bind, and only if the message asks for them with `RegisteredDelivery::RECEIPT`.
+- `ClientError::NotConnected`: nothing was sent, submit again after `wait_connected`. `ClientError::Closed`: the SMSC may have accepted the message, so sending it again may duplicate it.
+- `submit_multi` returns `Ok` even if some numbers were refused: read `unsuccessful` in the response.
+- The client asks for SMPP 3.4. For 5.0, call `Client::version(SmppVersion::V5_0)`, then check `Session::version`: the SMSC may be older.
+- `bind_transceiver` and `data_sm` do not exist in SMPP 3.3. Use a transmitter and a receiver.
+- Incoming long messages arrive in parts: join them with `reassembly::Reassembler`.
+- `esm_class`, `registered_delivery` and `data_coding` are typed (`EsmClass`, `RegisteredDelivery`, `DataCoding`), not `u8` as in 0.1.0.
 
 ## Docs
 
+- [API documentation](https://docs.rs/smppkit): every type and method
+- [README](https://github.com/smppkit/smppkit/blob/main/README.md): overview, TLS, SMPP 5.0, command-line tool, performance
+- [Examples](https://github.com/smppkit/smppkit/tree/main/crates/smppkit/examples): `send`, `receive`, `reconnect`, `smsc`, `test_with_mock`
 - [Server module](https://github.com/smppkit/smppkit/blob/main/crates/smppkit/src/server/mod.rs): how to write an SMSC, with the keys for `Limits::count_by`
-- [README](https://github.com/smppkit/smppkit/blob/main/README.md): overview and quick start
-- [API documentation](https://docs.rs/smppkit)
-- [Examples](https://github.com/smppkit/smppkit/tree/main/crates/smppkit/examples): send, receive, a small SMSC server, test with the mock SMSC
-- [Changelog](https://github.com/smppkit/smppkit/blob/main/CHANGELOG.md)
+- [Changelog](https://github.com/smppkit/smppkit/blob/main/CHANGELOG.md): changes and migration guides
