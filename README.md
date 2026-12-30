@@ -21,7 +21,7 @@ it without a real SMSC.
 
 ```toml
 [dependencies]
-smppkit = "0.2"
+smppkit = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -146,7 +146,7 @@ a busy SMSC, and `MockSmsc::start_v34()` an older one.
 With the `tls` feature, on [rustls](https://github.com/rustls/rustls):
 
 ```toml
-smppkit = { version = "0.2", features = ["tls"] }
+smppkit = { version = "0.3", features = ["tls"] }
 ```
 
 ```rust
@@ -168,7 +168,7 @@ In your tests, with the `testkit` feature:
 
 ```toml
 [dev-dependencies]
-smppkit = { version = "0.2", features = ["testkit"] }
+smppkit = { version = "0.3", features = ["testkit"] }
 ```
 
 ```rust
@@ -306,14 +306,15 @@ A feature only adds things: it never turns another one on, nor changes its behav
 
 ## Status
 
-Young project: the API can still change between 0.x versions. To update from 0.1.0,
-see [the migration guide](https://github.com/smppkit/smppkit/blob/main/CHANGELOG.md#migrating-from-010).
+Young project: the API can still change between 0.x versions. To update from 0.2.0,
+see [the migration guide](https://github.com/smppkit/smppkit/blob/main/CHANGELOG.md#migrating-from-020).
 
 Besides its own test suite, smppkit was tested in December 2026 against other SMPP
 implementations:
 
 - the client, against SMSCs built with [jSMPP](https://github.com/opentelecoms-org/jsmpp) and [Cloudhopper](https://github.com/fizzed/cloudhopper-smpp);
 - the mock SMSC, with jSMPP, Cloudhopper, [smpplib](https://github.com/python-smpplib/python-smpplib) and the [Kannel](https://www.kannel.org/) gateway as clients;
+- `submit_multi`, `query_sm`, `cancel_sm` and `replace_sm`: the client against a jSMPP server, and the mock SMSC and the server with jSMPP as client;
 - SMPP 5.0 broadcasts: the client against a jSMPP server, and the mock SMSC with [node-smpp](https://github.com/farhadi/node-smpp) as client.
 
 Reports from your SMSC are very welcome in the

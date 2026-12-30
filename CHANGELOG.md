@@ -2,21 +2,44 @@
 
 ## Unreleased
 
-One message for several destinations, `submit_multi`, in the client, the server and the mock SMSC (#120):
+## 0.3.0 - 2026-12-30
 
-- Client: `Session::submit_multi`, with `SubmitMulti::from_message`. The destinations that the SMSC refused are in `SubmitMultiResp::unsuccessful`.
-- Server: `Handler::submit_multi`. By default it refuses with `ESME_RINVCMDID`, now in a `submit_multi_resp` instead of a `generic_nack`. `SubmitMulti::to_message` and `Destination::refused` help to answer.
-- In the rate limits of the client and of the server, it counts once per destination.
-- Mock SMSC: one `SubmittedMessage` per destination, with the new field `distribution_list`. `MockSmsc::refuse_destination` refuses a number, and `on_submit_multi` scripts the answer, also in the script file of the command line.
+Follow, change or cancel a message, send one message to several numbers, and faster
+encoding.
 
-Query, cancel and replace a message, in the client, the server and the mock SMSC (#119):
+### Migrating from 0.2.0
 
-- Client: `Session::query`, `Session::cancel` and `Session::replace`. `QuerySm::for_message`, `CancelSm::for_message` and `ReplaceSm::for_message` build the request from the message.
-- Server: `Handler::query`, `Handler::cancel` and `Handler::replace`. By default they refuse with `ESME_RINVCMDID`, now in the response of the request instead of a `generic_nack`.
-- Mock SMSC: it answers the three requests, and `on_query`, `on_cancel` and `on_replace` script them, also in the script file of the command line. `SubmittedMessage` has the new fields `service_type`, `state`, `final_date` and `replaced`. The receipt of a cancelled message says `DELETED`.
-- `QuerySmResp::new`, `ReplaceSm::content` and `receipt::format_absolute_time`.
+Most applications have nothing to change.
 
-Performance:
+- `testkit::SubmittedMessage` has new fields: `service_type`, `distribution_list`, `replaced`, `state` and `final_date`. Code that only reads it does not change. If you create one, add them; if you destructure one, add `..` (#119, #120).
+- The mock SMSC answers `query_sm`, `cancel_sm`, `replace_sm` and `submit_multi`. Before, it refused them with a `generic_nack` and `ESME_RINVCMDID`. To test a refusal, script it: `smsc.on_query().reply(CommandStatus::ESME_RINVCMDID)` (#119, #120).
+- Without the new methods of `Handler`, the server still refuses these requests with `ESME_RINVCMDID`, but in the response of the request, such as `query_sm_resp`, instead of a `generic_nack` (#119, #120).
+
+### Client (feature `client`)
+
+- `Session::query`, `Session::cancel` and `Session::replace`. `QuerySm::for_message`, `CancelSm::for_message` and `ReplaceSm::for_message` build the request from the message (#119).
+- `Session::submit_multi`, with `SubmitMulti::from_message`. The destinations that the SMSC refused are in `SubmitMultiResp::unsuccessful`. It counts once per destination in `Client::messages_per_second` (#120).
+
+### Server (feature `server`)
+
+- `Handler::query`, `Handler::cancel` and `Handler::replace` (#119).
+- `Handler::submit_multi`. `SubmitMulti::to_message` and `Destination::refused` help to answer. It counts once per destination in `Limits::messages_per_second` (#120).
+
+### Codec and messages
+
+- `QuerySmResp::new`, `ReplaceSm::content` and `receipt::format_absolute_time` (#119).
+
+### Mock SMSC (feature `testkit`)
+
+- It follows each message, in `SubmittedMessage::state`: `Enroute`, then `Delivered` after its receipt, or `Deleted` once cancelled. The receipt of a cancelled message says `DELETED` (#119).
+- `on_query`, `on_cancel` and `on_replace` script the answers (#119).
+- A `submit_multi` gives one `SubmittedMessage` per destination. `MockSmsc::refuse_destination` refuses a number, and `on_submit_multi` scripts the answer (#120).
+
+### Command line (`smppkit-cli`, not on crates.io)
+
+- `query_sm`, `cancel_sm`, `replace_sm` and `submit_multi` in the script of the mock (#119, #120).
+
+### Performance
 
 - Faster encoding of `submit_sm`, `deliver_sm` and message responses, and fewer system calls in the client and the server: PDUs that wait are written together, and the client reads through a buffer. No change of the API nor of the bytes on the wire. New benchmark in `bench/` (#118).
 
