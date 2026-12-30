@@ -47,6 +47,37 @@ pub(super) fn write_pdu(
     Ok(())
 }
 
+/// Appends a whole PDU, with the body that `write_body` appends to `out`. No copy,
+/// unlike [`write_pdu`]: for the PDUs sent for each message. Writes nothing on error.
+pub(super) fn write_pdu_with(
+    out: &mut Vec<u8>,
+    command_id: CommandId,
+    command_status: CommandStatus,
+    sequence_number: u32,
+    write_body: impl FnOnce(&mut Vec<u8>) -> Result<(), EncodeError>,
+) -> Result<(), EncodeError> {
+    let start = out.len();
+    Header {
+        command_length: 0, // known after the body
+        command_id,
+        command_status,
+        sequence_number,
+    }
+    .encode(out);
+    let body_start = out.len();
+    let written = write_body(out).and_then(|()| command_length(out.len() - body_start));
+    match written {
+        Ok(len) => {
+            out[start..start + 4].copy_from_slice(&len.to_be_bytes());
+            Ok(())
+        }
+        Err(e) => {
+            out.truncate(start);
+            Err(e)
+        }
+    }
+}
+
 /// SMPP PDU header (spec section 3.2): four big-endian `u32` fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {

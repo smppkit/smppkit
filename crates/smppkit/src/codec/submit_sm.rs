@@ -4,10 +4,10 @@
 //! `deliver_sm` has the same wire body as `submit_sm`; both use [`SubmitSm`].
 
 use super::{
-    CommandId, CommandStatus, DataCoding, DecodeError, EncodeError, EsmClass, Header,
+    CommandId, CommandStatus, DataCoding, DecodeError, EncodeError, EsmClass, HEADER_LEN,
     RegisteredDelivery, Tlv,
     buf::{Reader, validate_cstr, write_short_message, write_tlvs},
-    header::command_length,
+    header::write_pdu_with,
     message_resp::message_resp,
 };
 
@@ -226,40 +226,39 @@ impl SubmitSm {
         validate_cstr("schedule_delivery_time", &self.schedule_delivery_time, 16)?;
         validate_cstr("validity_period", &self.validity_period, 16)?;
 
-        let mut body = Vec::new();
-        body.extend_from_slice(self.service_type.as_bytes());
-        body.push(0);
-        body.push(self.source_addr_ton);
-        body.push(self.source_addr_npi);
-        body.extend_from_slice(self.source_addr.as_bytes());
-        body.push(0);
-        body.push(self.dest_addr_ton);
-        body.push(self.dest_addr_npi);
-        body.extend_from_slice(self.destination_addr.as_bytes());
-        body.push(0);
-        body.push(self.esm_class.0);
-        body.push(self.protocol_id);
-        body.push(self.priority_flag);
-        body.extend_from_slice(self.schedule_delivery_time.as_bytes());
-        body.push(0);
-        body.extend_from_slice(self.validity_period.as_bytes());
-        body.push(0);
-        body.push(self.registered_delivery.0);
-        body.push(self.replace_if_present_flag);
-        body.push(self.data_coding.0);
-        body.push(self.sm_default_msg_id);
-        write_short_message(&mut body, &self.short_message)?;
-        write_tlvs(&mut body, &self.tlvs)?;
-
-        Header {
-            command_length: command_length(body.len())?,
+        // The addresses and the fields of one byte take about 64 bytes.
+        out.reserve(HEADER_LEN + 64 + self.short_message.len());
+        write_pdu_with(
+            out,
             command_id,
-            command_status: CommandStatus::ESME_ROK,
+            CommandStatus::ESME_ROK,
             sequence_number,
-        }
-        .encode(out);
-        out.extend_from_slice(&body);
-        Ok(())
+            |out| {
+                out.extend_from_slice(self.service_type.as_bytes());
+                out.push(0);
+                out.push(self.source_addr_ton);
+                out.push(self.source_addr_npi);
+                out.extend_from_slice(self.source_addr.as_bytes());
+                out.push(0);
+                out.push(self.dest_addr_ton);
+                out.push(self.dest_addr_npi);
+                out.extend_from_slice(self.destination_addr.as_bytes());
+                out.push(0);
+                out.push(self.esm_class.0);
+                out.push(self.protocol_id);
+                out.push(self.priority_flag);
+                out.extend_from_slice(self.schedule_delivery_time.as_bytes());
+                out.push(0);
+                out.extend_from_slice(self.validity_period.as_bytes());
+                out.push(0);
+                out.push(self.registered_delivery.0);
+                out.push(self.replace_if_present_flag);
+                out.push(self.data_coding.0);
+                out.push(self.sm_default_msg_id);
+                write_short_message(out, &self.short_message)?;
+                write_tlvs(out, &self.tlvs)
+            },
+        )
     }
 }
 

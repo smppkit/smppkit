@@ -9,6 +9,10 @@ Query, cancel and replace a message, in the client, the server and the mock SMSC
 - Mock SMSC: it answers the three requests, and `on_query`, `on_cancel` and `on_replace` script them, also in the script file of the command line. `SubmittedMessage` has the new fields `service_type`, `state`, `final_date` and `replaced`. The receipt of a cancelled message says `DELETED`.
 - `QuerySmResp::new`, `ReplaceSm::content` and `receipt::format_absolute_time`.
 
+Performance:
+
+- Faster encoding of `submit_sm`, `deliver_sm` and message responses, and fewer system calls in the client and the server: PDUs that wait are written together, and the client reads through a buffer. No change of the API nor of the bytes on the wire. New benchmark in `bench/` (#118).
+
 ## 0.2.0 - 2026-12-28
 
 An SMSC server, SMPP 5.0, automatic reconnection, and typed fields. Some changes

@@ -14,6 +14,10 @@ use crate::codec::{CommandStatus, EncodeError, HeaderOnlyBody, Pdu, SmppVersion,
 /// Highest `sequence_number` (§3.2).
 const MAX_SEQUENCE: u32 = 0x7FFF_FFFF;
 
+/// Once a write has this many bytes, the next PDUs wait for the next one: a slow
+/// peer must be able to take it all before the timeout.
+const MAX_BATCH: usize = 16 * 1024;
+
 /// A response and its `command_status`.
 pub(crate) type Response = (Pdu, CommandStatus);
 
@@ -289,20 +293,29 @@ pub(crate) struct WriteQueue {
 }
 
 impl WriteQueue {
-    /// Writes to the stream until the session closes, then closes the stream.
+    /// Writes to the stream until the session closes, then closes the stream. The
+    /// PDUs that wait are written together, up to [`MAX_BATCH`].
     /// Ends early if the connection is broken or stuck.
     pub(crate) async fn write_to<W: AsyncWrite + Unpin>(
         mut self,
         mut writer: W,
         timeout: Duration,
     ) {
-        while let Some(frame) = self.rx.recv().await {
+        while let Some(mut batch) = self.rx.recv().await {
+            let mut count = 1;
+            while batch.len() < MAX_BATCH {
+                let Ok(frame) = self.rx.try_recv() else {
+                    break;
+                };
+                batch.extend_from_slice(&frame);
+                count += 1;
+            }
             let write = async {
-                writer.write_all(&frame).await?;
+                writer.write_all(&batch).await?;
                 writer.flush().await
             };
             match time::timeout(timeout, write).await {
-                Ok(Ok(())) => self.len.send_modify(|len| *len -= 1),
+                Ok(Ok(())) => self.len.send_modify(|len| *len -= count),
                 _ => return,
             }
         }
@@ -312,6 +325,10 @@ impl WriteQueue {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
     use super::*;
 
     #[test]
@@ -319,5 +336,66 @@ mod tests {
         assert_eq!(next_sequence(1), 2);
         assert_eq!(next_sequence(0x7FFF_FFFE), 0x7FFF_FFFF);
         assert_eq!(next_sequence(0x7FFF_FFFF), 1);
+    }
+
+    /// Keeps each write apart.
+    #[derive(Default)]
+    struct Writes(Vec<Vec<u8>>);
+
+    impl AsyncWrite for &mut Writes {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The writes for these PDUs, all queued before the first write.
+    async fn writes_for(frames: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let len = Arc::new(watch::channel(0).0);
+        let sender = FrameSender {
+            tx,
+            len: Arc::clone(&len),
+        };
+        for frame in frames {
+            assert!(sender.send(frame.clone()));
+        }
+        drop(sender);
+        let queue = WriteQueue {
+            rx,
+            len: Arc::clone(&len),
+        };
+        let mut writes = Writes::default();
+        queue.write_to(&mut writes, Duration::from_secs(1)).await;
+        assert_eq!(*len.borrow(), 0, "every PDU is counted as written");
+        writes.0
+    }
+
+    #[tokio::test]
+    async fn waiting_pdus_are_written_together() {
+        let writes = writes_for(&[vec![1; 16], vec![2; 20], vec![3; 16]]).await;
+        assert_eq!(writes, [[vec![1; 16], vec![2; 20], vec![3; 16]].concat()]);
+    }
+
+    #[tokio::test]
+    async fn one_write_is_limited() {
+        let last = vec![2; 16];
+        // Just under the limit: one more PDU. At the limit: it waits.
+        let under = vec![1; MAX_BATCH - 1];
+        let writes = writes_for(&[under.clone(), last.clone()]).await;
+        assert_eq!(writes, [[under, last.clone()].concat()]);
+        let full = vec![1; MAX_BATCH];
+        let writes = writes_for(&[full.clone(), last.clone()]).await;
+        assert_eq!(writes, [full, last]);
     }
 }

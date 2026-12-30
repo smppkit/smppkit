@@ -333,6 +333,19 @@ A failure leaves its input in `fuzz/artifacts/decode/`. Replay it with
 `cargo +nightly fuzz run decode <file>`, then add its bytes to the tests with the fix.
 It also runs every week on GitHub.
 
+### Benchmark
+
+`bench/` compares smppkit with [smpp34](https://crates.io/crates/smpp34): encoding,
+decoding, and `submit_sm` round trips over local TCP. Run it on an idle machine, since
+it uses all the cores:
+
+```sh
+./bench/run.sh
+```
+
+It takes about 3 minutes. Compare the two crates on the same machine, not the numbers
+of two machines.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](https://github.com/smppkit/smppkit/blob/main/LICENSE-APACHE)

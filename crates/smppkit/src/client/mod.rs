@@ -91,7 +91,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -1170,10 +1170,12 @@ async fn run_connection<T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static
     deliver_tx: &mpsc::Sender<SubmitSm>,
 ) {
     let link = &bound.link;
+    // Several responses in one read.
+    let reader = BufReader::new(bound.reader);
     let writer = tokio::spawn(bound.queue.write_to(bound.writer, config.request_timeout));
     // The first one to end ends the connection.
     tokio::select! {
-        () = read_loop(bound.reader, link, config.max_pdu_len, deliver_tx) => {}
+        () = read_loop(reader, link, config.max_pdu_len, deliver_tx) => {}
         () = link.keep_alive(config.enquire_link_interval) => {}
         _ = writer => {}
     }

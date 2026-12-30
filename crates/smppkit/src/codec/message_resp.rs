@@ -3,9 +3,9 @@
 //! `query_broadcast_sm_resp`.
 
 use super::{
-    CommandId, CommandStatus, DecodeError, EncodeError, Tlv,
+    CommandId, CommandStatus, DecodeError, EncodeError, HEADER_LEN, Tlv,
     buf::{Reader, write_cstr, write_tlvs},
-    header::write_pdu,
+    header::write_pdu_with,
 };
 
 pub(super) fn decode(body: &[u8]) -> Result<(String, Vec<Tlv>), DecodeError> {
@@ -24,10 +24,11 @@ pub(super) fn encode(
     message_id: &str,
     tlvs: &[Tlv],
 ) -> Result<(), EncodeError> {
-    let mut body = Vec::new();
-    write_cstr(&mut body, "message_id", message_id, 64)?;
-    write_tlvs(&mut body, tlvs)?;
-    write_pdu(out, command_id, status, sequence_number, &body)
+    out.reserve(HEADER_LEN + message_id.len() + 1);
+    write_pdu_with(out, command_id, status, sequence_number, |out| {
+        write_cstr(out, "message_id", message_id, 64)?;
+        write_tlvs(out, tlvs)
+    })
 }
 
 /// Implements the codec of a response with the fields `message_id` and `tlvs`.
