@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Mock SMSC: a request with an invalid body gets an error in its own response, and the session stays open. Before, the mock closed the connection. It still does when `command_length` is invalid (#40).
 - Dependabot updates the dependencies and the GitHub Actions once a month (#127).
 - Tests: `time` 0.3.47 or later, for RUSTSEC-2026-0009. The library does not use it. Running the tests now needs Rust 1.88, using the library still 1.85 (#130).
 

@@ -61,6 +61,15 @@ async fn skip<R: AsyncRead + Unpin>(reader: &mut R, mut len: usize) -> io::Resul
     Ok(())
 }
 
+/// Status that says why a body is invalid.
+#[cfg(any(feature = "server", feature = "testkit"))]
+pub(crate) fn body_error(e: &DecodeError) -> CommandStatus {
+    match e {
+        DecodeError::Tlv { .. } => CommandStatus::ESME_RINVOPTPARSTREAM,
+        _ => CommandStatus::ESME_RINVCMDLEN,
+    }
+}
+
 /// Encodes one PDU of at most `max` bytes, header included.
 pub(crate) fn encode_pdu(
     pdu: &Pdu,

@@ -52,14 +52,14 @@ use tokio::time::sleep;
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
 use crate::codec::{
-    BindResp, BroadcastSm, BroadcastSmResp, CancelBroadcastSm, CancelSm, CommandStatus, DataCoding,
-    DataSm, DataSmResp, DecodeError, Destination, EncodeError, EsmClass, HeaderOnlyBody,
-    MAX_PDU_LEN, Pdu, QueryBroadcastSmResp, QuerySmResp, ReplaceSm, SmppVersion, SubmitMulti,
-    SubmitMultiResp, SubmitSm, SubmitSmResp, Tlv,
+    BindResp, BroadcastSm, BroadcastSmResp, CancelBroadcastSm, CancelSm, CommandId, CommandStatus,
+    DataCoding, DataSm, DataSmResp, DecodeError, Destination, EncodeError, EsmClass,
+    HeaderOnlyBody, MAX_PDU_LEN, Pdu, QueryBroadcastSmResp, QuerySmResp, ReplaceSm, SmppVersion,
+    SubmitMulti, SubmitMultiResp, SubmitSm, SubmitSmResp, Tlv,
 };
 use crate::privacy::mask_receipt_text;
 use crate::receipt::{DeliveryReceipt, MessageState, format_absolute_time, format_date};
-use crate::session::{Incoming, encode_pdu, read_pdu};
+use crate::session::{Incoming, body_error, encode_pdu, read_pdu};
 
 use receipts::ReceiptQueue;
 pub use script::MockRule;
@@ -335,8 +335,15 @@ pub enum MockEvent {
         /// The unknown `sequence_number`.
         sequence_number: u32,
     },
-    /// The ESME sent bytes that are not a valid PDU. The mock closes the
-    /// connection.
+    /// The ESME sent bytes that are not a valid PDU.
+    ///
+    /// With an invalid body, the mock refuses the request in its own response:
+    /// `ESME_RINVOPTPARSTREAM` for a TLV, `ESME_RINVCMDLEN` for the rest. The
+    /// session goes on, and the script does not count this request. An invalid
+    /// body in a response is not answered.
+    ///
+    /// With an invalid `command_length`, the next PDU cannot be found: the mock
+    /// closes the connection.
     DecodeFailed {
         /// Address of the ESME.
         peer: SocketAddr,
@@ -1053,8 +1060,23 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 let error = DecodeError::InvalidLength(header.command_length);
                 return decode_failed(state, peer, error);
             }
-            Incoming::Invalid(error) | Incoming::InvalidBody(_, error) => {
-                return decode_failed(state, peer, error);
+            Incoming::Invalid(error) => return decode_failed(state, peer, error),
+            Incoming::InvalidBody(header, error) => {
+                let status = body_error(&error);
+                decode_failed(state, peer, error);
+                let version = state.lock().unwrap().version_of(conn_id);
+                let refused = refuse_invalid(header.command_id, status, bind_kind, version);
+                if let Some((pdu, status)) = refused {
+                    let refused = WriteCommand::Send(Outgoing {
+                        pdu,
+                        sequence_number: header.sequence_number,
+                        status,
+                    });
+                    if tx.send(refused).is_err() {
+                        return;
+                    }
+                }
+                continue;
             }
         };
         state.lock().unwrap().emit(MockEvent::Received {
@@ -1109,9 +1131,11 @@ async fn read_loop<R: AsyncRead + Unpin>(
             sleep(step.delay).await;
         }
         let command = match step.action {
-            Action::Reply(status) if !status.is_ok() => {
-                Some(send(with_congestion(refusal(&pdu, status), state, conn_id)))
-            }
+            Action::Reply(status) if !status.is_ok() => Some(send(with_congestion(
+                refusal(pdu.command_id(), status),
+                state,
+                conn_id,
+            ))),
             action => {
                 let answer = accept(pdu, &mut bind_kind, state, &tx, conn_id);
                 match action {
@@ -1187,14 +1211,7 @@ fn check_session_rules(
         (Pdu::BindTransmitter(_) | Pdu::BindReceiver(_) | Pdu::BindTransceiver(_), None) => {
             return None;
         }
-        // `data_sm` does not exist in 3.3.
-        (Pdu::DataSm(_), Some(_)) if !version.supports_tlvs() => {
-            return Some(nack(CommandStatus::ESME_RINVCMDID));
-        }
-        // The broadcast requests do not exist before 5.0.
-        (pdu, Some(_))
-            if pdu.command_id().is_broadcast_request() && !version.supports_broadcast() =>
-        {
+        (pdu, Some(_)) if is_too_recent(pdu.command_id(), version) => {
             return Some(nack(CommandStatus::ESME_RINVCMDID));
         }
         (
@@ -1212,7 +1229,32 @@ fn check_session_rules(
         (Pdu::EnquireLink(_) | Pdu::Unbind(_), Some(_)) => return None,
         _ => CommandStatus::ESME_RINVBNDSTS,
     };
-    Some(refusal(pdu, status))
+    Some(refusal(pdu.command_id(), status))
+}
+
+/// Whether a request does not exist in the version of the session: `data_sm` before
+/// 3.4, and the broadcast requests before 5.0.
+fn is_too_recent(command: CommandId, version: SmppVersion) -> bool {
+    command == CommandId::DataSm && !version.supports_tlvs()
+        || command.is_broadcast_request() && !version.supports_broadcast()
+}
+
+/// Returns the answer to a PDU with an invalid body, if it expects one.
+fn refuse_invalid(
+    command: CommandId,
+    status: CommandStatus,
+    bind_kind: Option<BindKind>,
+    version: SmppVersion,
+) -> Option<(Pdu, CommandStatus)> {
+    // These have no response (§4.1.7, §4.12).
+    let one_way = matches!(command, CommandId::Outbind | CommandId::AlertNotification);
+    if command.is_response() || one_way {
+        return None;
+    }
+    if bind_kind.is_some() && is_too_recent(command, version) {
+        return Some(nack(CommandStatus::ESME_RINVCMDID));
+    }
+    Some(refusal(command, status))
 }
 
 /// Applies a request that passed [`check_session_rules`], and returns its answer.
@@ -1255,7 +1297,7 @@ fn accept(
             ref destination_addr,
             ..
         }) if s.refused.contains_key(destination_addr) => {
-            return refusal(&pdu, s.refused[destination_addr]);
+            return refusal(pdu.command_id(), s.refused[destination_addr]);
         }
         Pdu::SubmitMulti(multi) => {
             let (resp, status) = s.record_multi(conn_id, &multi);
@@ -1274,12 +1316,12 @@ fn accept(
             let found = s.find_messages(conn_id, &q.message_id, source).next();
             match found.map(|message| message.status()) {
                 Some(status) => Pdu::QuerySmResp(status),
-                None => return refusal(&pdu, CommandStatus::ESME_RQUERYFAIL),
+                None => return refusal(pdu.command_id(), CommandStatus::ESME_RQUERYFAIL),
             }
         }
         Pdu::CancelSm(ref c) => {
             if !s.cancel_messages(conn_id, c) {
-                return refusal(&pdu, CommandStatus::ESME_RCANCELFAIL);
+                return refusal(pdu.command_id(), CommandStatus::ESME_RCANCELFAIL);
             }
             Pdu::CancelSmResp(HeaderOnlyBody)
         }
@@ -1291,7 +1333,7 @@ fn accept(
             response
         }
         Pdu::BroadcastSm(ref broadcast) if misses_a_tlv(broadcast) => {
-            return refusal(&pdu, CommandStatus::ESME_RMISSINGOPTPARAM);
+            return refusal(pdu.command_id(), CommandStatus::ESME_RMISSINGOPTPARAM);
         }
         // The other values are reserved (SMPP 5.0 §4.7.22).
         Pdu::BroadcastSm(broadcast) if broadcast.replace_if_present_flag == 1 => {
@@ -1312,12 +1354,12 @@ fn accept(
             let source = (q.source_addr_ton, q.source_addr_npi, &*q.source_addr);
             match s.find_broadcast(conn_id, &q.message_id, source, &q.tlvs) {
                 Some(broadcast) => Pdu::QueryBroadcastSmResp(broadcast.status()),
-                None => return refusal(&pdu, CommandStatus::ESME_RBCASTQUERYFAIL),
+                None => return refusal(pdu.command_id(), CommandStatus::ESME_RBCASTQUERYFAIL),
             }
         }
         Pdu::CancelBroadcastSm(ref c) => {
             if !s.cancel_broadcasts(conn_id, c) {
-                return refusal(&pdu, CommandStatus::ESME_RBCASTCANCELFAIL);
+                return refusal(pdu.command_id(), CommandStatus::ESME_RBCASTCANCELFAIL);
             }
             Pdu::CancelBroadcastSmResp(HeaderOnlyBody)
         }
@@ -1408,26 +1450,26 @@ fn message_id(n: u32, version: SmppVersion) -> String {
 
 /// Refuses a request with its own response PDU. `generic_nack` is only for a
 /// command that the mock does not know (§4.3).
-fn refusal(request: &Pdu, status: CommandStatus) -> (Pdu, CommandStatus) {
+fn refusal(request: CommandId, status: CommandStatus) -> (Pdu, CommandStatus) {
     let bind_resp = BindResp {
         system_id: String::new(),
         tlvs: vec![],
     };
     let response = match request {
-        Pdu::BindTransmitter(_) => Pdu::BindTransmitterResp(bind_resp),
-        Pdu::BindReceiver(_) => Pdu::BindReceiverResp(bind_resp),
-        Pdu::BindTransceiver(_) => Pdu::BindTransceiverResp(bind_resp),
-        Pdu::SubmitSm(_) => Pdu::SubmitSmResp(SubmitSmResp::default()),
-        Pdu::DataSm(_) => Pdu::DataSmResp(DataSmResp::default()),
-        Pdu::SubmitMulti(_) => Pdu::SubmitMultiResp(SubmitMultiResp::default()),
-        Pdu::QuerySm(_) => Pdu::QuerySmResp(QuerySmResp::default()),
-        Pdu::CancelSm(_) => Pdu::CancelSmResp(HeaderOnlyBody),
-        Pdu::ReplaceSm(_) => Pdu::ReplaceSmResp(HeaderOnlyBody),
-        Pdu::BroadcastSm(_) => Pdu::BroadcastSmResp(BroadcastSmResp::default()),
-        Pdu::QueryBroadcastSm(_) => Pdu::QueryBroadcastSmResp(QueryBroadcastSmResp::default()),
-        Pdu::CancelBroadcastSm(_) => Pdu::CancelBroadcastSmResp(HeaderOnlyBody),
-        Pdu::EnquireLink(_) => Pdu::EnquireLinkResp(HeaderOnlyBody),
-        Pdu::Unbind(_) => Pdu::UnbindResp(HeaderOnlyBody),
+        CommandId::BindTransmitter => Pdu::BindTransmitterResp(bind_resp),
+        CommandId::BindReceiver => Pdu::BindReceiverResp(bind_resp),
+        CommandId::BindTransceiver => Pdu::BindTransceiverResp(bind_resp),
+        CommandId::SubmitSm => Pdu::SubmitSmResp(SubmitSmResp::default()),
+        CommandId::DataSm => Pdu::DataSmResp(DataSmResp::default()),
+        CommandId::SubmitMulti => Pdu::SubmitMultiResp(SubmitMultiResp::default()),
+        CommandId::QuerySm => Pdu::QuerySmResp(QuerySmResp::default()),
+        CommandId::CancelSm => Pdu::CancelSmResp(HeaderOnlyBody),
+        CommandId::ReplaceSm => Pdu::ReplaceSmResp(HeaderOnlyBody),
+        CommandId::BroadcastSm => Pdu::BroadcastSmResp(BroadcastSmResp::default()),
+        CommandId::QueryBroadcastSm => Pdu::QueryBroadcastSmResp(QueryBroadcastSmResp::default()),
+        CommandId::CancelBroadcastSm => Pdu::CancelBroadcastSmResp(HeaderOnlyBody),
+        CommandId::EnquireLink => Pdu::EnquireLinkResp(HeaderOnlyBody),
+        CommandId::Unbind => Pdu::UnbindResp(HeaderOnlyBody),
         _ => return nack(CommandStatus::ESME_RINVCMDID),
     };
     (response, status)

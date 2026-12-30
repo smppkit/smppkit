@@ -5,8 +5,8 @@
 //! deliver_sm delivery, and session-rule enforcement.
 
 use smppkit::codec::{
-    BindBody, CommandStatus, DecodeError, DeliverSmResp, EsmClass, HeaderOnlyBody, MAX_PDU_LEN,
-    Pdu, SubmitSm,
+    BindBody, CommandId, CommandStatus, DecodeError, DeliverSmResp, EsmClass, HEADER_LEN, Header,
+    HeaderOnlyBody, MAX_PDU_LEN, Pdu, SubmitSm,
 };
 use smppkit::testkit::{MockError, MockEvent, MockEvents, MockSmsc};
 use std::time::Duration;
@@ -780,8 +780,32 @@ async fn events_report_the_whole_session() {
     }
 }
 
+// ── invalid PDUs ──────────────────────────────────────────────────────────────
+
+/// A PDU with this body, valid or not, and `sequence_number` 9.
+fn raw_pdu(command_id: CommandId, body: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    Header {
+        command_length: u32::try_from(HEADER_LEN + body.len()).unwrap(),
+        command_id,
+        command_status: CommandStatus::ESME_ROK,
+        sequence_number: 9,
+    }
+    .encode(&mut bytes);
+    bytes.extend(body);
+    bytes
+}
+
+/// The body of a `submit_sm`, then a TLV that announces 2 bytes and has one.
+fn body_with_a_cut_tlv() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    submit_body("1", "2", b"x").encode(1, &mut bytes).unwrap();
+    bytes.extend([0x02, 0x04, 0x00, 0x02, 0x01]);
+    bytes[HEADER_LEN..].to_vec()
+}
+
 #[tokio::test]
-async fn malformed_pdu_is_reported_then_disconnected() {
+async fn invalid_bind_is_reported_and_refused() {
     let smsc = MockSmsc::start().await;
     let mut events = smsc.events();
     let mut s = connect(smsc.port()).await;
@@ -799,15 +823,95 @@ async fn malformed_pdu_is_reported_then_disconnected() {
     .await
     .unwrap();
 
+    let (pdu, seq, status) = recv_pdu(&mut s).await;
+    assert!(matches!(pdu, Pdu::BindTransmitterResp(_)), "{pdu:?}");
+    assert_eq!((seq, status), (1, CommandStatus::ESME_RINVCMDLEN));
+
     assert_eq!(events.recv().await, Some(MockEvent::Connected { peer }));
+    let error = DecodeError::MissingNul { field: "system_id" };
     assert_eq!(
         events.recv().await,
-        Some(MockEvent::DecodeFailed {
-            peer,
-            error: DecodeError::MissingNul { field: "system_id" },
-        })
+        Some(MockEvent::DecodeFailed { peer, error })
     );
-    assert_eq!(events.recv().await, Some(MockEvent::Disconnected { peer }));
+
+    // The connection is still open, and not bound.
+    send_pdu(
+        &mut s,
+        Pdu::BindTransmitter(bind_body()),
+        2,
+        CommandStatus::ESME_ROK,
+    )
+    .await;
+    assert_eq!(recv_pdu(&mut s).await.2, CommandStatus::ESME_ROK);
+}
+
+#[tokio::test]
+async fn invalid_body_is_refused_and_the_session_goes_on() {
+    let smsc = MockSmsc::start().await;
+    // The invalid requests do not count: this is for the valid one below.
+    smsc.on_submit()
+        .nth(1)
+        .reply(CommandStatus::ESME_RTHROTTLED);
+    let mut s = bound(&smsc, Pdu::BindTransceiver, "esme").await;
+
+    for (command_id, body, status) in [
+        (
+            CommandId::SubmitSm,
+            body_with_a_cut_tlv(),
+            CommandStatus::ESME_RINVOPTPARSTREAM,
+        ),
+        (CommandId::SubmitSm, vec![], CommandStatus::ESME_RINVCMDLEN),
+        (CommandId::QuerySm, vec![], CommandStatus::ESME_RINVCMDLEN),
+        (CommandId::DataSm, vec![], CommandStatus::ESME_RINVCMDLEN),
+    ] {
+        s.write_all(&raw_pdu(command_id, &body)).await.unwrap();
+        let (pdu, seq, got) = recv_pdu(&mut s).await;
+        let response = CommandId::from(u32::from(command_id) | 0x8000_0000);
+        assert_eq!((pdu.command_id(), seq, got), (response, 9, status));
+    }
+    assert!(smsc.submitted().is_empty());
+
+    let pdu = Pdu::SubmitSm(submit_body("1", "2", b"x"));
+    send_pdu(&mut s, pdu.clone(), 10, CommandStatus::ESME_ROK).await;
+    assert_eq!(recv_pdu(&mut s).await.2, CommandStatus::ESME_RTHROTTLED);
+    send_pdu(&mut s, pdu, 11, CommandStatus::ESME_ROK).await;
+    assert_eq!(recv_pdu(&mut s).await.2, CommandStatus::ESME_ROK);
+}
+
+/// A request that is not in the version of the session has no response of its own.
+#[tokio::test]
+async fn invalid_body_of_a_request_from_a_later_version() {
+    for (smsc, command_id) in [
+        (MockSmsc::start_v33().await, CommandId::DataSm),
+        (MockSmsc::start_v34().await, CommandId::BroadcastSm),
+    ] {
+        let mut s = bound(&smsc, Pdu::BindTransmitter, "esme").await;
+        s.write_all(&raw_pdu(command_id, &[])).await.unwrap();
+        let (pdu, seq, status) = recv_pdu(&mut s).await;
+        assert!(matches!(pdu, Pdu::GenericNack(_)), "{pdu:?}");
+        assert_eq!((seq, status), (9, CommandStatus::ESME_RINVCMDID));
+    }
+}
+
+/// A response, or a PDU without a response, is never answered.
+#[tokio::test]
+async fn invalid_body_without_an_answer() {
+    let smsc = MockSmsc::start().await;
+    let mut events = smsc.events();
+    let mut s = bound(&smsc, Pdu::BindTransceiver, "esme").await;
+    for command_id in [
+        CommandId::DeliverSmResp,
+        CommandId::Outbind,
+        CommandId::AlertNotification,
+    ] {
+        // One byte, without a NUL terminator.
+        s.write_all(&raw_pdu(command_id, b"A")).await.unwrap();
+        wait_for(&mut events, |e| matches!(e, MockEvent::DecodeFailed { .. })).await;
+    }
+    let enquire_link = Pdu::EnquireLink(HeaderOnlyBody);
+    send_pdu(&mut s, enquire_link, 10, CommandStatus::ESME_ROK).await;
+    let (pdu, seq, _) = recv_pdu(&mut s).await;
+    assert_eq!((pdu, seq), (Pdu::EnquireLinkResp(HeaderOnlyBody), 10));
 }
 
 #[tokio::test]
