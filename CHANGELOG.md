@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Examples: `otp` sends a code that expires, `relay` passes messages on to another SMSC and brings the receipts back, and `crates/smppkit-cli/examples/python` tests a Python application in CI with the mock (#132).
 - Mock SMSC: a request with an invalid body gets an error in its own response, and the session stays open. Before, the mock closed the connection. It still does when `command_length` is invalid (#40).
 - API docs: the right SMPP 3.4 section for `bind_receiver` and the bind responses (#18).
 - Dependabot updates the dependencies and the GitHub Actions once a month (#127).

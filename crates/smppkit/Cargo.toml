@@ -109,6 +109,17 @@ required-features = ["client"]
 name = "smsc"
 required-features = ["server"]
 
+# `test`: their tests run with `cargo test`, those that need the mock only with `testkit`.
+[[example]]
+name = "otp"
+required-features = ["client"]
+test = true
+
+[[example]]
+name = "relay"
+required-features = ["client", "server"]
+test = true
+
 [[example]]
 name = "test_with_mock"
 required-features = ["client", "testkit"]

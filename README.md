@@ -249,6 +249,11 @@ To replay failures with an application in any language, give the mock a script:
 - `delay_ms`: how long to wait before the answer.
 - `answer`: a status by name, or by value for the others (`"0x58"` or `88`), `"none"`, or `"disconnect"`. Without it, the normal answer.
 
+In CI, start the mock from your tests and keep its standard input open: it stops when
+this closes. With `--port 0`, it takes a free port and prints it. See the
+[Python example](https://github.com/smppkit/smppkit/tree/main/crates/smppkit-cli/examples/python),
+with its GitHub Actions workflow.
+
 ## Write an SMSC
 
 With the `server` feature, implement `Handler` to accept binds and messages. The
@@ -290,7 +295,8 @@ Limits::new().max_sessions(4).count_by(key)
 With the `tls` feature too, `start_tls` takes a rustls `ServerConfig`. If it asks for
 client certificates, `request.client_certificate` holds the one of the client.
 
-A complete server, receipts included: the `smsc` example.
+A complete server, receipts included: the `smsc` example. To pass the messages on to another
+SMSC: the `relay` example.
 
 ## Performance
 
@@ -311,7 +317,8 @@ operator decide. To measure on your machine, see [Benchmark](#benchmark).
 ## Documentation
 
 - [API documentation](https://docs.rs/smppkit)
-- [Examples](https://github.com/smppkit/smppkit/tree/main/crates/smppkit/examples): `send`, `receive`, `reconnect`, `smsc`, `test_with_mock`
+- [Examples](https://github.com/smppkit/smppkit/tree/main/crates/smppkit/examples): `send`, `receive`, `reconnect`, `otp`, `smsc`, `relay`, `test_with_mock`
+- [Test a Python application in CI](https://github.com/smppkit/smppkit/tree/main/crates/smppkit-cli/examples/python) with the mock SMSC of the command-line tool
 - [Changelog](https://github.com/smppkit/smppkit/blob/main/CHANGELOG.md)
 
 ## Features

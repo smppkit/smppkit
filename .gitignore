@@ -9,3 +9,4 @@
 
 # Network captures (may contain real messages and phone numbers)
 *.pcap
+__pycache__/
