@@ -1,0 +1,23 @@
+# Runs these tests on GitHub. Copy it to .github/workflows/ in your project.
+name: SMS tests
+
+on: [push, pull_request]
+
+jobs:
+  sms:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install smpplib==2.2.4
+      # Built once, then kept in the cache. Rust is already on the GitHub runners.
+      - uses: actions/cache@v4
+        id: smppkit
+        with:
+          path: ~/.cargo/bin/smppkit
+          key: smppkit-0.3.0-${{ runner.os }}
+      - if: steps.smppkit.outputs.cache-hit != 'true'
+        run: cargo install --git https://github.com/smppkit/smppkit --tag v0.3.0 --locked smppkit-cli
+      - run: python -m unittest discover -v
