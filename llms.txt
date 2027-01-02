@@ -133,6 +133,6 @@ The methods are those of `client::Session`. `server::Handler` and the mock SMSC 
 
 - [API documentation](https://docs.rs/smppkit): every type and method
 - [README](https://github.com/smppkit/smppkit/blob/main/README.md): overview, TLS, SMPP 5.0, command-line tool, performance
-- [Examples](https://github.com/smppkit/smppkit/tree/main/crates/smppkit/examples): `send`, `receive`, `reconnect`, `otp`, `smsc`, `relay`, `test_with_mock`
+- [Examples](https://github.com/smppkit/smppkit/tree/main/crates/smppkit/examples): `send`, `receive`, `reconnect`, `otp`, `campaign`, `smsc`, `accounts`, `relay`, `http_api`, `test_with_mock`
 - [Server module](https://github.com/smppkit/smppkit/blob/main/crates/smppkit/src/server/mod.rs): how to write an SMSC, with the keys for `Limits::count_by`
 - [Changelog](https://github.com/smppkit/smppkit/blob/main/CHANGELOG.md): changes and migration guides

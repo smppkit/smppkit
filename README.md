@@ -295,8 +295,9 @@ Limits::new().max_sessions(4).count_by(key)
 With the `tls` feature too, `start_tls` takes a rustls `ServerConfig`. If it asks for
 client certificates, `request.client_certificate` holds the one of the client.
 
-A complete server, receipts included: the `smsc` example. To pass the messages on to another
-SMSC: the `relay` example.
+A complete server, receipts included: the `smsc` example. Several customers, each
+with its rate: `accounts`. To pass the messages on to another SMSC: `relay`, or to an HTTP
+API: `http_api`.
 
 ## Performance
 
@@ -317,7 +318,7 @@ operator decide. To measure on your machine, see [Benchmark](#benchmark).
 ## Documentation
 
 - [API documentation](https://docs.rs/smppkit)
-- [Examples](https://github.com/smppkit/smppkit/tree/main/crates/smppkit/examples): `send`, `receive`, `reconnect`, `otp`, `smsc`, `relay`, `test_with_mock`
+- [Examples](https://github.com/smppkit/smppkit/tree/main/crates/smppkit/examples): `send`, `receive`, `reconnect`, `otp`, `campaign`, `smsc`, `accounts`, `relay`, `http_api`, `test_with_mock`
 - [Test a Python application in CI](https://github.com/smppkit/smppkit/tree/main/crates/smppkit-cli/examples/python) with the mock SMSC of the command-line tool
 - [Changelog](https://github.com/smppkit/smppkit/blob/main/CHANGELOG.md)
 
